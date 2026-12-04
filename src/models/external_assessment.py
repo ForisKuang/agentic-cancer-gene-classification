@@ -87,7 +87,17 @@ class ExternalAssessment(BaseModel):
         default=None, description="ACGC's own reading of the fetched abstracts (None: not read)."
     )
     acgc_insufficient_evidence: Optional[bool] = None
-    disagreement: bool = False
+    acgc_association_unverified: bool = Field(
+        default=False,
+        description=(
+            "ACGC's reading found a cancer association but none of its citations passed the "
+            "citation checker. Recorded separately: it never suppresses `disagreement`."
+        ),
+    )
+    disagreement: bool = Field(
+        default=False,
+        description="ACGC's own reading does not back the external verdict (see disagreement_reasons).",
+    )
     disagreement_reasons: List[str] = Field(default_factory=list)
 
 

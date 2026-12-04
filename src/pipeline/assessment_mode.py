@@ -383,7 +383,12 @@ def disagreement_reasons(
     acgc_cancer_associated: Optional[bool],
     acgc_insufficient: Optional[bool],
 ) -> List[str]:
-    """Where ACGC's own reading does not back the external verdict (empty = agreement)."""
+    """Where ACGC's own reading does not back the external verdict (empty = agreement).
+
+    Based on ACGC's reading alone. Whether that reading has verified citations
+    behind it is recorded separately (acgc_association_unverified) and never
+    hides a disagreement.
+    """
     reasons: List[str] = []
     if assessment.decisions.cancer_relevant:
         if not records:
@@ -394,9 +399,14 @@ def disagreement_reasons(
             reasons.append("acgc_reading_finds_no_cancer_association")
         elif acgc_insufficient:
             reasons.append("acgc_reading_finds_evidence_insufficient")
-    elif acgc_cancer_associated is True and citations:
+    elif acgc_cancer_associated is True:
         reasons.append("acgc_reading_finds_cancer_association")
     return reasons
+
+
+def association_unverified(acgc_cancer_associated: Optional[bool], citations: List[str]) -> bool:
+    """ACGC's reading found a cancer association, but no citation of it was verified."""
+    return acgc_cancer_associated is True and not citations
 
 
 def _external_assessment(
@@ -411,6 +421,7 @@ def _external_assessment(
     model: Optional[str] = None,
     acgc_cancer_associated: Optional[bool] = None,
     acgc_insufficient: Optional[bool] = None,
+    unverified: bool = False,
     reasons: List[str] = (),
 ) -> Dict[str, Any]:
     provenance = assessment.provenance
@@ -453,6 +464,7 @@ def _external_assessment(
         rationale_prompt_version=ASSESSMENT_PROMPT_VERSION,
         acgc_cancer_associated=acgc_cancer_associated,
         acgc_insufficient_evidence=acgc_insufficient,
+        acgc_association_unverified=unverified,
         disagreement=bool(reasons),
         disagreement_reasons=list(reasons),
     ).model_dump()
@@ -478,6 +490,7 @@ def _assessment_flags(
     removed_inline: List[str],
     reasons: List[str],
     tumor_type: Optional[str],
+    unverified: bool = False,
 ) -> List[QualityFlag]:
     flags = [_used_flag(assessment)]
     if dropped:
@@ -503,6 +516,14 @@ def _assessment_flags(
             severity="warning",
             detail="ACGC's reading of the supplied abstracts does not back the external verdict: "
             + ", ".join(reasons) + ". Curator review needed.",
+        ))
+    if unverified:
+        flags.append(QualityFlag(
+            code="acgc_association_unverified",
+            label="ACGC reading unverified",
+            severity="warning",
+            detail="ACGC's reading of the supplied abstracts found a cancer association, but none of "
+            "its citations passed verification.",
         ))
     if tumor_type:
         flags.append(QualityFlag(
@@ -684,6 +705,7 @@ async def annotate_gene_from_assessment(
         acgc_cancer_associated=acgc_cancer_associated,
         acgc_insufficient=acgc_insufficient,
     )
+    unverified = association_unverified(acgc_cancer_associated, citations)
     annotation = build_gene_annotation(
         gene=gene,
         fusions=fusions,
@@ -696,7 +718,7 @@ async def annotate_gene_from_assessment(
         tumor_type=tumor_type,
     )
     annotation.quality_flags.extend(
-        _assessment_flags(assessment, dropped, removed_inline, reasons, tumor_type)
+        _assessment_flags(assessment, dropped, removed_inline, reasons, tumor_type, unverified)
     )
     annotation.external_assessment = _external_assessment(
         assessment,
@@ -705,6 +727,7 @@ async def annotate_gene_from_assessment(
         model=used_model,
         acgc_cancer_associated=acgc_cancer_associated,
         acgc_insufficient=acgc_insufficient,
+        unverified=unverified,
         reasons=reasons,
         **fetch_state,
     )

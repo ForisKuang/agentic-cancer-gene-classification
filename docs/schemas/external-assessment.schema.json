@@ -74,6 +74,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Provenance-tagged verdict from an external rule-based assessor.\n\nCarried as-is, never mapped onto ACGC's own categories: only\ncancer_relevant feeds GeneAnnotation.cancer_associated. See\ndocs/gene-assessment-format.md.",
   "properties": {
+    "acgc_association_unverified": {
+      "default": false,
+      "description": "ACGC's reading found a cancer association but none of its citations passed the citation checker. Recorded separately: it never suppresses `disagreement`.",
+      "title": "Acgc Association Unverified",
+      "type": "boolean"
+    },
     "acgc_cancer_associated": {
       "anyOf": [
         {
@@ -151,6 +157,7 @@
     },
     "disagreement": {
       "default": false,
+      "description": "ACGC's own reading does not back the external verdict (see disagreement_reasons).",
       "title": "Disagreement",
       "type": "boolean"
     },

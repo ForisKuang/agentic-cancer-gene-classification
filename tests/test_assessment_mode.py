@@ -454,6 +454,39 @@ async def test_bucket_iv_with_acgc_finding_cancer_link_is_a_disagreement(efetch_
     assert _ext(annotation).disagreement_reasons == ["acgc_reading_finds_cancer_association"]
 
 
+@pytest.mark.parametrize(
+    ("gene", "acgc_reading", "citations", "reasons", "unverified"),
+    [
+        # external bucket IV (not cancer relevant)
+        ("SYNTHGENE3", True, ["90000021"], ["acgc_reading_finds_cancer_association"], False),
+        # every emitted citation rejected: still a disagreement, recorded as unverified
+        ("SYNTHGENE3", True, [_UNKNOWN_PMID], ["acgc_reading_finds_cancer_association"], True),
+        ("SYNTHGENE3", True, [], ["acgc_reading_finds_cancer_association"], True),
+        ("SYNTHGENE3", False, [], [], False),
+        # external bucket I (cancer relevant)
+        ("SYNTHGENE1", True, ["90000001"], [], False),
+        ("SYNTHGENE1", True, [_UNKNOWN_PMID], ["no_supplied_pmid_passed_citation_check"], True),
+        ("SYNTHGENE1", False, ["90000001"], ["acgc_reading_finds_no_cancer_association"], False),
+    ],
+)
+async def test_disagreement_follows_acgc_reading_and_unverified_is_separate(
+    efetch_calls, llm, gene, acgc_reading, citations, reasons, unverified
+):
+    llm.response = {**_GOOD, "abstracts_support_cancer_association": acgc_reading,
+                    "citations": citations}
+    annotation = await assessment_mode.annotate_gene_from_assessment(
+        gene=gene, fusions=[], assessment=_assessment(gene), in_oncokb=False,
+        cancer_type_prevalence=None, gene_identity=None,
+    )
+    ext = _ext(annotation)
+    assert annotation.cancer_associated is _assessment(gene).decisions.cancer_relevant  # never overridden
+    assert ext.disagreement_reasons == reasons and ext.disagreement is bool(reasons)
+    assert ext.acgc_association_unverified is unverified
+    codes = {f.code for f in annotation.quality_flags}
+    assert ("assessment_disagreement" in codes) is bool(reasons)
+    assert ("acgc_association_unverified" in codes) is unverified
+
+
 async def test_no_fetchable_pmid_skips_llm_and_flags_disagreement(monkeypatch, llm):
     async def empty_efetch(pmids, client, **kwargs):
         return []
