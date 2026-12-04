@@ -302,23 +302,42 @@ def validate_tool_output(raw: Any) -> Tuple[Optional[Dict[str, Any]], Optional[s
     return clean, None
 
 
-# "PMID 123", "PMID: 123", "PMIDs 1, 2 and 3", "PMID 1; PMID 2"
+# Explicit citation syntax only. Bare numbers are never touched: "a cohort of
+# 90000019 patients" is prose even when 90000019 is also a rejected PMID.
+#
+# Label: "PMID 1", "PMID:1", "PMID: 1", "PMID #1", "PMID#1", "PMID=1", "PMID-1",
+# "PMID no. 1", "PMIDs 1, 2 and 3", "PMID 1; PMID 2", "[PMID 1]" (any case).
+_PMID_LABEL = r"\bPMIDs?\s*(?:[:#=\-]|no\.?|nos\.?)?\s*#?\s*"
+# A listed ID after the first needs its own label or 6+ digits, so a trailing
+# "and 30 patients" is not read as a PMID.
+_PMID_LIST_ITEM = rf"(?:{_PMID_LABEL}\d{{1,10}}|\d{{6,10}})(?!\d)"
 _PMID_MENTION = re.compile(
-    r"\bPMIDs?\s*:?\s*(\d{1,10}(?:\s*(?:,|;|and|&)\s*(?:PMIDs?\s*:?\s*)?\d{1,10})*)",
+    rf"{_PMID_LABEL}(\d{{1,10}}(?!\d)(?:\s*(?:,|;|/|&|\band\b|\bor\b)\s*{_PMID_LIST_ITEM})*)",
     re.IGNORECASE,
 )
-_DIGITS = re.compile(r"(?<!\d)(?<!\d\.)\d{6,10}(?!\d)(?!\.\d)")
+# PubMed links: pubmed.ncbi.nlm.nih.gov/<id> and the old www.ncbi.nlm.nih.gov/pubmed/<id>.
+_PUBMED_URL = re.compile(
+    r"(?:https?://)?(?:pubmed\.ncbi\.nlm\.nih\.gov/|(?:www\.)?ncbi\.nlm\.nih\.gov/pubmed/)"
+    r"(\d{1,10})(?!\d)/?",
+    re.IGNORECASE,
+)
 
 
-def scrub_inline_pmids(text: str, verified: Set[str], suspect: Set[str]) -> Tuple[str, List[str]]:
-    """Remove PMIDs from prose unless they survived the citation checker.
+def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
+    """Remove PMID citations from prose unless they survived the citation checker.
 
-    Labelled mentions ("PMID 123") keep only verified IDs. Bare numbers are
-    removed only when they are known unverified PMIDs (``suspect``: supplied,
-    dropped or model-emitted IDs that did not verify) so ordinary numbers in
-    prose are left alone.
+    Only explicit citation syntax is touched: labelled mentions keep their
+    verified IDs and lose the rest; PubMed links to unverified IDs are removed
+    (a markdown link keeps its text). Text with nothing to remove is returned
+    exactly as written.
     """
     removed: List[str] = []
+
+    def url(match: re.Match) -> str:
+        if match.group(1) in verified:
+            return match.group(0)
+        removed.append(match.group(1))
+        return ""
 
     def labelled(match: re.Match) -> str:
         ids = re.findall(r"\d{1,10}", match.group(1))
@@ -330,21 +349,30 @@ def scrub_inline_pmids(text: str, verified: Set[str], suspect: Set[str]) -> Tupl
             return ""
         return ("PMID " if len(keep) == 1 else "PMIDs ") + ", ".join(keep)
 
-    def bare(match: re.Match) -> str:
-        if match.group(0) in suspect and match.group(0) not in verified:
-            removed.append(match.group(0))
-            return ""
-        return match.group(0)
-
-    out = _PMID_MENTION.sub(labelled, text)
-    out = _DIGITS.sub(bare, out)
+    out = _PUBMED_URL.sub(url, text)
+    out = re.sub(r"\[([^\]]*)\]\(\s*\)", r"\1", out)  # [text]() left by a removed link
+    out = _PMID_MENTION.sub(labelled, out)
     if removed:
-        out = re.sub(r"\(\s*[,;]?\s*\)", "", out)
-        out = re.sub(r"\(\s*[,;]\s*", "(", out)
-        out = re.sub(r"\s*[,;]\s*\)", ")", out)
+        for open_, close in (("(", ")"), ("[", "]")):
+            o, c = re.escape(open_), re.escape(close)
+            out = re.sub(rf"{o}\s*(?:[,;:]\s*)*{c}", "", out)
+            out = re.sub(rf"{o}\s*[,;]\s*", open_, out)
+            out = re.sub(rf"\s*[,;]\s*{c}", close, out)
         out = re.sub(r"[ \t]{2,}", " ", out)
         out = re.sub(r"[ \t]+([.,;:])", r"\1", out).strip()
     return out, list(dict.fromkeys(removed))
+
+
+def prose_problem(text: Optional[str]) -> Optional[str]:
+    """Why scrubbed required prose is unusable (None: usable).
+
+    Empty, or nothing left but punctuation, citation scaffolding or numbers.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return "empty"
+    if not re.search(r"[A-Za-z]{2,}", re.sub(r"\bPMIDs?\b", "", text, flags=re.IGNORECASE)):
+        return "no prose left"
+    return None
 
 
 def disagreement_reasons(
@@ -618,7 +646,6 @@ async def annotate_gene_from_assessment(
             "rationale_invalid", f"the rationale model returned unusable output ({problem})",
             model=used_model, **fetch_state,
         )
-    emitted = list(tool_input["citations"])
     try:
         # The normal citation checker, with the fetched records as the retrieved set.
         tool_input = _postprocess_synthesis_output(
@@ -630,12 +657,22 @@ async def annotate_gene_from_assessment(
     citations = list(tool_input["citations"])
 
     verified = set(citations)
-    suspect = set(tried) | set(unused) | set(emitted) | {d.pmid for d in dropped}
     removed_inline: List[str] = []
     for key in _PROSE_FIELDS:
-        if isinstance(tool_input.get(key), str):
-            tool_input[key], removed = scrub_inline_pmids(tool_input[key], verified, suspect)
-            removed_inline.extend(removed)
+        if not isinstance(tool_input.get(key), str):
+            continue
+        tool_input[key], removed = scrub_inline_pmids(tool_input[key], verified)
+        removed_inline.extend(removed)
+        if removed and key in _REQUIRED_TEXT and prose_problem(tool_input[key]):
+            logger.error("Assessment rationale for %s has no %s left after PMID removal", gene, key)
+            return incomplete(
+                "rationale_invalid",
+                f"the rationale's {key} was only unverified PMID citations "
+                f"({prose_problem(tool_input[key])} after removing them)",
+                model=used_model, removed_inline=list(dict.fromkeys(removed_inline)), **fetch_state,
+            )
+        if removed and not tool_input[key].strip():
+            tool_input[key] = None  # an optional field that was only citations
     removed_inline = list(dict.fromkeys(removed_inline))
 
     acgc_cancer_associated = tool_input["abstracts_support_cancer_association"]

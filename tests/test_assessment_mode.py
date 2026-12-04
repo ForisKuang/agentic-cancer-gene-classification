@@ -299,13 +299,16 @@ async def test_external_pmids_pass_citation_checker_and_unknown_pmid_is_dropped(
     llm.response = {
         "abstracts_support_cancer_association": True,
         "insufficient_evidence": False,
-        # The unfetchable assessment PMID and an invented one also appear in prose.
+        # The unfetchable assessment PMID and an invented one also appear in prose,
+        # in several citation syntaxes; a bare number equal to it is plain prose.
         "cancer_association_rationale": (
-            f"Clinical evidence in lung cancer (PMID {_UNKNOWN_PMID}; PMID 90000011)."
+            f"Clinical evidence in lung cancer (PMID #{_UNKNOWN_PMID}; PMID 90000011) "
+            f"in a cohort of {_UNKNOWN_PMID} patients."
         ),
         "gene_summary": (
             f"SYNTHGENE2 is a target (PMIDs 90000011, {_UNKNOWN_PMID} and 12345678) "
-            f"with resistance (PMID 90000012), see also {_UNKNOWN_PMID}."
+            f"with resistance (PMID 90000012), see https://pubmed.ncbi.nlm.nih.gov/{_UNKNOWN_PMID}/ "
+            f"and [PMID: 12345678]."
         ),
         # The model also emits the unfetchable assessment PMID and an invented one.
         "citations": ["90000011", _UNKNOWN_PMID, "90000012", "12345678"],
@@ -333,13 +336,15 @@ async def test_external_pmids_pass_citation_checker_and_unknown_pmid_is_dropped(
     assert _UNKNOWN_PMID not in llm.calls[0]["user"].split("Supplied abstracts")[1]
     assert llm.calls[0]["model"] == assessment_mode.rationale_model()
     assert ext.disagreement is False
-    # Unverified PMIDs are removed from the prose too, verified ones stay.
-    for text in (annotation.cancer_association_rationale, annotation.gene_summary):
-        assert _UNKNOWN_PMID not in text and "12345678" not in text
-    assert annotation.cancer_association_rationale == "Clinical evidence in lung cancer (PMID 90000011)."
-    assert annotation.gene_summary == (
-        "SYNTHGENE2 is a target (PMID 90000011) with resistance (PMID 90000012), see also."
+    # Unverified PMID citations are removed from the prose too, verified ones
+    # stay, and the bare cohort size (same digits as the rejected PMID) stays.
+    assert annotation.cancer_association_rationale == (
+        f"Clinical evidence in lung cancer (PMID 90000011) in a cohort of {_UNKNOWN_PMID} patients."
     )
+    assert annotation.gene_summary == (
+        "SYNTHGENE2 is a target (PMID 90000011) with resistance (PMID 90000012), see and."
+    )
+    assert "12345678" not in annotation.gene_summary
     assert ext.removed_inline_pmids == [_UNKNOWN_PMID, "12345678"]
     assert "unverified_inline_pmids_removed" in {f.code for f in annotation.quality_flags}
 
@@ -936,18 +941,78 @@ async def test_fetched_pmid_rejected_for_gene_ambiguity_is_not_cited(monkeypatch
 @pytest.mark.parametrize(
     ("text", "expected", "removed"),
     [
+        # labelled mentions, every common separator
         ("A (PMID 1111111).", "A.", ["1111111"]),
-        ("A (PMID: 2222222).", "A (PMID: 2222222).", []),
+        ("A (PMID:1111111).", "A.", ["1111111"]),
+        ("A (PMID: 1111111).", "A.", ["1111111"]),
+        ("A (PMID #90009999).", "A.", ["90009999"]),
+        ("A (PMID#90009999).", "A.", ["90009999"]),
+        ("A (pmid=1111111).", "A.", ["1111111"]),
+        ("A (PMID-1111111).", "A.", ["1111111"]),
+        ("A (PMID no. 1111111).", "A.", ["1111111"]),
+        ("A [PMID 1111111].", "A.", ["1111111"]),
+        ("A [PMID 1111111, PMID 2222222].", "A [PMID 2222222].", ["1111111"]),
         ("A (PMIDs 1111111, 2222222 and 3333333).", "A (PMID 2222222).", ["1111111", "3333333"]),
+        ("A (PMIDs 1111111 & 3333333).", "A.", ["1111111", "3333333"]),
         ("A (PMID 1111111; PMID 2222222).", "A (PMID 2222222).", ["1111111"]),
-        ("Cohort of 1111111 patients", "Cohort of patients", ["1111111"]),
-        ("Cohort of 4444444 patients", "Cohort of 4444444 patients", []),
+        ("A (PMID 1111111/3333333).", "A.", ["1111111", "3333333"]),
+        # PubMed links, current and old form; a markdown link keeps its text
+        ("See https://pubmed.ncbi.nlm.nih.gov/1111111/ here.", "See here.", ["1111111"]),
+        ("See pubmed.ncbi.nlm.nih.gov/1111111 here.", "See here.", ["1111111"]),
+        ("See http://www.ncbi.nlm.nih.gov/pubmed/1111111 here.", "See here.", ["1111111"]),
+        ("See https://ncbi.nlm.nih.gov/pubmed/1111111/ here.", "See here.", ["1111111"]),
+        ("See [the trial](https://pubmed.ncbi.nlm.nih.gov/1111111/).", "See the trial.", ["1111111"]),
+        # verified citations are left exactly as written
+        ("A (PMID: 2222222).", "A (PMID: 2222222).", []),
+        ("A https://pubmed.ncbi.nlm.nih.gov/2222222/ x", "A https://pubmed.ncbi.nlm.nih.gov/2222222/ x", []),
+        # bare numbers are never removed, even with a rejected PMID's digits
+        ("Cohort of 1111111 patients", "Cohort of 1111111 patients", []),
+        ("Cohort of 90009999 patients (PMID 2222222).", "Cohort of 90009999 patients (PMID 2222222).", []),
         ("Hazard ratio 0.1111111", "Hazard ratio 0.1111111", []),
+        ("PMC1111111 is a PMCID, not a PMID.", "PMC1111111 is a PMCID, not a PMID.", []),
+        # a list does not swallow a following small number
+        ("Seen in PMID 1111111 and 30 patients.", "Seen in and 30 patients.", ["1111111"]),
     ],
 )
 def test_scrub_inline_pmids(text, expected, removed):
-    out, gone = assessment_mode.scrub_inline_pmids(text, {"2222222"}, {"1111111", "3333333"})
+    out, gone = assessment_mode.scrub_inline_pmids(text, {"2222222"})
     assert (out, gone) == (expected, removed)
+
+
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [("", "empty"), ("  ", "empty"), (".", "no prose left"), ("(PMID 2222222).", "no prose left"),
+     ("12; 3.", "no prose left"), ("Synthetic gene.", None)],
+)
+def test_prose_problem(text, problem):
+    assert assessment_mode.prose_problem(text) == problem
+
+
+@pytest.mark.parametrize("field", ["cancer_association_rationale", "gene_summary"])
+async def test_required_prose_that_was_only_unverified_citations_is_a_rationale_failure(
+    efetch_calls, llm, field
+):
+    llm.response = {**_GOOD, "citations": ["90000001"], field: f"(PMID {_UNKNOWN_PMID})."}
+    annotation = await assessment_mode.annotate_gene_from_assessment(
+        gene="SYNTHGENE1", fusions=[], assessment=_assessment("SYNTHGENE1"), in_oncokb=False,
+        cancer_type_prevalence=None, gene_identity=None,
+    )
+    ext = _ext(annotation)
+    assert ext.rationale_status == "rationale_invalid"
+    assert ext.removed_inline_pmids == [_UNKNOWN_PMID]
+    assert annotation.cancer_associated is True and annotation.error  # verdict kept, not cached
+    assert annotation.cache_status == "bypassed"
+    assert "assessment_rationale_incomplete" in {f.code for f in annotation.quality_flags}
+
+
+async def test_optional_prose_that_was_only_unverified_citations_is_dropped(efetch_calls, llm):
+    llm.response = {**_GOOD, "citations": ["90000001"], "signaling_pathways": f"PMID {_UNKNOWN_PMID}"}
+    annotation = await assessment_mode.annotate_gene_from_assessment(
+        gene="SYNTHGENE1", fusions=[], assessment=_assessment("SYNTHGENE1"), in_oncokb=False,
+        cancer_type_prevalence=None, gene_identity=None,
+    )
+    assert _ext(annotation).rationale_status == "complete"
+    assert annotation.signaling_pathways is None
 
 
 # --- MySQL store (runs in CI; skips without a disposable test database) --------
