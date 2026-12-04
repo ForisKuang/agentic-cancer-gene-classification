@@ -17,6 +17,9 @@ FUSION_GFO_PROMPT_VERSION = "gfo-evidence-v7"
 # never served. Lenient keys do not include it.
 FUSION_GFO_STRICT_CACHE_VERSION = "gfo-strict-v5"
 
+# OncoTagger's final classes (triage.tsv headline), strongest first.
+ONCOTAGGER_CLASS_ORDER = ("Ia", "Ib", "IIa", "IIb", "IIIa", "IIIb", "IIIc", "IV")
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -215,6 +218,20 @@ class Settings(BaseSettings):
     # which falls back to ASSESSMENT_MODE_FILE when the table is unreadable or empty.
     assessment_mode_source: Literal["file", "mysql"] = "file"
     assessment_mode_db_producer: str = "oncotagger"
+    # OncoTagger class policy (src/pipeline/oncotagger_policy.py), applied only
+    # to producer "oncotagger" records read from gene_assessments
+    # (ASSESSMENT_MODE_SOURCE=mysql). By the exact headline:
+    # - at or above ONCOTAGGER_REUSE_MIN_CLASS: REUSE (assessment mode adopts
+    #   OncoTagger's verdict and only writes the rationale);
+    # - below it, at or above ONCOTAGGER_EVIDENCE_MIN_CLASS (and, if set,
+    #   central_score >= ONCOTAGGER_EVIDENCE_MIN_SCORE): EVIDENCE (its papers
+    #   join ACGC's candidate pool; ACGC decides the class itself);
+    # - anything else: IGNORE (no effect at all).
+    oncotagger_reuse_min_class: str = "IIb"
+    oncotagger_evidence_min_class: str = "IIIb"
+    # None/unset: no score filter. Scores are percentile ranks within one
+    # export; each gene's row is compared only within its own export.
+    oncotagger_evidence_min_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     # Prefix for the gene_assessments / assessment_imports tables
     # (src/pipeline/assessment_store.py); empty in production.
     assessment_db_table_prefix: str = ""
@@ -246,6 +263,28 @@ class Settings(BaseSettings):
         if value == 0:
             raise ValueError("MYSQL_POOL_RECYCLE_SECONDS must be -1 or at least 1")
         return value
+
+    @model_validator(mode="after")
+    def validate_oncotagger_class_policy(self) -> "Settings":
+        floors = {
+            "ONCOTAGGER_REUSE_MIN_CLASS": self.oncotagger_reuse_min_class,
+            "ONCOTAGGER_EVIDENCE_MIN_CLASS": self.oncotagger_evidence_min_class,
+        }
+        for name, value in floors.items():
+            if value not in ONCOTAGGER_CLASS_ORDER:
+                raise ValueError(
+                    f"{name}={value!r} is not an OncoTagger class; "
+                    f"expected one of {', '.join(ONCOTAGGER_CLASS_ORDER)}"
+                )
+        reuse = ONCOTAGGER_CLASS_ORDER.index(self.oncotagger_reuse_min_class)
+        evidence = ONCOTAGGER_CLASS_ORDER.index(self.oncotagger_evidence_min_class)
+        if evidence < reuse:
+            raise ValueError(
+                f"ONCOTAGGER_EVIDENCE_MIN_CLASS={self.oncotagger_evidence_min_class} is above "
+                f"ONCOTAGGER_REUSE_MIN_CLASS={self.oncotagger_reuse_min_class}; the evidence floor "
+                "must be at or below the reuse floor"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_mysql_pool_sizes(self) -> "Settings":

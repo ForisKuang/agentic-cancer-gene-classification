@@ -111,7 +111,7 @@ from typing import Any, AsyncIterator, Dict, Iterable, Iterator, List, Optional,
 
 import aiomysql
 
-from src.config import settings
+from src.config import ONCOTAGGER_CLASS_ORDER, settings
 from src.models.gene_assessment import GeneAssessment
 from src.pipeline.run_store import (
     _ER_DUP_FIELDNAME,
@@ -138,7 +138,7 @@ _RELEASE_TIMEOUT_SECONDS = 5.0
 _ERROR_MAX = 4000
 _PREFIX_RE = re.compile(r"[A-Za-z0-9_]{0,32}")
 _LOCK_NAME_MAX = 64  # MySQL's limit for GET_LOCK names
-_ONCOTAGGER_HEADLINES = ("Ia", "Ib", "IIa", "IIb", "IIIa", "IIIb", "IIIc", "IV")
+_ONCOTAGGER_HEADLINES = ONCOTAGGER_CLASS_ORDER
 
 _CREATE_GENE_ASSESSMENTS_SQL = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -851,6 +851,21 @@ class AssessmentStore:
                     (producer,),
                 )
                 return tuple(await cursor.fetchone())
+
+    async def fetch_central_scores(self, producer: str) -> Dict[str, Optional[float]]:
+        """assessment_id -> central_score (None when NULL) for ``producer``'s rows.
+
+        One row per gene, all from the live export, so the scores are only
+        ever compared within that export.
+        """
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT assessment_id, central_score FROM {self.table} WHERE producer = %s",
+                    (producer,),
+                )
+                rows = await cursor.fetchall()
+        return {assessment_id: score for assessment_id, score in rows}
 
     async def fetch_records(self, producer: str) -> List[GeneAssessment]:
         """Every stored record of ``producer``, validated."""

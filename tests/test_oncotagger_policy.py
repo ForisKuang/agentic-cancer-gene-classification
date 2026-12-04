@@ -89,3 +89,418 @@ def test_exemption_is_empty_by_default():
 
     # The field default (not Settings(), which would read the environment).
     assert Settings.model_fields["assessment_mode_allow_unknown_blinding_producers"].default == ""
+
+
+# --- class policy ----------------------------------------------------------------
+
+from src.config import ONCOTAGGER_CLASS_ORDER, Settings  # noqa: E402
+from src.models.schema import LiteratureRecord, ResolvedGene  # noqa: E402
+from src.pipeline import assessment_store, literature, orchestrator, synthesis  # noqa: E402
+from src.pipeline import oncotagger_policy as policy  # noqa: E402
+
+_BUCKET = {"Ia": "I", "Ib": "I", "IIa": "II", "IIb": "II", "IIIa": "III", "IIIb": "III",
+           "IIIc": "III", "IV": "IV"}  # fmt: skip
+
+
+def _as_class(record: GeneAssessment, final_class: str, producer: str = "oncotagger"):
+    data = record.model_dump(mode="json")
+    data["decisions"]["bucket"]["value"] = _BUCKET[final_class]
+    data["decisions"]["bucket"]["subtypes"] = [final_class]
+    data["decisions"]["cancer_relevant"] = final_class != "IV"
+    data["provenance"]["producer"] = producer
+    return GeneAssessment.model_validate(data)
+
+
+def _tier(final_class, score=None, *, reuse="IIb", evidence="IIIb", min_score=None):
+    return policy.tier(
+        final_class,
+        score,
+        reuse_min_class=reuse,
+        evidence_min_class=evidence,
+        evidence_min_score=min_score,
+    )
+
+
+@pytest.mark.parametrize(
+    ("final_class", "expected"),
+    [
+        ("Ia", "reuse"),
+        ("Ib", "reuse"),
+        ("IIa", "reuse"),
+        ("IIb", "reuse"),  # the default reuse floor
+        ("IIIa", "evidence"),
+        ("IIIb", "evidence"),  # the default evidence floor
+        ("IIIc", "ignore"),
+        ("IV", "ignore"),
+        (None, "ignore"),
+        ("V", "ignore"),
+    ],
+)
+def test_default_tier_boundaries(final_class, expected):
+    assert _tier(final_class) == expected
+
+
+def test_score_filter_off_and_on():
+    assert _tier("IIIa", None) == "evidence"  # no filter: score irrelevant, even NULL
+    assert _tier("IIIa", 0.01) == "evidence"
+    assert _tier("IIIa", 0.50, min_score=0.5) == "evidence"  # inclusive
+    assert _tier("IIIb", 0.49, min_score=0.5) == "ignore"
+    assert _tier("IIIa", None, min_score=0.5) == "ignore"  # no score cannot pass a filter
+    # The score never touches the other tiers.
+    assert _tier("IIb", 0.0, min_score=0.9) == "reuse"
+    assert _tier("IV", 1.0, min_score=0.0) == "ignore"
+
+
+def test_custom_floors():
+    assert _tier("IIb", reuse="IIa", evidence="IIIa") == "evidence"
+    assert _tier("IIIb", reuse="IIa", evidence="IIIa") == "ignore"
+    assert _tier("IIIa", reuse="IIb", evidence="IIb") == "ignore"  # empty evidence tier
+
+
+def test_class_order_matches_the_store_headlines():
+    assert ONCOTAGGER_CLASS_ORDER == ("Ia", "Ib", "IIa", "IIb", "IIIa", "IIIb", "IIIc", "IV")
+    assert assessment_store._ONCOTAGGER_HEADLINES == ONCOTAGGER_CLASS_ORDER
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"oncotagger_reuse_min_class": "IIc"}, "ONCOTAGGER_REUSE_MIN_CLASS='IIc' is not"),
+        ({"oncotagger_evidence_min_class": "iiia"}, "ONCOTAGGER_EVIDENCE_MIN_CLASS='iiia'"),
+        (
+            {"oncotagger_reuse_min_class": "IIIa", "oncotagger_evidence_min_class": "IIa"},
+            "evidence floor must be at or below the reuse floor",
+        ),
+        ({"oncotagger_evidence_min_score": 1.5}, "less than or equal to 1"),
+    ],
+)
+def test_bad_policy_config_fails_at_startup(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        Settings(_env_file=None, **overrides)
+
+
+def test_policy_config_defaults():
+    fields = Settings.model_fields
+    assert fields["oncotagger_reuse_min_class"].default == "IIb"
+    assert fields["oncotagger_evidence_min_class"].default == "IIIb"
+    assert fields["oncotagger_evidence_min_score"].default is None
+    Settings(_env_file=None, oncotagger_reuse_min_class="IIb", oncotagger_evidence_min_class="IIb")
+
+
+@pytest.fixture
+def classed(oncotagger_records):
+    """SYNTHOT1 IIb, SYNTHOT2 IIIa, SYNTHOT3 IIIc, SYNTHOT4 IV."""
+    one, two, three, four = oncotagger_records
+    return [_as_class(one, "IIb"), _as_class(two, "IIIa"), _as_class(three, "IIIc"),
+            _as_class(four, "IV")]  # fmt: skip
+
+
+@pytest.fixture
+def policy_settings(monkeypatch):
+    s = assessments.settings
+    monkeypatch.setattr(s, "oncotagger_reuse_min_class", "IIb")
+    monkeypatch.setattr(s, "oncotagger_evidence_min_class", "IIIb")
+    monkeypatch.setattr(s, "oncotagger_evidence_min_score", None)
+    return s
+
+
+def test_policy_tiers_the_index_and_drops_ignored_records(classed, policy_settings):
+    index = assessments.apply_oncotagger_policy(build_index(classed, require_full_blinding=False))
+    assert sorted(index.by_symbol) == ["SYNTHOT1", "SYNTHOT2"]
+    assert index.tier(index.by_symbol["SYNTHOT1"]) == "reuse"
+    assert index.tier(index.by_symbol["SYNTHOT2"]) == "evidence"
+    assert index.ignored == {"oncotagger_ignored:IIIc": 1, "oncotagger_ignored:IV": 1}
+    assert "HGNC:999103" not in index.by_hgnc  # SYNTHOT3 gone by HGNC ID too
+
+
+def test_policy_score_filter_reads_scores(classed, policy_settings, monkeypatch):
+    monkeypatch.setattr(policy_settings, "oncotagger_evidence_min_score", 0.5)
+    two = classed[1].assessment_id
+    low = assessments.apply_oncotagger_policy(
+        build_index(classed, require_full_blinding=False), {two: 0.47}
+    )
+    assert sorted(low.by_symbol) == ["SYNTHOT1"]
+    assert low.ignored["oncotagger_ignored:IIIa:score"] == 1
+    high = assessments.apply_oncotagger_policy(
+        build_index(classed, require_full_blinding=False), {two: 0.5}
+    )
+    assert high.tier(high.by_symbol["SYNTHOT2"]) == "evidence"
+
+
+def test_policy_leaves_other_producers_alone(classed, policy_settings):
+    other = [
+        _as_class(r, r.decisions.bucket.subtypes[0], producer="other-assessor") for r in classed
+    ]
+    index = build_index(other)
+    tiered = assessments.apply_oncotagger_policy(index)
+    assert tiered.by_symbol == index.by_symbol and tiered.tiers == {}
+    assert all(tiered.tier(r) == "reuse" for r in tiered.by_symbol.values())
+
+
+# --- reading from gene_assessments (fake store) ------------------------------------
+
+
+class FakeDBStore:
+    table = "gene_assessments"
+    records: list = []
+    scores: dict = {}
+    score_reads = 0
+
+    @classmethod
+    async def create(cls, table_prefix=None):
+        return cls()
+
+    async def snapshot_signature(self, producer):
+        return (len(FakeDBStore.records), "oncotagger_outputs_20261101", "2026-11-01")
+
+    async def fetch_records(self, producer):
+        return [r for r in FakeDBStore.records if r.provenance.producer == producer]
+
+    async def fetch_central_scores(self, producer):
+        FakeDBStore.score_reads += 1
+        return dict(FakeDBStore.scores)
+
+    async def close(self):
+        pass
+
+
+@pytest.fixture
+def mysql_mode(monkeypatch, policy_settings, classed):
+    s = policy_settings
+    monkeypatch.setattr(s, "assessment_mode_enabled", True)
+    monkeypatch.setattr(s, "assessment_mode_source", "mysql")
+    monkeypatch.setattr(s, "assessment_mode_db_producer", "oncotagger")
+    monkeypatch.setattr(s, "assessment_mode_file", "")
+    monkeypatch.setattr(s, "assessment_mode_require_full_blinding", True)
+    monkeypatch.setattr(s, "assessment_mode_allow_unknown_blinding_producers", "oncotagger")
+    monkeypatch.setattr(s, "gene_cache_enabled", True)
+    monkeypatch.setattr(assessment_store, "AssessmentStore", FakeDBStore)
+    FakeDBStore.records, FakeDBStore.scores, FakeDBStore.score_reads = list(classed), {}, 0
+    assessments._DB_INDEX_CACHE.clear()
+    assessments._INDEX_CACHE.clear()
+    yield s
+    assessments._DB_INDEX_CACHE.clear()
+    assessments._INDEX_CACHE.clear()
+
+
+async def test_db_index_applies_the_policy_and_reads_scores_only_when_asked(
+    mysql_mode, monkeypatch
+):
+    index, warning = await assessments.load_assessment_index_for_run_async()
+    assert warning is None and sorted(index.by_symbol) == ["SYNTHOT1", "SYNTHOT2"]
+    assert FakeDBStore.score_reads == 0  # no score option: the column is never read
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)
+    FakeDBStore.scores = {FakeDBStore.records[1].assessment_id: 0.4}
+    index, _ = await assessments.load_assessment_index_for_run_async()  # new cache signature
+    assert FakeDBStore.score_reads == 1 and sorted(index.by_symbol) == ["SYNTHOT1"]
+
+
+async def test_file_mode_is_untouched_by_the_policy(mysql_mode, monkeypatch, tmp_path):
+    path = tmp_path / "records.jsonl"
+    path.write_text("".join(r.model_dump_json() + "\n" for r in FakeDBStore.records))
+    monkeypatch.setattr(mysql_mode, "assessment_mode_source", "file")
+    monkeypatch.setattr(mysql_mode, "assessment_mode_file", str(path))
+    index, _ = await assessments.load_assessment_index_for_run_async()
+    assert len(index) == 4 and index.tiers == {}  # IIIc and IV still reused, as before
+
+
+# --- end to end through run_pipeline ---------------------------------------------
+
+_RETRIEVED_PMID = "91000099"
+
+
+class _GeneMap(dict):
+    inputs: dict = {}
+
+
+def _paper(pmid: str) -> LiteratureRecord:
+    return LiteratureRecord(
+        pmid=pmid,
+        title=f"SYNTHETIC study {pmid}",
+        abstract=f"SYNTHETIC abstract {pmid}: SYNTHOT alteration in tumours.",
+        journal="Synthetic J",
+        publication_types=["Journal Article"],
+    )
+
+
+class _RunStore:
+    def __init__(self):
+        self.normal_reads, self.normal_saved, self.assessment_saved = [], [], []
+
+    async def get_gene_annotation(self, gene, tumor_type=None):
+        self.normal_reads.append(gene)
+        return None
+
+    async def save_gene_annotation(self, annotation, updated_at, tumor_type=None):
+        self.normal_saved.append(annotation.gene)
+
+    async def mark_gene_pubmed_checked(self, *args, **kwargs):
+        return None
+
+    async def get_current_gene_curations(self, *args, **kwargs):
+        return {}
+
+    async def get_assessment_annotation(self, gene, **key):
+        return None
+
+    async def save_assessment_annotation(self, annotation, updated_at, **key):
+        self.assessment_saved.append(annotation.gene)
+
+
+@pytest.fixture
+def pipeline(monkeypatch, classed):
+    state = {"prompts": [], "efetched": [], "from_assessment": []}
+    genes = {
+        r.gene.symbol: ResolvedGene(
+            input_symbol=r.gene.symbol,
+            canonical_symbol=r.gene.symbol,
+            hgnc_id=r.gene.hgnc_id,
+            resolved=True,
+        )
+        for r in classed
+    }
+
+    async def normalize(inputs, **_kwargs):
+        gene_map = _GeneMap()
+        for value in inputs:
+            gene_map[value] = (genes[value], [value])
+        return gene_map
+
+    async def retrieve(gene, fusions, **_kwargs):
+        return [_paper(_RETRIEVED_PMID)], 1
+
+    async def efetch(pmids, client, *, filter_retracted=True, use_cache=True, strict=False):
+        state["efetched"].append(list(pmids))
+        return [_paper(p) for p in pmids]
+
+    async def synthesis_llm(**kwargs):
+        state["prompts"].append(kwargs["user"])
+        return {
+            "cancer_associated": True,
+            "insufficient_evidence": False,
+            "cancer_association_rationale": "ACGC's own call.",
+            "gene_summary": f"Normal pipeline [PMID:{_RETRIEVED_PMID}].",
+            "citations": [_RETRIEVED_PMID],
+        }
+
+    async def from_assessment(**kwargs):
+        state["from_assessment"].append(kwargs["assessment"].gene.symbol)
+        from src.models.schema import GeneAnnotation
+
+        return GeneAnnotation(gene=kwargs["gene"], cancer_associated=True)
+
+    async def no_oncokb(gene, lookup=None):
+        return False
+
+    async def no_retracted(_annotation):
+        return set()
+
+    monkeypatch.setattr(orchestrator, "normalize_fusions", normalize)
+    monkeypatch.setattr(orchestrator, "retrieve_literature", retrieve)
+    monkeypatch.setattr(orchestrator, "check_oncokb_membership", no_oncokb)
+    monkeypatch.setattr(orchestrator, "get_msk_genie_prevalence", lambda gene: None)
+    monkeypatch.setattr(orchestrator, "find_retracted_annotation_pmids", no_retracted)
+    monkeypatch.setattr(orchestrator, "_annotate_gene_from_assessment", from_assessment)
+    monkeypatch.setattr(literature, "_efetch", efetch)
+    monkeypatch.setattr(literature, "_get_ncbi_client", lambda: None)
+    monkeypatch.setattr(synthesis, "complete_with_tool", synthesis_llm)
+    monkeypatch.setattr(orchestrator.settings, "synthesis_model_escalation", False)
+    monkeypatch.setattr(orchestrator.settings, "pmid_distillation_enabled", False)
+    return state
+
+
+def _one(result):
+    (annotation,) = result.annotations
+    return annotation
+
+
+def _comparable(annotation) -> dict:
+    return annotation.model_dump(exclude={"timings_ms"})
+
+
+async def test_reuse_tier_adopts_the_oncotagger_verdict(mysql_mode, pipeline):
+    store = _RunStore()
+    result = await orchestrator.run_pipeline(["SYNTHOT1"], run_store=store)  # IIb
+    assert pipeline["from_assessment"] == ["SYNTHOT1"] and pipeline["prompts"] == []
+    assert store.normal_reads == [] and store.normal_saved == []  # assessment path only
+    assert _one(result).cancer_associated is True
+
+
+async def test_evidence_tier_adds_papers_but_acgc_decides(mysql_mode, pipeline, classed):
+    store = _RunStore()
+    result = await orchestrator.run_pipeline(["SYNTHOT2"], run_store=store)  # IIIa
+    annotation = _one(result)
+    assert pipeline["from_assessment"] == []  # OncoTagger's class is NOT adopted
+    (prompt,) = pipeline["prompts"]  # ACGC's own synthesis ran
+    expected = assessment_mode_candidates(classed[1])
+    assert pipeline["efetched"] and pipeline["efetched"][0][: len(expected)] == expected
+    for pmid in expected:
+        assert f"PMID: {pmid}" in prompt or f"PMID:{pmid}" in prompt or pmid in prompt
+    assert _RETRIEVED_PMID in prompt  # the normal retrieval is still there
+    (flag,) = [f for f in annotation.quality_flags if f.code == "oncotagger_evidence_context"]
+    assert "IIIa" in flag.detail and "not adopted" in flag.detail
+    assert annotation.external_assessment is None
+    # The normal gene cache is neither read nor written for an EVIDENCE gene.
+    assert store.normal_reads == [] and store.normal_saved == [] and store.assessment_saved == []
+    assert annotation.cache_status == "bypassed"
+    assert annotation.cache_reason == "oncotagger_evidence_context"
+
+
+def assessment_mode_candidates(record):
+    from src.pipeline import assessment_mode
+
+    return assessment_mode.candidate_pmids(record)
+
+
+async def test_evidence_fetch_failure_falls_back_to_the_plain_pipeline(
+    mysql_mode, pipeline, monkeypatch
+):
+    async def ncbi_down(*args, **kwargs):
+        raise literature.httpx.ConnectError("synthetic NCBI outage")
+
+    monkeypatch.setattr(literature, "_efetch", ncbi_down)
+    annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"]))
+    (flag,) = [f for f in annotation.quality_flags if f.code == "oncotagger_evidence_context"]
+    assert "could not be fetched" in flag.detail and annotation.error is None
+
+
+@pytest.mark.parametrize("gene", ["SYNTHOT3", "SYNTHOT4"])  # IIIc, IV
+async def test_ignore_tier_changes_nothing(mysql_mode, pipeline, monkeypatch, gene):
+    with_record = _comparable(_one(await orchestrator.run_pipeline([gene])))
+    prompts_with = list(pipeline["prompts"])
+    monkeypatch.setattr(mysql_mode, "assessment_mode_enabled", False)
+    without = _comparable(_one(await orchestrator.run_pipeline([gene])))
+    assert with_record == without
+    assert prompts_with == pipeline["prompts"][len(prompts_with) :]  # identical LLM input
+    assert pipeline["from_assessment"] == [] and pipeline["efetched"] == []
+
+
+async def test_ignore_tier_never_marks_a_gene_as_not_cancer(mysql_mode, pipeline):
+    annotation = _one(await orchestrator.run_pipeline(["SYNTHOT4"]))  # IV
+    assert annotation.cancer_associated is True  # ACGC's own call, not OncoTagger's IV
+
+
+async def test_without_the_blinding_exemption_no_tier_applies(mysql_mode, pipeline, monkeypatch):
+    monkeypatch.setattr(mysql_mode, "assessment_mode_allow_unknown_blinding_producers", "")
+    for gene in ("SYNTHOT1", "SYNTHOT2"):  # would be REUSE / EVIDENCE
+        annotation = _one(await orchestrator.run_pipeline([gene]))
+        assert annotation.external_assessment is None
+        assert not [
+            f for f in annotation.quality_flags if f.code.startswith(("oncotagger", "assessment"))
+        ]
+    assert pipeline["from_assessment"] == [] and pipeline["efetched"] == []
+
+
+async def test_non_oncotagger_producer_in_mysql_is_reused_whatever_its_class(
+    mysql_mode, pipeline, monkeypatch, classed
+):
+    other = [
+        _as_class(r, r.decisions.bucket.subtypes[0], producer="other-assessor") for r in classed
+    ]
+    monkeypatch.setattr(FakeDBStore, "records", other)
+    monkeypatch.setattr(mysql_mode, "assessment_mode_db_producer", "other-assessor")
+    monkeypatch.setattr(
+        mysql_mode, "assessment_mode_allow_unknown_blinding_producers", "other-assessor"
+    )
+    await orchestrator.run_pipeline(["SYNTHOT4"])  # class IV, but not OncoTagger
+    assert pipeline["from_assessment"] == ["SYNTHOT4"]

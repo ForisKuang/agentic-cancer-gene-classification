@@ -163,6 +163,52 @@ async def test_imported_oncotagger_rows_are_read_back(store, tmp_path, monkeypat
 
     monkeypatch.setattr(s, "assessment_mode_require_full_blinding", False)
     index, _ = await assessments.load_assessment_index_for_run_async()
-    assert sorted(index.by_symbol) == ["SYNTHOT1", "SYNTHOT2", "SYNTHOT3", "SYNTHOT4"]
+    # SYNTHOT3 (headline IV) is in the IGNORE tier of the OncoTagger class policy.
+    assert sorted(index.by_symbol) == ["SYNTHOT1", "SYNTHOT2", "SYNTHOT4"]
+    assert index.ignored == {"oncotagger_ignored:IV": 1}
     assert index.by_hgnc["HGNC:999101"].decisions.bucket.value == "I"
     assessments._DB_INDEX_CACHE.clear()
+
+
+async def test_oncotagger_class_policy_on_imported_rows(store, tmp_path, monkeypatch):  # noqa: F811
+    """Fixture headlines: SYNTHOT1 Ib, SYNTHOT2 IIIa (central 0.4721), SYNTHOT3 IV,
+    SYNTHOT4 IIa (no scores row)."""
+    s = assessments.settings
+    monkeypatch.setattr(s, "assessment_db_table_prefix", store.table[: -len("gene_assessments")])
+    monkeypatch.setattr(s, "assessment_mode_enabled", True)
+    monkeypatch.setattr(s, "assessment_mode_source", "mysql")
+    monkeypatch.setattr(s, "assessment_mode_db_producer", "oncotagger")
+    monkeypatch.setattr(s, "assessment_mode_require_full_blinding", True)
+    monkeypatch.setattr(s, "assessment_mode_allow_unknown_blinding_producers", "oncotagger")
+    monkeypatch.setattr(s, "oncotagger_reuse_min_class", "IIb")
+    monkeypatch.setattr(s, "oncotagger_evidence_min_class", "IIIb")
+    monkeypatch.setattr(s, "oncotagger_evidence_min_score", None)
+    assessments._DB_INDEX_CACHE.clear()
+    path = build_tarball(tmp_path, "20261101")
+    info = oi.export_info(path, oi.sha256_file(path))
+    await store.load_export(info, oi.iter_scored_assessments(path, info))
+    try:
+        index, warning = await assessments.load_assessment_index_for_run_async()
+        assert warning is None
+        tiers = {symbol: index.tier(record) for symbol, record in index.by_symbol.items()}
+        assert tiers == {"SYNTHOT1": "reuse", "SYNTHOT2": "evidence", "SYNTHOT4": "reuse"}
+        assert index.ignored == {"oncotagger_ignored:IV": 1}
+
+        # The score filter reads central_score from the table (0.4721 for SYNTHOT2).
+        monkeypatch.setattr(s, "oncotagger_evidence_min_score", 0.5)
+        index, _ = await assessments.load_assessment_index_for_run_async()
+        assert sorted(index.by_symbol) == ["SYNTHOT1", "SYNTHOT4"]
+        assert index.ignored["oncotagger_ignored:IIIa:score"] == 1
+        monkeypatch.setattr(s, "oncotagger_evidence_min_score", 0.47)
+        index, _ = await assessments.load_assessment_index_for_run_async()
+        assert index.tier(index.by_symbol["SYNTHOT2"]) == "evidence"
+        assert await store.fetch_central_scores("oncotagger") == {
+            "oncotagger:20261101:HGNC:999101": 0.93456789,
+            "oncotagger:20261101:HGNC:999102": 0.4721,
+            "oncotagger:20261101:HGNC:999103": 0.0312,
+            next(
+                r.assessment_id for r in index.by_symbol.values() if r.gene.symbol == "SYNTHOT4"
+            ): None,
+        }
+    finally:
+        assessments._DB_INDEX_CACHE.clear()
