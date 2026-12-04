@@ -1130,8 +1130,12 @@ Pieces:
   `s1_score`/`s2_score`/`central` (older runs) and
   `stream1_score`/`stream2_score`/`central_score` (the Dec-3 download); any
   other header set fails the import and the error lists the headers found.
-  Values must be numbers in [0, 1]; blank, `NA` and `nan` are stored as NULL;
-  anything else fails the import for that gene. Duplicate rows follow the
+  The file must use exactly one of the two sets, complete, with no column from
+  the other (unrelated columns such as `level`, `label`, `s1_strength` are
+  fine). Values must be plain decimal numbers in [0, 1], checked on the exact
+  decimal value (so `1.00000000000000001` is out of range); blank, `NA` and
+  `nan` are stored as NULL; anything else (including `inf`) fails the import
+  for that gene. Duplicate rows follow the
   triage.tsv rules. If scores.tsv is missing, or a gene has no row, the scores
   are NULL and the import still succeeds (counted as `genes_without_scores`);
   rows for genes not in triage.tsv are ignored and counted
@@ -1149,8 +1153,9 @@ Pieces:
   either side of triage.tsv, two different records for one gene), nothing is
   written or loaded and the error names the gene. Only byte-identical duplicate
   records are tolerated (a copy differing in any byte, even whitespace, is
-  rejected). In triage.tsv and manifest.tsv a repeated gene row is ignored only
-  if it is identical; conflicting rows for one gene, or a TSV that appears twice
+  rejected). In triage.tsv, manifest.tsv and scores.tsv, column names must be
+  unique and every row must have as many cells as the header (explicitly blank
+  cells are fine); a repeated gene row is ignored only if it is identical; conflicting rows for one gene, or a TSV that appears twice
   with different bytes, reject the export.
 - `src/pipeline/oncotagger_sync.py`: the scheduled job. It lists the exports in
   the Databricks volume and streams in, through the Databricks Files API, the

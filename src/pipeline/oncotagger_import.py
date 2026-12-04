@@ -94,6 +94,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import decimal
 import hashlib
 import io
 import json
@@ -283,12 +284,14 @@ def _relative_member_name(name: str) -> Optional[str]:
 def _iter_members(path: Path) -> Iterator[Tuple[str, tarfile.TarFile, tarfile.TarInfo]]:
     """Forward-only walk over regular files: (relative name, archive, member).
 
-    Uses ``TarFile.next()`` and clears ``TarFile.members`` after every header:
-    in CPython 3.11 and 3.12 (checked: 3.11.14, 3.12.12) ``next()`` appends
-    every header to ``members`` even in stream mode (43k+ TarInfo objects
-    here), and iterating the TarFile itself indexes into that list. CPython
-    3.14 (checked: 3.14.2) skips the cache in stream mode, so there the clear is
-    a no-op. Other versions are not assumed either way; the clear is harmless.
+    Calls ``TarFile.next()`` and then ``TarFile.members.clear()`` after every
+    header. ``next()`` appends each header it reads to ``TarFile.members``, also
+    when the archive is opened with mode ``"r|gz"`` (checked on CPython 3.11.14,
+    3.12.12 and 3.14.2), so without the clear the list would hold all 43k+
+    TarInfo objects; iterating the TarFile itself would also index into that
+    list. (3.14's ``TarFile(stream=True)`` constructor flag, which skips the
+    caching, is a different thing from the ``"|"`` modes: ``tarfile.open`` does
+    not set it for them.)
     """
     try:
         with tarfile.open(path, mode="r|gz") as archive:
@@ -323,19 +326,49 @@ def _read_member(archive: tarfile.TarFile, member: tarfile.TarInfo, limit: int) 
     return handle.read()
 
 
+def _tsv_header(data: bytes, name: str) -> List[str]:
+    """The header row of a TSV; column names must be unique (else the export is refused)."""
+    header = next(csv.reader(io.StringIO(data.decode("utf-8")), delimiter="\t"), [])
+    seen: set = set()
+    repeated = sorted({column for column in header if column in seen or seen.add(column)})
+    if repeated:
+        raise OncoTaggerExportError(
+            f"{name}: repeated column name(s) {', '.join(map(repr, repeated))}; "
+            "which one counts would be a guess"
+        )
+    return header
+
+
 def _read_tsv(
     data: bytes, name: str, key: str, required: Tuple[str, ...] = ()
 ) -> Dict[str, Dict[str, str]]:
-    reader = csv.DictReader(io.StringIO(data.decode("utf-8")), delimiter="\t")
+    """Rows keyed by ``key``. Column names must be unique, and every row must have
+    exactly as many cells as the header (an explicitly blank cell is fine; a
+    missing or extra cell is a GeneReconcileError naming the file and line).
+    Fully empty lines are skipped.
+    """
+    header = _tsv_header(data, name)
     for column in (key, *required):
-        if not reader.fieldnames or column not in reader.fieldnames:
+        if column not in header:
             raise OncoTaggerExportError(f"{name}: no {column!r} column")
+    reader = csv.reader(io.StringIO(data.decode("utf-8")), delimiter="\t")
+    next(reader, None)
+    key_index = header.index(key)
     rows: Dict[str, Dict[str, str]] = {}
-    for row in reader:
-        gene = (row.get(key) or "").strip()
+    for cells in reader:
+        if not cells:
+            continue
+        if len(cells) != len(header):
+            gene = cells[key_index].strip() if key_index < len(cells) else ""
+            raise GeneReconcileError(
+                gene or name,
+                "tsv_row_width",
+                f"{name} line {reader.line_num}: {len(cells)} cells, the header has {len(header)}",
+            )
+        gene = cells[key_index].strip()
         if not gene:
             continue
-        values = {k: (v or "").strip() for k, v in row.items() if k}
+        values = {k: v.strip() for k, v in zip(header, cells) if k}
         previous = rows.get(gene)
         if previous is None:
             rows[gene] = values
@@ -709,7 +742,8 @@ def convert_record(
     """Map one OncoTagger gene record to a validated GeneAssessment.
 
     ``retracted_in_export`` is every PMID any record of the export marks as
-    retracted (:func:`retracted_pmids`); a PMID retracted in one gene is
+    retracted (collected by :func:`_read_tables` with
+    :func:`_record_retracted_pmids`); a PMID retracted in one gene is
     dropped from every gene. Raises GeneReconcileError when the gene cannot be
     represented faithfully.
     """
@@ -847,33 +881,50 @@ class GeneScores:
 NO_SCORES = GeneScores()
 
 
-def _score_columns(fieldnames: Optional[List[str]], name: str) -> Dict[str, str]:
-    """canonical column -> header of the one SCORE_HEADER_VARIANTS entry present."""
-    found = set(fieldnames or [])
-    matches = [v for v in SCORE_HEADER_VARIANTS if set(v.values()) <= found]
-    if len(matches) != 1:
-        expected = " or ".join(", ".join(v.values()) for v in SCORE_HEADER_VARIANTS)
-        problem = "both" if matches else "neither"
-        raise OncoTaggerExportError(
-            f"{name}: has {problem} of the known score header sets ({expected}); "
-            f"headers found: {', '.join(fieldnames or []) or 'none'}"
-        )
-    return matches[0]
+def _score_columns(header: List[str], name: str) -> Dict[str, str]:
+    """canonical column -> header, for the ONE score family scores.tsv uses.
+
+    Exactly one SCORE_HEADER_VARIANTS family must be present, complete, and no
+    column of the other family may appear (``central`` beside
+    ``stream1_score``/``stream2_score``/``central_score`` is ambiguous).
+    Unrelated columns (gene, level, label, s1_strength, ...) are ignored.
+    Column names are already unique (:func:`_tsv_header`).
+    """
+    present = set(header)
+    touched = [v for v in SCORE_HEADER_VARIANTS if present & set(v.values())]
+    expected = " or ".join(", ".join(v.values()) for v in SCORE_HEADER_VARIANTS)
+    found = ", ".join(header) or "none"
+    if len(touched) > 1:
+        problem = "columns from both known score header sets"
+    elif not touched or not set(touched[0].values()) <= present:
+        problem = "no complete known score header set"
+    else:
+        return touched[0]
+    raise OncoTaggerExportError(
+        f"{name}: has {problem} (expected exactly one of: {expected}); headers found: {found}"
+    )
+
+
+_SCORE_LITERAL_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
 def _parse_score(gene: str, column: str, raw: str) -> Optional[float]:
+    """A score in [0, 1], judged on the exact decimal literal, then as float.
+
+    Parsed with :class:`decimal.Decimal`, so ``1.00000000000000001`` (which
+    float rounds to 1.0) and ``-1e-400`` (float: -0.0) are out of range. Only
+    plain decimal literals are numbers here: inf, Infinity, underscores, hex
+    and the like are rejected. Blank / NA / nan are NULL.
+    """
     text = raw.strip()
     if text.lower() in _SCORE_NULLS:
         return None
-    try:
-        value = float(text)
-    except ValueError:
-        raise GeneReconcileError(
-            gene, "invalid_score", f"{column}={raw!r} is not a number"
-        ) from None
-    if not (0.0 <= value <= 1.0):  # also false for inf and nan
+    if not _SCORE_LITERAL_RE.fullmatch(text):
+        raise GeneReconcileError(gene, "invalid_score", f"{column}={raw!r} is not a number")
+    value = decimal.Decimal(text)
+    if not (value.is_finite() and 0 <= value <= 1):
         raise GeneReconcileError(gene, "invalid_score", f"{column}={raw!r} is outside [0, 1]")
-    return value
+    return float(value) + 0.0  # + 0.0 turns -0 into 0.0
 
 
 def gene_scores(gene: str, row: Optional[Dict[str, str]], columns: Dict[str, str]) -> GeneScores:
@@ -923,9 +974,7 @@ def _read_tables(path: Path) -> _Tables:
             if relative == TRIAGE_TSV:
                 tsvs[relative] = (digest, _read_tsv(data, relative, "gene", ("headline",)))
             elif relative == SCORES_TSV:
-                text = data.decode("utf-8")
-                header = next(csv.reader(io.StringIO(text), delimiter="\t"), [])
-                columns = _score_columns(header, relative)
+                columns = _score_columns(_tsv_header(data, relative), relative)
                 rows = _read_tsv(data, relative, "gene", tuple(columns.values()))
                 tsvs[relative] = (digest, rows)
                 score_columns = columns
@@ -1117,13 +1166,19 @@ async def _load_mysql(path: Path, info: ExportInfo, out: Optional[Path], stats: 
             for record, scores in iter_scored_assessments(path, info, stats):
                 handle.write(record.model_dump_json() + "\n")
                 yield record, scores
+            # Make the file durable BEFORE the last record is handed over: a
+            # write / flush / fsync / close error raises inside load_export's
+            # staging, so nothing is published.
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
             complete.append(True)
 
         result = await store.load_export(info, records())
         if result.status == "loaded":
             if not complete:  # pragma: no cover - load_export always drains the records
                 raise RuntimeError("load_export published without reading every record")
-            _promote(handle, tmp, out)
+            os.replace(tmp, out)  # the file is already flushed, fsynced and closed
             tmp = None
         else:  # already_loaded: nothing was converted; write the file on its own
             handle.close()
@@ -1132,11 +1187,18 @@ async def _load_mysql(path: Path, info: ExportInfo, out: Optional[Path], stats: 
             write_jsonl(iter_assessments(path, info, stats), out)
         return result
     finally:
-        if handle is not None and not handle.closed:
-            handle.close()
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
-        await store.close()
+        try:
+            if handle is not None and not handle.closed:
+                try:
+                    handle.close()
+                except Exception:  # the temp file is removed below anyway
+                    logger.warning("Could not close %s", tmp, exc_info=True)
+        finally:
+            try:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
+            finally:
+                await store.close()
 
 
 def main(argv: Optional[List[str]] = None) -> int:

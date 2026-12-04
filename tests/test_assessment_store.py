@@ -333,6 +333,24 @@ async def test_cli_failure_in_rename_keeps_existing_out(store, tmp_path, monkeyp
     assert await _live(store) == set()
 
 
+async def test_cli_jsonl_fsync_failure_stops_publication(store, tmp_path, monkeypatch):
+    import errno
+
+    path, info, out = await _cli_with_existing_out(store, tmp_path, monkeypatch)
+
+    def disk_full(fd):
+        raise OSError(errno.ENOSPC, "synthetic: no space left on device")
+
+    monkeypatch.setattr(oi.os, "fsync", disk_full)
+    argv = ["--tarball", str(path), "--load-mysql", "--out", str(out)]
+    with pytest.raises(OSError, match="no space left"):
+        await asyncio.to_thread(oi.main, argv)
+    _assert_out_untouched(out)
+    assert await _live(store) == set()  # never published
+    record = await store.get_import(info.export_id)
+    assert record.status == STATUS_FAILED and "no space left" in record.error
+
+
 # --- all-or-nothing exports (item: partial exports) --------------------------------
 
 

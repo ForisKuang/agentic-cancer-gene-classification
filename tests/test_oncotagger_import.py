@@ -943,3 +943,180 @@ def test_jsonl_is_byte_identical_with_and_without_scores_tsv(tmp_path):
     # iter_assessments still yields bare gene-assessment/1 records.
     info = oi.export_info(with_scores, oi.sha256_file(with_scores))
     assert all(isinstance(r, GeneAssessment) for r in oi.iter_assessments(with_scores, info))
+
+
+# --- round 3: ambiguous headers, exact score range, row width, durable JSONL -----
+
+
+def _replace_header(data: bytes, header: str) -> bytes:
+    """New header; rows padded/trimmed to its width (blank cells)."""
+    width = len(header.split("\t"))
+    rows = data.decode().rstrip("\n").split("\n")[1:]
+    rows = ["\t".join((r.split("\t") + [""] * width)[:width]) for r in rows]
+    return ("\n".join([header, *rows]) + "\n").encode()
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        # a repeated central_score: DictReader would silently keep the last one
+        "gene\tstream1_score\tstream2_score\tcentral_score\tcentral_score",
+        # a full modern family plus one old alias
+        "gene\tstream1_score\tstream2_score\tcentral_score\tcentral",
+        # a full old family plus one modern name
+        "gene\ts1_score\ts2_score\tcentral\tstream1_score",
+    ],
+)
+def test_ambiguous_score_headers_are_rejected(tmp_path, header):
+    change = _scores_mutation(lambda data: _replace_header(data, header))
+    with pytest.raises(oi.OncoTaggerExportError, match="scores.tsv: (repeated|has columns)"):
+        _convert(build_tarball(tmp_path, mutate=change))
+
+
+def test_unrelated_extra_score_columns_are_accepted(tmp_path):
+    header = "gene\ts1_score\ts2_score\tcentral\ts1_strength\ts2_strength\tlevel\tlabel"
+    change = _scores_mutation(lambda data: _replace_header(data, header))
+    scores = _scored(build_tarball(tmp_path, mutate=change))
+    assert scores["SYNTHOT1"] == oi.GeneScores(0.9123, 0.8876, 0.93456789)
+
+
+def test_repeated_column_name_in_triage_tsv_is_rejected(tmp_path):
+    def change(relative, data):
+        if relative.endswith("triage.tsv"):
+            lines = data.decode().rstrip("\n").split("\n")
+            lines[0] = lines[0].replace("\tdriver\t", "\theadline\t")
+            return ("\n".join(lines) + "\n").encode()
+        return data
+
+    with pytest.raises(oi.OncoTaggerExportError, match="triage.tsv: repeated column.*headline"):
+        _convert(build_tarball(tmp_path, mutate=change))
+
+
+@pytest.mark.parametrize("literal", ["1.00000000000000001", "-1e-400"])
+def test_score_range_is_checked_on_the_exact_decimal(tmp_path, literal):
+    assert 0.0 <= float(literal) <= 1.0  # float alone would accept it
+    change = _scores_mutation(lambda data: data.replace(b"0.4721", literal.encode()))
+    with pytest.raises(oi.GeneReconcileError) as excinfo:
+        _convert(build_tarball(tmp_path, mutate=change))
+    assert excinfo.value.reason == "invalid_score" and "outside [0, 1]" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("literal", ["inf", "Infinity", "-inf", "1_0", "0x1", "sNaN", "1e"])
+def test_non_decimal_score_literals_are_rejected(literal):
+    with pytest.raises(oi.GeneReconcileError, match="invalid_score"):
+        oi.gene_scores("G", {"c": literal}, {"central_score": "c"})
+
+
+@pytest.mark.parametrize(
+    ("literal", "value"),
+    [("0", 0.0), ("-0", 0.0), ("1", 1.0), ("1.000", 1.0), (".5", 0.5), ("5e-1", 0.5)],
+)
+def test_valid_score_literals(literal, value):
+    scores = oi.gene_scores("G", {"c": literal}, {"central_score": "c"})
+    assert scores.central_score == value and str(scores.central_score) == str(value)
+
+
+def _widen_or_trim(file_suffix: str, gene: str, change):
+    def mutate(relative, data):
+        if relative.endswith(file_suffix):
+            lines = data.decode().rstrip("\n").split("\n")
+            lines = [change(line) if line.split("\t")[0] == gene else line for line in lines]
+            return ("\n".join(lines) + "\n").encode()
+        return data
+
+    return mutate
+
+
+@pytest.mark.parametrize("file_suffix", ["triage.tsv", "manifest.tsv", "scores.tsv"])
+@pytest.mark.parametrize("kind", ["extra_cell", "missing_cell"])
+def test_tsv_row_width_must_match_the_header(tmp_path, file_suffix, kind):
+    def change(line):
+        return line + "\tEXTRA" if kind == "extra_cell" else line.rsplit("\t", 1)[0]
+
+    path = build_tarball(tmp_path, mutate=_widen_or_trim(file_suffix, "SYNTHOT2", change))
+    with pytest.raises(oi.GeneReconcileError) as excinfo:
+        _convert(path)
+    error = excinfo.value
+    assert error.reason == "tsv_row_width" and error.gene == "SYNTHOT2"
+    assert file_suffix in str(error) and "line 3" in str(error)
+
+
+def test_explicit_blank_cells_stay_valid(tmp_path):
+    # SYNTHOT3's triage row and scores row already end in explicit blanks; make
+    # the last manifest cell explicitly blank too.
+    path = build_tarball(
+        tmp_path,
+        mutate=_widen_or_trim(
+            "manifest.tsv", "SYNTHOT3", lambda line: line.rsplit("\t", 1)[0] + "\t"
+        ),
+    )
+    assert len(_convert(path)) == 4
+
+
+class _PublishingFakeStore(_FakeLoadStore):
+    published: list = []
+
+    async def load_export(self, info, records):
+        from src.pipeline.assessment_store import LoadResult
+
+        consumed = list(records)  # a staging failure would raise here
+        _PublishingFakeStore.published.append(info.export_id)  # the swap
+        return LoadResult(info.export_id, "loaded", len(consumed))
+
+
+def test_jsonl_fsync_failure_stops_publication(tarball, tmp_path, monkeypatch):
+    import errno
+
+    from src.pipeline import assessment_store
+
+    monkeypatch.setattr(_PublishingFakeStore, "published", [])
+    monkeypatch.setattr(assessment_store, "AssessmentStore", _PublishingFakeStore)
+
+    def disk_full(fd):
+        raise OSError(errno.ENOSPC, "synthetic: no space left on device")
+
+    monkeypatch.setattr(oi.os, "fsync", disk_full)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out = out_dir / "records.jsonl"
+    out.write_text("PREVIOUS\n")
+    with pytest.raises(OSError, match="no space left"):
+        oi.main(["--tarball", str(tarball), "--load-mysql", "--out", str(out)])
+    assert _PublishingFakeStore.published == []
+    assert out.read_text() == "PREVIOUS\n"
+    assert [p.name for p in out_dir.iterdir()] == ["records.jsonl"]
+
+
+def test_store_is_closed_and_temp_removed_even_if_closing_the_file_fails(
+    tarball, tmp_path, monkeypatch
+):
+    from src.pipeline import assessment_store
+
+    closed = []
+
+    class FailingStore(_FakeLoadStore):
+        mode = "publish_fails"
+
+        async def close(self):
+            closed.append(True)
+
+    real_temp = oi._temp_beside
+
+    def temp_with_bad_close(out):
+        handle, tmp = real_temp(out)
+        real_close = handle.close
+
+        def bad_close():
+            real_close()
+            raise OSError("synthetic close failure")
+
+        handle.close = bad_close
+        return handle, tmp
+
+    monkeypatch.setattr(assessment_store, "AssessmentStore", FailingStore)
+    monkeypatch.setattr(oi, "_temp_beside", temp_with_bad_close)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with pytest.raises(OSError, match="synthetic close failure"):
+        oi.main(["--tarball", str(tarball), "--load-mysql", "--out", str(out_dir / "r.jsonl")])
+    assert closed == [True] and list(out_dir.iterdir()) == []
