@@ -21,15 +21,23 @@ Everything below runs on one connection holding a MySQL named lock
 1. Reconcile the ledger (:meth:`reconcile`): a ``running`` row left by a load
    that died is resolved from the publication marker. If the live table holds
    rows with that ``export_id`` the swap happened, so the row becomes ``done``;
-   otherwise ``failed``. Leftover staging / old tables are dropped.
+   otherwise it was never published: ``superseded`` if a NEWER export of the
+   same series (same export_id up to its trailing YYYYMMDD) is live, since it
+   could no longer be published anyway, else ``failed`` (it will be retried).
+   Leftover staging / old tables are dropped.
 2. Same export_id + sha256 already ``done`` -> no-op (``already_loaded``).
+   Otherwise the ledger row becomes ``running`` in ONE guarded upsert, so a
+   concurrent :meth:`record_failure` (which takes no lock) inserting the same
+   export_id cannot make the load fail on a duplicate key.
    Same export_id with a DIFFERENT sha256 -> refused (exports are never
    overwritten). An export older than the producer's live export -> refused
    and recorded as ``superseded``, so the live snapshot only moves forward
    (export IDs must sort chronologically; ``oncotagger_outputs_<YYYYMMDD>`` does).
 3. Rows go into ``gene_assessments_staging`` (created LIKE the live table),
    after a copy of every OTHER producer's rows: an export replaces only its own
-   producer. Inserts are batched by row count and by bytes.
+   producer. Inserts are batched: at most 500 rows, and a batch is closed
+   before it would pass an 8 MiB target (a target, not a hard ceiling: one
+   row larger than that is still inserted, alone in its batch).
 4. Publish: ``RENAME TABLE live TO old, staging TO live`` swaps both names in
    one atomic statement, so readers see the complete old or new set. The
    newer-than-live check is repeated right before it.
@@ -43,17 +51,28 @@ A failure before step 4 drops staging, leaves the live table untouched and
 records the error. Rows another producer writes into the live table during a
 load would be lost; the importer is the only writer today, and any other
 producer must load through this class.
+
+The named lock is released explicitly; if RELEASE_LOCK cannot be confirmed
+the connection is closed instead of going back to the pool (MySQL frees a
+session's locks when it ends), so a pooled connection never keeps the lock.
+
+Requires MySQL 8.0.19 or later: the ledger upserts use the row alias form
+``INSERT ... VALUES (...) AS new ON DUPLICATE KEY UPDATE col = new.col``
+(the older ``VALUES(col)`` form is deprecated since 8.0.20). docker-compose
+runs ``mysql:8``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import aiomysql
 
@@ -67,8 +86,11 @@ STATUS_DONE = "done"
 STATUS_FAILED = "failed"
 STATUS_SUPERSEDED = "superseded"
 _INSERT_BATCH_ROWS = 500
-# Stay well under MySQL's default max_allowed_packet (64 MiB).
+# Batch TARGET, not a ceiling: a batch is closed before it would exceed this,
+# so batches stay well under MySQL's default max_allowed_packet (64 MiB), but a
+# single row larger than the target is still sent, alone in its batch.
 _INSERT_BATCH_BYTES = 8 * 1024 * 1024
+_EXPORT_SERIES_RE = re.compile(r"^(?P<series>.*?)(?P<date>[0-9]{8})$")
 _LOCK_TIMEOUT_SECONDS = 10
 _ERROR_MAX = 4000
 _PREFIX_RE = re.compile(r"[A-Za-z0-9_]{0,32}")
@@ -134,6 +156,28 @@ class LoadResult:
 
     def as_dict(self) -> Dict[str, Any]:
         return {"export_id": self.export_id, "status": self.status, "n_records": self.n_records}
+
+
+def _newer_in_series(candidate: str, export_id: str) -> bool:
+    """Whether ``candidate`` is a later export of the same series as ``export_id``.
+
+    A series is the export_id without its trailing YYYYMMDD
+    (``oncotagger_outputs_``); IDs without a trailing date never match.
+    """
+    a, b = _EXPORT_SERIES_RE.match(candidate), _EXPORT_SERIES_RE.match(export_id)
+    return bool(a and b and a["series"] == b["series"] and a["date"] > b["date"])
+
+
+async def _discard(conn: Any) -> None:
+    """End the MySQL session (and every lock it holds); errors only on cancellation."""
+    try:
+        # COM_QUIT, then close the socket: the server ends the session now.
+        await asyncio.wait_for(conn.ensure_closed(), timeout=5)
+    except Exception:
+        conn.close()  # transport-level close; the server notices the EOF
+    except BaseException:  # cancelled: still drop the session, then propagate
+        conn.close()
+        raise
 
 
 def _now() -> datetime:
@@ -261,12 +305,41 @@ class AssessmentStore:
             raise RuntimeError(f"another load holds {name}; try again later")
         return name
 
-    async def _release(self, cursor, name: str) -> None:
+    async def _release(self, cursor, name: str) -> bool:
+        """RELEASE_LOCK; True only if MySQL confirms this session released it."""
         try:
             await cursor.execute("SELECT RELEASE_LOCK(%s)", (name,))
-            await cursor.fetchone()
-        except Exception:  # the lock dies with the connection anyway
+            (released,) = await cursor.fetchone()
+        except Exception:
             logger.warning("Could not release %s", name, exc_info=True)
+            return False
+        if released != 1:
+            logger.warning("RELEASE_LOCK(%s) returned %r", name, released)
+            return False
+        return True
+
+    @asynccontextmanager
+    async def _locked(self) -> AsyncIterator[Any]:
+        """A cursor on a pooled connection that holds the load lock.
+
+        If the release is not confirmed, the connection is closed (COM_QUIT,
+        falling back to closing the socket), which ends the session and with it
+        the lock; aiomysql's pool drops a closed connection instead of reusing
+        it.
+        """
+        async with self._pool.acquire() as conn:
+            released = True
+            try:
+                async with conn.cursor() as cursor:
+                    await self._ensure_schema(cursor)
+                    name = await self._acquire(cursor)
+                    try:
+                        yield cursor
+                    finally:
+                        released = await self._release(cursor, name)
+            finally:
+                if not released:
+                    await _discard(conn)
 
     # --- assessment_imports ---------------------------------------------------
 
@@ -321,21 +394,7 @@ class AssessmentStore:
         ``done`` export or a ``running`` load. (Assignments run left to right,
         so ``status`` is set last.)
         """
-        now = _now()
-        t = self.imports_table
-        keep = f"{t}.status IN ('{STATUS_DONE}', '{STATUS_RUNNING}')"
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await cursor.execute(
-                    f"INSERT INTO {self.imports_table} (export_id, file_name, sha256, n_records, "
-                    f"status, started_at, finished_at, error) "
-                    f"VALUES (%s, %s, '', NULL, %s, %s, %s, %s) AS new "
-                    f"ON DUPLICATE KEY UPDATE "
-                    f"error = IF({keep}, {t}.error, new.error), "
-                    f"finished_at = IF({keep}, {t}.finished_at, new.finished_at), "
-                    f"status = IF({keep}, {t}.status, new.status)",
-                    (export_id, file_name[:255], STATUS_FAILED, now, now, error[:_ERROR_MAX]),
-                )
+        await self._upsert_unloaded(export_id, file_name, STATUS_FAILED, error)
 
     # --- reconcile ------------------------------------------------------------------
 
@@ -344,21 +403,20 @@ class AssessmentStore:
 
         Returns [(export_id, new status)].
         """
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await self._ensure_schema(cursor)
-                name = await self._acquire(cursor)
-                try:
-                    return await self._reconcile_locked(cursor)
-                finally:
-                    await self._release(cursor, name)
+        async with self._locked() as cursor:
+            return await self._reconcile_locked(cursor)
 
     async def _reconcile_locked(self, cursor) -> List[Tuple[str, str]]:
         await cursor.execute(
             f"SELECT export_id FROM {self.imports_table} WHERE status = %s", (STATUS_RUNNING,)
         )
+        running = [row[0] for row in await cursor.fetchall()]
+        live: List[str] = []
+        if running:
+            await cursor.execute(f"SELECT DISTINCT export_id FROM {self.table}")
+            live = [row[0] for row in await cursor.fetchall()]
         resolved = []
-        for (export_id,) in await cursor.fetchall():
+        for export_id in running:
             await cursor.execute(
                 f"SELECT COUNT(*) FROM {self.table} WHERE export_id = %s", (export_id,)
             )
@@ -375,14 +433,13 @@ class AssessmentStore:
                 resolved.append((export_id, STATUS_DONE))
                 logger.warning("Ledger: %s was published but not marked done; fixed", export_id)
             else:
-                await self._mark(
-                    cursor,
-                    export_id,
-                    status=STATUS_FAILED,
-                    finished_at=_now(),
-                    error="interrupted before publication (recovered by reconcile)",
-                )
-                resolved.append((export_id, STATUS_FAILED))
+                newer = [e for e in live if _newer_in_series(e, export_id)]
+                status = STATUS_SUPERSEDED if newer else STATUS_FAILED
+                error = "interrupted before publication (recovered by reconcile)"
+                if newer:
+                    error += f"; {max(newer)} is live, so it can no longer be published"
+                await self._mark(cursor, export_id, status=status, finished_at=_now(), error=error)
+                resolved.append((export_id, status))
         # Leftovers of an interrupted load: staging was never published, and
         # old is the previous snapshot already replaced by the live table.
         await self._drop_quietly(cursor, self.staging_table)
@@ -412,14 +469,8 @@ class AssessmentStore:
         oncotagger_import.ExportInfo). ``records`` is consumed lazily, so a
         no-op or refused load never converts anything.
         """
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await self._ensure_schema(cursor)
-                name = await self._acquire(cursor)
-                try:
-                    return await self._load_locked(cursor, export, records, producer)
-                finally:
-                    await self._release(cursor, name)
+        async with self._locked() as cursor:
+            return await self._load_locked(cursor, export, records, producer)
 
     async def _check_not_stale(self, cursor, export_id: str, producer: str) -> None:
         newer = [e for e in await self._live_export_ids(cursor, producer) if e > export_id]
@@ -431,11 +482,7 @@ class AssessmentStore:
 
     async def _load_locked(self, cursor, export, records, producer: str) -> LoadResult:
         await self._reconcile_locked(cursor)
-        await cursor.execute(
-            f"SELECT sha256, status FROM {self.imports_table} WHERE export_id = %s",
-            (export.export_id,),
-        )
-        existing = await cursor.fetchone()
+        existing = await self._ledger_row(cursor, export.export_id)
         if existing is not None and existing[1] == STATUS_DONE:
             if existing[0] == export.sha256:
                 logger.info("Export %s already loaded (sha256 matches)", export.export_id)
@@ -444,24 +491,8 @@ class AssessmentStore:
                 f"{export.export_id} is already loaded with sha256 {existing[0]}, but this file's "
                 f"sha256 is {export.sha256}; exports are never overwritten, so refusing"
             )
-        started = _now()
-        values = dict(
-            file_name=export.file_name[:255],
-            sha256=export.sha256,
-            n_records=None,
-            status=STATUS_RUNNING,
-            started_at=started,
-            finished_at=None,
-            error=None,
-        )
-        if existing is None:
-            await cursor.execute(
-                f"INSERT INTO {self.imports_table} (export_id, {', '.join(values)}) "
-                f"VALUES (%s, {', '.join(['%s'] * len(values))})",
-                (export.export_id, *values.values()),
-            )
-        else:  # an earlier failed, superseded or interrupted attempt: retry it
-            await self._mark(cursor, export.export_id, **values)
+        # New, or an earlier failed / superseded / interrupted attempt: retry it.
+        await self._mark_running(cursor, export)
 
         try:
             await self._check_not_stale(cursor, export.export_id, producer)
@@ -487,6 +518,66 @@ class AssessmentStore:
             )
         logger.info("Loaded %d %s assessment(s) from %s", count, producer, export.export_id)
         return LoadResult(export.export_id, "loaded", count)
+
+    async def _ledger_row(self, cursor, export_id: str) -> Optional[Tuple[str, str]]:
+        """(sha256, status) of ``export_id`` in the ledger, or None."""
+        await cursor.execute(
+            f"SELECT sha256, status FROM {self.imports_table} WHERE export_id = %s",
+            (export_id,),
+        )
+        return await cursor.fetchone()
+
+    async def _mark_running(self, cursor, export: Any) -> None:
+        """Insert or reset the ledger row to ``running`` in one statement.
+
+        Atomic against :meth:`record_failure`, which takes no lock: if it
+        inserted the row after :meth:`_ledger_row` looked, this updates that
+        row instead of failing on the duplicate key. A ``done`` row is never
+        touched (only locked code writes ``done``, so it cannot appear here;
+        the guard and the check below make sure). Assignments run left to
+        right, so ``status`` is set last.
+        """
+        t = self.imports_table
+        keep = f"{t}.status = '{STATUS_DONE}'"
+        columns = ("file_name", "sha256", "n_records", "started_at", "finished_at", "error")
+        updates = ", ".join(f"{c} = IF({keep}, {t}.{c}, new.{c})" for c in columns)
+        await cursor.execute(
+            f"INSERT INTO {t} (export_id, {', '.join(columns)}, status) "
+            f"VALUES (%s, %s, %s, NULL, %s, NULL, NULL, %s) AS new "
+            f"ON DUPLICATE KEY UPDATE {updates}, status = IF({keep}, {t}.status, new.status)",
+            (export.export_id, export.file_name[:255], export.sha256, _now(), STATUS_RUNNING),
+        )
+        row = await self._ledger_row(cursor, export.export_id)
+        if row is None or row[1] != STATUS_RUNNING:  # pragma: no cover - defensive
+            raise RuntimeError(f"could not mark {export.export_id} running (ledger: {row})")
+
+    async def mark_superseded(self, export_id: str, file_name: str, reason: str) -> None:
+        """Record that ``export_id`` will not be loaded because a newer export is live.
+
+        Used by the sync job for exports it skips WITHOUT downloading. One
+        conditional upsert, no lock: it never overwrites ``done`` or a
+        ``running`` load.
+        """
+        await self._upsert_unloaded(export_id, file_name, STATUS_SUPERSEDED, reason)
+
+    async def _upsert_unloaded(
+        self, export_id: str, file_name: str, status: str, error: str
+    ) -> None:
+        now = _now()
+        t = self.imports_table
+        keep = f"{t}.status IN ('{STATUS_DONE}', '{STATUS_RUNNING}')"
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    f"INSERT INTO {t} (export_id, file_name, sha256, n_records, "
+                    f"status, started_at, finished_at, error) "
+                    f"VALUES (%s, %s, '', NULL, %s, %s, %s, %s) AS new "
+                    f"ON DUPLICATE KEY UPDATE "
+                    f"error = IF({keep}, {t}.error, new.error), "
+                    f"finished_at = IF({keep}, {t}.finished_at, new.finished_at), "
+                    f"status = IF({keep}, {t}.status, new.status)",
+                    (export_id, file_name[:255], status, now, now, error[:_ERROR_MAX]),
+                )
 
     async def _record_unpublished(self, cursor, export_id: str, status: str, exc: BaseException):
         try:

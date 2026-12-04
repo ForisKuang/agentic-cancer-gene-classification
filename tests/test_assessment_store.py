@@ -44,10 +44,21 @@ SKIP_REASON = (
 
 
 # Only "cannot connect / not allowed" skips: tests/conftest.py refuses with
-# ConnectionRefusedError, and an unreachable server or bad credentials raise
-# OperationalError (2003 / 1045) or OSError. Anything else, like a DDL error in
-# ensure_schema, fails the test.
-_CONNECT_ERRORS = (ConnectionRefusedError, OperationalError, OSError)
+# ConnectionRefusedError; otherwise only these MySQL client/server codes:
+# 2002/2003/2005 cannot connect (socket, TCP, unknown host), 2013 connection
+# lost during the handshake, 1045 access denied, 1044 no access to the
+# database, 1049 unknown database. Any other error fails the test.
+MYSQL_UNAVAILABLE_CODES = frozenset({2002, 2003, 2005, 2013, 1044, 1045, 1049})
+
+
+def mysql_unavailable(exc: BaseException) -> bool:
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    return (
+        isinstance(exc, OperationalError)
+        and bool(exc.args)
+        and exc.args[0] in MYSQL_UNAVAILABLE_CODES
+    )
 
 
 @pytest.fixture
@@ -55,7 +66,9 @@ async def store():
     prefix = f"ot_test_{uuid.uuid4().hex[:8]}_"
     try:
         store = await AssessmentStore.create(prefix)
-    except _CONNECT_ERRORS as exc:
+    except Exception as exc:
+        if not mysql_unavailable(exc):
+            raise
         pytest.skip(f"{SKIP_REASON}: {exc}")
     try:
         await store.ensure_schema()
@@ -580,6 +593,96 @@ async def test_record_failure_never_overwrites_running_or_done(store, tmp_path):
     assert failed.status == STATUS_FAILED and failed.error == "second failure"
 
 
+def _prefix(store) -> str:
+    return store.table[: -len("gene_assessments")]
+
+
+async def test_failure_row_inserted_between_lookup_and_write_does_not_break_the_load(
+    store, tmp_path, monkeypatch
+):
+    """A download-failure upsert (no lock) lands after the loader looked up the
+    ledger and before it wrote 'running': the load must still go through."""
+    path, info = _export(tmp_path, "20261101")
+    other = await AssessmentStore.create(_prefix(store))  # another pod's connection
+    real_lookup = AssessmentStore._ledger_row
+    injected = []
+
+    async def lookup_then_race(self, cursor, export_id):
+        row = await real_lookup(self, cursor, export_id)
+        if not injected:
+            assert row is None
+            await other.record_failure(export_id, info.file_name, "synthetic racing failure")
+            injected.append(True)
+        return row
+
+    monkeypatch.setattr(AssessmentStore, "_ledger_row", lookup_then_race)
+    try:
+        result = await store.load_export(info, oi.iter_assessments(path, info))
+    finally:
+        await other.close()
+    assert injected and result.status == "loaded" and result.n_records == 4
+    record = await store.get_import(info.export_id)
+    assert record.status == STATUS_DONE and record.error is None
+    assert record.sha256 == info.sha256 and record.n_records == 4
+
+
+async def test_interrupted_older_load_with_a_newer_live_export_is_superseded(store, tmp_path):
+    """Recovery state: 20261201 is live; a 'running' row for 20261101 has no
+    live rows (that load died before publishing). It can never be published
+    now, so reconcile records it 'superseded' (not 'failed', which would
+    suggest a retry could succeed)."""
+    path, info = _export(tmp_path, "20261201")
+    await store.load_export(info, oi.iter_assessments(path, info))
+    _sync_query(
+        f"INSERT INTO {store.imports_table} (export_id, file_name, sha256, status, started_at) "
+        "VALUES ('oncotagger_outputs_20261101', 'oncotagger_outputs_20261101.tar.gz', "
+        "'', 'running', NOW())"
+    )
+    # An interrupted load NEWER than live stays retryable: 'failed'.
+    _sync_query(
+        f"INSERT INTO {store.imports_table} (export_id, file_name, sha256, status, started_at) "
+        "VALUES ('oncotagger_outputs_20270101', 'oncotagger_outputs_20270101.tar.gz', "
+        "'', 'running', NOW())"
+    )
+    resolved = dict(await store.reconcile())
+    assert resolved == {
+        "oncotagger_outputs_20261101": STATUS_SUPERSEDED,
+        "oncotagger_outputs_20270101": STATUS_FAILED,
+    }
+    older = await store.get_import("oncotagger_outputs_20261101")
+    assert "oncotagger_outputs_20261201 is live" in older.error
+    assert (await store.get_import(info.export_id)).status == STATUS_DONE
+
+
+async def test_unconfirmed_lock_release_closes_the_connection(store, tmp_path, monkeypatch):
+    path, info = _export(tmp_path, "20261101")
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            name = await store._lock_name(cursor)
+
+    async def release_not_confirmed(self, cursor, lock_name):
+        return False  # e.g. RELEASE_LOCK timed out or returned NULL/0
+
+    monkeypatch.setattr(AssessmentStore, "_release", release_not_confirmed)
+    assert (await store.load_export(info, oi.iter_assessments(path, info))).status == "loaded"
+    # The connection that still held the lock was closed, not pooled, so
+    # another session gets the lock right away.
+    # (In a thread: a blocking query on the event loop thread would stall it.)
+    got = await asyncio.to_thread(_sync_query, "SELECT GET_LOCK(%s, 2)", (name,))
+    assert got == [(1,)]
+    monkeypatch.undo()
+    assert await store.reconcile() == []  # the pool still works afterwards
+
+
+async def test_release_reports_failure_when_mysql_does_not_confirm(store):
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            # Never acquired by this session: RELEASE_LOCK returns 0 / NULL.
+            assert await store._release(cursor, "acgc:never-acquired") is False
+            name = await store._acquire(cursor)
+            assert await store._release(cursor, name) is True
+
+
 async def test_lock_name_includes_the_database(store):
     async with store._pool.acquire() as conn:
         async with conn.cursor() as cursor:
@@ -619,3 +722,23 @@ async def test_cli_refuses_an_older_export_cleanly(store, tmp_path, monkeypatch,
     capsys.readouterr()
     assert await asyncio.to_thread(oi.main, ["--tarball", str(old_path), "--load-mysql"]) == 3
     assert "older than the live" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("code", sorted(MYSQL_UNAVAILABLE_CODES))
+def test_store_fixture_skips_only_when_mysql_is_unavailable(code):
+    assert mysql_unavailable(OperationalError(code, "synthetic"))
+    assert mysql_unavailable(ConnectionRefusedError("refused by tests/conftest.py"))
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        OperationalError(1064, "synthetic SQL syntax error"),
+        OperationalError(1205, "synthetic lock wait timeout"),
+        OperationalError(),
+        OSError("synthetic disk error"),
+        RuntimeError("synthetic"),
+    ],
+)
+def test_store_fixture_does_not_hide_other_errors(exc):
+    assert not mysql_unavailable(exc)

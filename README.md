@@ -1139,7 +1139,12 @@ Pieces:
 `databricks-sdk` is a regular dependency (`uv sync` / `pip install .`). Local
 use needs only a downloaded tarball and, for `--load-mysql`, the MySQL from
 `docker compose up -d mysql` (or any MySQL configured with the usual `MYSQL_*` /
-`DB_URL` settings).
+`DB_URL` settings). The loader needs **MySQL 8.0.19 or later** (its ledger
+upserts use the `INSERT … AS new ON DUPLICATE KEY UPDATE` row alias);
+docker-compose runs `mysql:8`. Rows are inserted in batches of at most 500
+rows aimed at 8 MiB each; 8 MiB is a batch target, not a size limit (a single
+larger record is sent alone), so `max_allowed_packet` must exceed the largest
+record (the default 64 MiB does).
 
 ### Environment variables
 
@@ -1208,7 +1213,11 @@ URLs, so the workspace IP access list is the only egress rule the job needs.
 
 It exits 0 when it loaded an export or when nothing is new, and exits 1 on
 failure (also recorded in `assessment_imports.error`). Ledger statuses:
-`running`, `done`, `failed`, `superseded`. A draft Kubernetes
+`running`, `done`, `failed`, `superseded`. A `running` row left by a load that
+died is resolved on the next run: `done` if its rows are live, `superseded` if a
+newer export is live (it can never be published), otherwise `failed`. If MySQL
+does not confirm the release of the load lock, the job closes that connection
+(ending the session frees the lock) instead of reusing it. A draft Kubernetes
 CronJob is in
 [docs/k8s/oncotagger-sync-cronjob.yaml](docs/k8s/oncotagger-sync-cronjob.yaml).
 All of its values are placeholders.
