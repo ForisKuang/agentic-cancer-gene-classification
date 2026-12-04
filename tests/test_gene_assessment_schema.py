@@ -208,3 +208,70 @@ def test_runtime_only_rules_are_documented():
     doc = (ROOT / "docs" / "gene-assessment-format.md").read_text()
     for rule in ("Runtime-only rules", "twice", "own ID", "timezone", "one record per gene"):
         assert rule in doc
+
+
+# --- explicit "unknown" provenance (docs/gene-assessment-format.md#unknown-provenance) ---
+
+UNKNOWABLE_PROVENANCE = (
+    "produced_at", "code_version", "prompt_versions", "config_version",
+    "blinding_mode", "literature_cutoff_date",
+)
+
+
+def test_provenance_fields_accept_explicit_unknown_in_model_and_json_schema():
+    validator = _validator()
+    record = _valid()
+    for field in UNKNOWABLE_PROVENANCE:
+        record["provenance"][field] = "unknown"
+    assert not list(validator.iter_errors(record))
+    provenance = GeneAssessment.model_validate(record).provenance
+    assert provenance.unknown_fields() == list(UNKNOWABLE_PROVENANCE)
+
+
+def test_existing_fixtures_report_no_unknown_provenance():
+    for record in _records():
+        assert GeneAssessment.model_validate(record).provenance.unknown_fields() == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("produced_at", "n/a"),
+        ("produced_at", "Unknown"),
+        ("prompt_versions", {}),
+        ("prompt_versions", "none"),
+        ("blinding_mode", "partial"),
+        ("literature_cutoff_date", "UNKNOWN"),
+        ("literature_cutoff_date", ""),
+    ],
+)
+def test_only_the_exact_unknown_marker_is_accepted(field, value):
+    record = _set(_valid(), ("provenance", field), value)
+    with pytest.raises(ValidationError):
+        GeneAssessment.model_validate(record)
+    # Date strings are `format`-checked only, which JSON Schema validators treat as
+    # an annotation (see Runtime-only rules); the others the schema rejects too.
+    if field in ("prompt_versions", "blinding_mode"):
+        assert list(_validator().iter_errors(record))
+
+
+def test_unknown_still_cannot_be_omitted():
+    record = _valid()
+    del record["provenance"]["blinding_mode"]
+    with pytest.raises(ValidationError):
+        GeneAssessment.model_validate(record)
+
+
+def test_unknown_blinding_is_ignored_by_assessment_mode_by_default():
+    from src.pipeline.assessments import build_index
+
+    record = _valid()
+    record["provenance"]["blinding_mode"] = "unknown"
+    index = build_index([GeneAssessment.model_validate(record)], allow_synthetic=True)
+    assert len(index) == 0
+    assert index.ignored == {"blinding_mode:unknown": 1}
+
+
+def test_unknown_provenance_documented():
+    doc = (ROOT / "docs" / "gene-assessment-format.md").read_text()
+    assert "#### Unknown provenance" in doc

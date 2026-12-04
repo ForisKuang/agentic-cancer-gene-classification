@@ -72,14 +72,25 @@ meant to store these same records.
 |---|---|---|
 | `producer` | string | For example `oncotagger`. |
 | `run_id` | string | Producer run identifier. |
-| `produced_at` | ISO 8601 datetime **with offset** | When this record was produced. |
-| `code_version` | string | Git commit SHA or release tag of the producer code. |
+| `produced_at` | ISO 8601 datetime **with offset**, or `"unknown"` | When this record was produced. |
+| `code_version` | string | Git commit SHA or release tag of the producer code, or `"unknown"`. |
 | `model` | string | LLM used for fact extraction (for example the Bedrock model ID). |
-| `prompt_versions` | object, at least 1 entry | Prompt name → version or content hash, for every prompt that ran. |
-| `config_version` | string | Hash or tag of the effective rules and thresholds config. |
-| `blinding_mode` | `all_curated_blinded` \| `oncokb_blinded` \| `unblinded` | Which curated cancer-gene resources were hidden from the producer. |
-| `literature_cutoff_date` | `YYYY-MM-DD` | Latest date the retrieval covered. |
+| `prompt_versions` | object, at least 1 entry, or `"unknown"` | Prompt name → version or content hash, for every prompt that ran. |
+| `config_version` | string | Hash or tag of the effective rules and thresholds config, or `"unknown"`. |
+| `blinding_mode` | `all_curated_blinded` \| `oncokb_blinded` \| `unblinded` \| `unknown` | Which curated cancer-gene resources were hidden from the producer. |
+| `literature_cutoff_date` | `YYYY-MM-DD`, or `"unknown"` | Latest date the retrieval covered. |
 | `pmids_considered` | string[] | Every PMID the producer read for this gene, whether or not it supports a decision. |
+
+#### Unknown provenance
+
+A producer whose export does not record one of `produced_at`, `code_version`, `prompt_versions`,
+`config_version`, `blinding_mode` or `literature_cutoff_date` writes the exact string `"unknown"`
+for it. It must never guess a value. The key stays required, so a record still says explicitly what
+it does not know. `"unknown"` is not a value any consumer may rely on: ACGC's assessment mode ignores
+records whose `blinding_mode` is not `all_curated_blinded` by default
+(`ASSESSMENT_MODE_REQUIRE_FULL_BLINDING`), which includes `unknown`. The OncoTagger export importer
+([`src/pipeline/oncotagger_import.py`](../src/pipeline/oncotagger_import.py)) currently writes
+`"unknown"` for all six fields because the export has none of them.
 
 ### `decisions` (rule-based only)
 

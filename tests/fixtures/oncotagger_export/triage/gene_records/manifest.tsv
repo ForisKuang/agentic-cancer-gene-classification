@@ -1,0 +1,5 @@
+gene	subfolder	source_run	class
+SYNTHOT1	protein_coding	synthetic_run_a	II
+SYNTHOT2	protein_coding	synthetic_run_a	III
+SYNTHOT3	ncrna	synthetic_run_b	IV
+SYNTHOT4	pseudogene	synthetic_run_b	II

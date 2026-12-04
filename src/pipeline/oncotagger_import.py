@@ -1,0 +1,790 @@
+"""Convert an OncoTagger export tarball into ``gene-assessment/1`` records.
+
+Input: ``oncotagger_outputs_<YYYYMMDD>.tar.gz`` (about 374 MB compressed, 2.7 GB
+uncompressed) with one top directory ``oncotagger_outputs_<YYYYMMDD>/``:
+
+- ``triage/classes/triage.tsv``: the FINAL class per gene. Its ``headline``
+  column (Ia, Ib, IIa, IIb, IIIa, IIIb, IIIc, IV) is authoritative and can
+  disagree with the ``bucket`` inside the gene record; the headline always wins.
+- ``triage/gene_records/{protein_coding,ncrna,pseudogene}/genes/<GENE>.json``:
+  one JSON object per gene (~43,700 of them).
+- ``triage/gene_records/manifest.tsv``: gene, subfolder, source_run, class.
+- ``tags/`` and ``site/``: never read. Tag calls partly reflect curated
+  knowledge (OncoKB); nothing from them may reach a rule-based decision.
+
+Streaming and memory
+--------------------
+The archive is read with ``tarfile`` mode ``"r|gz"`` (forward-only stream);
+nothing is extracted to disk. The small TSVs may come AFTER the gene records
+in the archive, so conversion makes TWO sequential passes over the compressed
+file:
+
+1. pass 1 reads only ``triage.tsv`` and ``manifest.tsv`` into dicts keyed by
+   gene (~44k short rows, a few MB) and skips every other member;
+2. pass 2 streams the gene records, holding one record at a time.
+
+Peak memory is therefore the two TSV dicts plus one gene record, independent
+of archive size. Decompressing twice costs CPU, not memory.
+
+A two-pass read needs a re-readable source. A path is reopened. A non-seekable
+binary stream (e.g. an HTTP download) is first spooled, still compressed, to a
+temporary file in fixed-size chunks while its SHA-256 is computed
+(:func:`spool_stream`); disk use is the compressed size, memory one chunk.
+Buffering only the TSVs instead would be unbounded in the worst case (they
+can follow 2.7 GB of gene records), so it is not offered.
+
+Mapping (docs/gene-assessment-format.md, "Mapping from OncoTagger")
+------------------------------------------------------------------
+- bucket: ``headline`` from classes/triage.tsv (Ia/Ib -> I, IIa/IIb -> II,
+  IIIa-c -> III, IV); rule text and supporting IDs from ``four_class``.
+- levels: highest level per (OncoTree L1 code, category) from
+  ``per_cancer_type_level1``; supporting IDs from ``basis[<level>]``. OncoTagger
+  does not record IDs per (cancer type, level), so the IDs are the level's IDs
+  across all cancer types; the rule text says so and keeps ``basis_detail``
+  source/rule so drug-label-driven alterations stay traceable.
+- actionable: the export has no actionability field -> ``null`` (not decided).
+- provenance: run_id/model_id from the record (manifest ``source_run`` as a
+  fallback) and the export ID. Fields the export lacks are ``"unknown"``,
+  never guessed (docs/gene-assessment-format.md#unknown-provenance).
+- retracted abstracts are dropped from ``pmids_considered`` and from every
+  supporting-ID list (:func:`is_retracted_item`).
+- ``reviewed`` entries the producer flagged as alias noise and the triage
+  ``driver`` column are kept only as ``flagged_calls`` (never consumed).
+
+CLI::
+
+    python -m src.pipeline.oncotagger_import --tarball <path> --out <file.jsonl>
+    python -m src.pipeline.oncotagger_import --tarball <path> --load-mysql
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import csv
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import sys
+import tarfile
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import IO, Any, Dict, Iterable, Iterator, List, Optional, Tuple
+
+from pydantic import ValidationError
+
+from src.models.gene_assessment import LEVEL_LADDERS, UNKNOWN, GeneAssessment
+
+logger = logging.getLogger(__name__)
+
+PRODUCER = "oncotagger"
+EXPORT_NAME_RE = re.compile(r"^oncotagger_outputs_(?P<date>[0-9]{8})\.tar\.gz$")
+_TOP_DIR_RE = re.compile(r"^oncotagger_outputs_(?P<date>[0-9]{8})$")
+TRIAGE_TSV = "triage/classes/triage.tsv"
+MANIFEST_TSV = "triage/gene_records/manifest.tsv"
+_GENE_RECORD_RE = re.compile(r"^triage/gene_records/(?P<sub>[^/]+)/genes/(?P<file>[^/]+)\.json$")
+SPOOL_CHUNK_BYTES = 1024 * 1024
+# A gene record is ~60 KB on average; refuse absurd members instead of reading them.
+MAX_GENE_RECORD_BYTES = 64 * 1024 * 1024
+MAX_TSV_BYTES = 256 * 1024 * 1024
+
+HEADLINE_TO_BUCKET = {
+    "Ia": "I",
+    "Ib": "I",
+    "IIa": "II",
+    "IIb": "II",
+    "IIIa": "III",
+    "IIIb": "III",
+    "IIIc": "III",
+    "IV": "IV",
+}
+_LEVEL_CATEGORY = {
+    level: category for category, ladder in LEVEL_LADDERS.items() for level in ladder
+}
+_ASSESSMENT_ID_UNSAFE = re.compile(r"[^A-Za-z0-9._:-]")
+_RULE_MAX = 500
+
+
+class OncoTaggerExportError(RuntimeError):
+    """The tarball is not a usable OncoTagger export."""
+
+
+@dataclass(frozen=True)
+class ExportInfo:
+    export_id: str  # oncotagger_outputs_<YYYYMMDD>
+    export_date: str  # YYYYMMDD
+    file_name: str
+    sha256: str
+
+
+@dataclass
+class ConversionStats:
+    records: int = 0
+    skipped: Dict[str, int] = field(default_factory=dict)
+    retracted_pmids_dropped: int = 0
+    class_disagreements: int = 0
+    levels_without_ids: int = 0
+    unrepresentable_ids: int = 0
+
+    def skip(self, reason: str) -> None:
+        self.skipped[reason] = self.skipped.get(reason, 0) + 1
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "records": self.records,
+            "skipped": dict(sorted(self.skipped.items())),
+            "retracted_pmids_dropped": self.retracted_pmids_dropped,
+            "class_disagreements": self.class_disagreements,
+            "levels_without_ids": self.levels_without_ids,
+            "unrepresentable_ids": self.unrepresentable_ids,
+        }
+
+
+class _SkipGene(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+# --- source handling ---------------------------------------------------------
+
+
+def export_date_from_name(name: str) -> Optional[str]:
+    """YYYYMMDD from ``oncotagger_outputs_<YYYYMMDD>.tar.gz`` (any directory), else None."""
+    match = EXPORT_NAME_RE.match(PurePosixPath(name).name)
+    return match.group("date") if match else None
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(SPOOL_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def spool_stream(stream: IO[bytes], directory: Optional[str] = None) -> Tuple[Path, str, int]:
+    """Copy a (non-seekable) binary stream to a temp file in fixed-size chunks.
+
+    Returns (path, sha256, size). The caller deletes the file. Memory use is one
+    chunk; disk use is the compressed size of the stream.
+    """
+    digest = hashlib.sha256()
+    size = 0
+    handle = tempfile.NamedTemporaryFile(
+        prefix="oncotagger-export-", suffix=".tar.gz", dir=directory or None, delete=False
+    )
+    try:
+        with handle:
+            while True:
+                chunk = stream.read(SPOOL_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+                handle.write(chunk)
+    except BaseException:
+        Path(handle.name).unlink(missing_ok=True)
+        raise
+    return Path(handle.name), digest.hexdigest(), size
+
+
+@contextmanager
+def materialize(
+    source: "str | os.PathLike[str] | IO[bytes]", spool_dir: Optional[str] = None
+) -> Iterator[Tuple[Path, str]]:
+    """Yield (re-readable path, sha256) for a path or a binary stream.
+
+    A stream is spooled to a temp file (deleted on exit); a path is used as is.
+    """
+    if isinstance(source, (str, os.PathLike)):
+        path = Path(source)
+        if not path.is_file():
+            raise OncoTaggerExportError(f"Export tarball not found: {path}")
+        yield path, sha256_file(path)
+        return
+    path, digest, _size = spool_stream(source, spool_dir)
+    try:
+        yield path, digest
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _relative_member_name(name: str) -> Optional[str]:
+    """Member path below the ``oncotagger_outputs_<date>/`` top directory."""
+    parts = PurePosixPath(name.lstrip("./")).parts if name else ()
+    if len(parts) < 2 or not _TOP_DIR_RE.match(parts[0]):
+        return None
+    if any(part in ("..", "") for part in parts):
+        return None
+    return "/".join(parts[1:])
+
+
+def _iter_members(path: Path) -> Iterator[Tuple[str, tarfile.TarFile, tarfile.TarInfo]]:
+    """Forward-only walk over regular files: (relative name, archive, member)."""
+    try:
+        with tarfile.open(path, mode="r|gz") as archive:
+            for member in archive:
+                if not member.isfile():
+                    continue
+                relative = _relative_member_name(member.name)
+                if relative is None:
+                    continue
+                top = relative.split("/", 1)[0]
+                if top in ("tags", "site"):
+                    continue  # never read; see module docstring
+                yield relative, archive, member
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise OncoTaggerExportError(
+            f"{path.name}: unreadable tarball ({type(exc).__name__}: {exc})"
+        ) from exc
+
+
+def _read_member(archive: tarfile.TarFile, member: tarfile.TarInfo, limit: int) -> bytes:
+    if member.size > limit:
+        raise OncoTaggerExportError(
+            f"{member.name}: {member.size} bytes exceeds the {limit}-byte limit"
+        )
+    handle = archive.extractfile(member)
+    if handle is None:
+        raise OncoTaggerExportError(f"{member.name}: not a regular file")
+    return handle.read()
+
+
+def _read_tsv(
+    data: bytes, name: str, key: str, required: Tuple[str, ...] = ()
+) -> Dict[str, Dict[str, str]]:
+    reader = csv.DictReader(io.StringIO(data.decode("utf-8")), delimiter="\t")
+    for column in (key, *required):
+        if not reader.fieldnames or column not in reader.fieldnames:
+            raise OncoTaggerExportError(f"{name}: no {column!r} column")
+    rows: Dict[str, Dict[str, str]] = {}
+    for row in reader:
+        gene = (row.get(key) or "").strip()
+        if gene and gene not in rows:
+            rows[gene] = {k: (v or "").strip() for k, v in row.items() if k}
+    return rows
+
+
+# --- record mapping -------------------------------------------------------------
+
+
+def is_retracted_item(item: Dict[str, Any]) -> bool:
+    """Whether an ``items.abstracts[]`` entry is a retracted publication.
+
+    TODO(oncotagger-export): confirm the real marker against the export's
+    README_oncotagger_outputs_<date>.txt. The README says retracted abstracts
+    are still inside the records but this repo has no copy of it, so this checks
+    the plausible markers conservatively, in one place:
+    - a ``retracted`` (or ``is_retracted``) boolean;
+    - ``publication_types`` / ``pub_types`` containing "Retracted Publication"
+      (PubMed's publication type for a retracted article);
+    - a title starting with "Retracted:", "RETRACTED:" or "[Retracted".
+    """
+    if item.get("retracted") is True or item.get("is_retracted") is True:
+        return True
+    for key in ("publication_types", "pub_types", "publication_type"):
+        values = item.get(key)
+        if isinstance(values, str):
+            values = [values]
+        if isinstance(values, list) and any(
+            isinstance(v, str) and v.strip().lower() == "retracted publication" for v in values
+        ):
+            return True
+    title = str(item.get("title") or "").lstrip().lower()
+    return title.startswith(("retracted:", "[retracted"))
+
+
+def _item_pmid(item: Dict[str, Any]) -> Optional[str]:
+    raw = item.get("pmid") or item.get("id")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if text.upper().startswith("PMID:"):
+        text = text[5:].strip()
+    return text if re.fullmatch(r"[1-9][0-9]{0,9}", text) else None
+
+
+def _typed_id(raw: Any, stats: ConversionStats) -> Optional[Dict[str, str]]:
+    """OncoTagger typed ID -> EvidenceId dict; None for what the format cannot express."""
+    if not isinstance(raw, str):
+        stats.unrepresentable_ids += 1
+        return None
+    text = raw.strip()
+    prefix, sep, rest = text.partition(":")
+    kind = prefix.upper() if sep else ""
+    rest = rest.strip()
+    evidence: Optional[Dict[str, str]] = None
+    if kind == "PMID" and re.fullmatch(r"[1-9][0-9]{0,9}", rest):
+        evidence = {"type": "pmid", "id": rest}
+    elif kind == "NCT":
+        nct = rest if rest.upper().startswith("NCT") else f"NCT{rest}"
+        if re.fullmatch(r"NCT[0-9]{8}", nct.upper()):
+            evidence = {"type": "nct", "id": nct.upper()}
+    elif kind == "CDX" and rest:
+        evidence = {"type": "cdx", "id": rest}
+    elif kind == "FDAPGX" and rest:
+        evidence = {"type": "fda", "id": f"pgx:{rest}"}
+    elif kind == "FDA" and rest:
+        evidence = {"type": "fda", "id": rest}
+    elif re.match(r"https?://\S+$", text):
+        evidence = {"type": "url", "id": text}
+    elif kind in ("WEB", "URL") and re.match(r"https?://\S+$", rest):
+        evidence = {"type": "url", "id": rest}
+    if evidence is None or len(evidence["id"]) > 2048:
+        # e.g. GL:<source>:<id> (guideline adapters): not representable yet.
+        stats.unrepresentable_ids += 1
+        return None
+    return evidence
+
+
+def _evidence(
+    raw_ids: Iterable[Any], retracted: set, stats: ConversionStats
+) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    seen = set()
+    for raw in raw_ids or []:
+        evidence = _typed_id(raw, stats)
+        if evidence is None:
+            continue
+        if evidence["type"] == "pmid" and evidence["id"] in retracted:
+            continue
+        key = (evidence["type"], evidence["id"])
+        if key not in seen:
+            seen.add(key)
+            out.append(evidence)
+    return out
+
+
+def _flatten_basis(basis: Any) -> List[Any]:
+    if isinstance(basis, dict):
+        return [raw for values in basis.values() if isinstance(values, list) for raw in values]
+    if isinstance(basis, list):
+        return list(basis)
+    return []
+
+
+def _clip(text: str, limit: int = _RULE_MAX) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _strings(value: Any) -> List[str]:
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if isinstance(v, (str, int)) and str(v).strip()]
+    if isinstance(value, dict):
+        return [str(k).strip() for k in value if str(k).strip()]
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    return []
+
+
+def alias_noise_reviews(record: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """``reviewed`` entries the producer's review flagged as alias noise.
+
+    No filtering rule is invented here: these items stay where the producer put
+    them. Only the producer's own flag is surfaced. TODO(oncotagger-export):
+    confirm the marker; this accepts an explicit ``alias_noise`` /
+    ``alias_mismatch`` boolean on the entry or its ``review``, or "alias" in the
+    review note.
+    """
+    flagged = []
+    for entry in record.get("reviewed") or []:
+        if not isinstance(entry, dict):
+            continue
+        review = entry.get("review") if isinstance(entry.get("review"), dict) else {}
+        note = str(review.get("note") or "")
+        marked = any(
+            source.get(key) is True
+            for source in (entry, review)
+            for key in ("alias_noise", "alias_mismatch")
+        )
+        if marked or "alias" in note.lower():
+            flagged.append(
+                {
+                    "source": entry.get("source"),
+                    "id": entry.get("id"),
+                    "note": _clip(note, 300) if note else None,
+                }
+            )
+    return flagged
+
+
+def _levels(record: Dict[str, Any], retracted: set, stats: ConversionStats) -> List[Dict[str, Any]]:
+    per_type = record.get("per_cancer_type_level1") or {}
+    level_block = record.get("levels") if isinstance(record.get("levels"), dict) else {}
+    basis = record.get("basis") or level_block.get("basis") or {}
+    detail = record.get("basis_detail") or level_block.get("basis_detail") or {}
+    if not isinstance(per_type, dict) or not isinstance(basis, dict):
+        return []
+    decisions = []
+    for cancer_type in sorted(per_type):
+        best: Dict[str, str] = {}
+        for level in per_type.get(cancer_type) or []:
+            category = _LEVEL_CATEGORY.get(str(level))
+            if category is None:
+                continue  # *_candidate, blocked, web_* ...: not decisions
+            ladder = LEVEL_LADDERS[category]
+            if category not in best or ladder.index(level) < ladder.index(best[category]):
+                best[category] = str(level)
+        for category in LEVEL_LADDERS:
+            if category not in best:
+                continue
+            level = best[category]
+            ids = _evidence(basis.get(level) or [], retracted, stats)
+            if not ids:
+                stats.levels_without_ids += 1
+                continue
+            sources = []
+            for entry in detail.get(level) or []:
+                if isinstance(entry, dict):
+                    sources.append(
+                        f"source={entry.get('source')}; rule={entry.get('rule')}; "
+                        f"alteration={entry.get('alteration')}"
+                    )
+            rule = (
+                f"OncoTagger level {level} for {cancer_type} (per_cancer_type_level1). Supporting IDs "
+                f"are the export's level-{level} basis across all cancer types (not recorded per "
+                "cancer type)."
+            )
+            if sources:
+                rule += " basis_detail: " + " | ".join(sources)
+            decisions.append(
+                {
+                    "cancer_type": str(cancer_type),
+                    "category": category,
+                    "level": level,
+                    "rule": _clip(rule),
+                    "supporting_ids": ids,
+                }
+            )
+    return decisions
+
+
+def _assessment_id(export_date: str, hgnc_id: Optional[str], symbol: str) -> str:
+    key = hgnc_id or _ASSESSMENT_ID_UNSAFE.sub("_", symbol)
+    return f"{PRODUCER}:{export_date}:{key}"[:128]
+
+
+def convert_record(
+    record: Dict[str, Any],
+    triage_row: Optional[Dict[str, str]],
+    manifest_row: Optional[Dict[str, str]],
+    export: ExportInfo,
+    stats: Optional[ConversionStats] = None,
+) -> GeneAssessment:
+    """Map one OncoTagger gene record to a validated GeneAssessment.
+
+    Raises _SkipGene when the gene cannot be represented faithfully.
+    """
+    stats = stats if stats is not None else ConversionStats()
+    symbol = str(record.get("gene") or "").strip()
+    if not symbol:
+        raise _SkipGene("no_gene_symbol")
+    if triage_row is None:
+        raise _SkipGene("not_in_triage_tsv")
+    headline = triage_row.get("headline", "")
+    bucket = HEADLINE_TO_BUCKET.get(headline)
+    if bucket is None:
+        raise _SkipGene("unknown_headline")
+
+    hgnc_id = str(record.get("hgnc_id") or "").strip() or None
+    if hgnc_id is not None and not re.fullmatch(r"HGNC:[0-9]+", hgnc_id):
+        hgnc_id = None
+
+    abstracts = (record.get("items") or {}).get("abstracts") or []
+    retracted = set()
+    considered: List[str] = []
+    for item in abstracts:
+        if not isinstance(item, dict):
+            continue
+        pmid = _item_pmid(item)
+        if pmid is None:
+            continue
+        if is_retracted_item(item):
+            retracted.add(pmid)
+        elif pmid not in considered:
+            considered.append(pmid)
+    considered = [pmid for pmid in considered if pmid not in retracted]
+    stats.retracted_pmids_dropped += len(retracted)
+
+    four_class = record.get("four_class") if isinstance(record.get("four_class"), dict) else {}
+    record_class = str(four_class.get("class") or record.get("bucket") or "").strip()
+    agrees = record_class == bucket
+    if not agrees:
+        stats.class_disagreements += 1
+    if agrees and four_class.get("rule"):
+        rule = f"{four_class['rule']} (OncoTagger headline {headline})"
+    elif agrees:
+        rule = f"OncoTagger final triage headline {headline} (triage/classes/triage.tsv)"
+    else:
+        rule = (
+            f"OncoTagger final triage headline {headline} (triage/classes/triage.tsv); the gene "
+            f"record's own class {record_class or 'none'} is superseded. Supporting IDs are the "
+            "record's four_class basis."
+        )
+    floor = four_class.get("class_before_curated_floor")
+    if floor:
+        rule += f" Raised from class {floor} by the curated-database floor."
+    subtypes = [headline]
+    if agrees:
+        subtypes += _strings(four_class.get("class_i_ii_subtypes"))
+        subtypes += _strings(four_class.get("class_iii_subtype"))
+
+    model = str(record.get("model_id") or "").strip() or UNKNOWN
+    source_run = str(record.get("run_id") or (manifest_row or {}).get("source_run") or "").strip()
+    run_id = f"{export.export_id}:{source_run or UNKNOWN}"[:128]
+
+    flagged: List[Dict[str, Any]] = []
+    noise = alias_noise_reviews(record)
+    if noise:
+        flagged.append({"name": "review:alias_noise", "value": noise})
+    driver = triage_row.get("driver", "")
+    if driver:
+        flagged.append({"name": "triage:driver", "value": driver})
+
+    payload = {
+        "schema_version": "gene-assessment/1",
+        "assessment_id": _assessment_id(export.export_date, hgnc_id, symbol),
+        "synthetic": False,
+        "gene": {
+            "hgnc_id": hgnc_id,
+            "symbol": symbol,
+            "aliases_searched": _strings((record.get("retrieval") or {}).get("aliases")),
+        },
+        "provenance": {
+            "producer": PRODUCER,
+            "run_id": run_id,
+            # Not in the export: explicit "unknown", never a guess.
+            "produced_at": UNKNOWN,
+            "code_version": UNKNOWN,
+            "model": model[:128],
+            "prompt_versions": UNKNOWN,
+            "config_version": UNKNOWN,
+            "blinding_mode": UNKNOWN,
+            "literature_cutoff_date": UNKNOWN,
+            "pmids_considered": considered,
+        },
+        "decisions": {
+            "bucket": {
+                "value": bucket,
+                "rule": _clip(rule),
+                "subtypes": list(dict.fromkeys(subtypes)),
+                "supporting_ids": _evidence(
+                    _flatten_basis(four_class.get("basis")), retracted, stats
+                ),
+            },
+            "cancer_relevant": bucket != "IV",
+            "actionable": {
+                "value": None,
+                "rule": "Not decided: the OncoTagger export has no actionability field.",
+                "supporting_ids": [],
+            },
+            "cancer_type_vocabulary": str(record.get("vocabulary") or "oncotree_level1"),
+            "levels": _levels(record, retracted, stats),
+        },
+        "flagged_calls": flagged,
+    }
+    if len(symbol) > 64:
+        raise _SkipGene("symbol_too_long")
+    try:
+        return GeneAssessment.model_validate(payload)
+    except ValidationError as exc:
+        logger.warning("OncoTagger record %s does not validate: %s", symbol, exc.errors()[0]["msg"])
+        raise _SkipGene("invalid_record") from exc
+
+
+# --- archive conversion -------------------------------------------------------
+
+
+@dataclass
+class _Tables:
+    triage: Dict[str, Dict[str, str]]
+    manifest: Dict[str, Dict[str, str]]
+
+
+def _read_tables(path: Path) -> _Tables:
+    """Pass 1: only the small TSVs."""
+    triage = manifest = None
+    for relative, archive, member in _iter_members(path):
+        if relative == TRIAGE_TSV:
+            triage = _read_tsv(
+                _read_member(archive, member, MAX_TSV_BYTES), relative, "gene", ("headline",)
+            )
+        elif relative == MANIFEST_TSV:
+            manifest = _read_tsv(_read_member(archive, member, MAX_TSV_BYTES), relative, "gene")
+    if triage is None:
+        raise OncoTaggerExportError(f"{path.name}: no {TRIAGE_TSV}")
+    return _Tables(triage=triage, manifest=manifest or {})
+
+
+def iter_assessments(
+    path: Path, export: ExportInfo, stats: Optional[ConversionStats] = None
+) -> Iterator[GeneAssessment]:
+    """Two sequential streaming passes over ``path``; yields one record per gene.
+
+    At most one record per gene: a later record for a symbol or HGNC ID already
+    emitted is skipped (``duplicate_gene``), so the output obeys the file rule.
+    """
+    stats = stats if stats is not None else ConversionStats()
+    tables = _read_tables(path)
+    seen_symbols: set = set()
+    seen_hgnc: set = set()
+    for relative, archive, member in _iter_members(path):
+        if not _GENE_RECORD_RE.match(relative):
+            continue
+        try:
+            record = json.loads(_read_member(archive, member, MAX_GENE_RECORD_BYTES))
+            if not isinstance(record, dict):
+                raise _SkipGene("not_a_json_object")
+            symbol = str(record.get("gene") or "").strip()
+            assessment = convert_record(
+                record, tables.triage.get(symbol), tables.manifest.get(symbol), export, stats
+            )
+        except json.JSONDecodeError:
+            stats.skip("unparseable_json")
+            logger.warning("%s: not valid JSON; skipped", relative)
+            continue
+        except _SkipGene as skip:
+            stats.skip(skip.reason)
+            continue
+        key_symbol = assessment.gene.symbol.upper()
+        if key_symbol in seen_symbols or (
+            assessment.gene.hgnc_id and assessment.gene.hgnc_id in seen_hgnc
+        ):
+            stats.skip("duplicate_gene")
+            continue
+        seen_symbols.add(key_symbol)
+        if assessment.gene.hgnc_id:
+            seen_hgnc.add(assessment.gene.hgnc_id)
+        stats.records += 1
+        yield assessment
+
+
+def export_info(
+    path: Path, sha256: str, file_name: Optional[str] = None, export_date: Optional[str] = None
+) -> ExportInfo:
+    name = file_name or path.name
+    date = export_date or export_date_from_name(name)
+    if not date or not re.fullmatch(r"[0-9]{8}", date):
+        raise OncoTaggerExportError(
+            f"{name}: cannot tell the export date; expected oncotagger_outputs_<YYYYMMDD>.tar.gz "
+            "or pass --export-date"
+        )
+    return ExportInfo(
+        export_id=f"oncotagger_outputs_{date}", export_date=date, file_name=name, sha256=sha256
+    )
+
+
+def write_jsonl(records: Iterable[GeneAssessment], out: Path) -> int:
+    """Write records to ``out`` atomically (temp file + rename); returns the count."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".partial")
+    count = 0
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(record.model_dump_json() + "\n")
+                count += 1
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return count
+
+
+# --- CLI ------------------------------------------------------------------------
+
+
+async def _load_mysql(path: Path, info: ExportInfo, out: Optional[Path], stats: ConversionStats):
+    from src.pipeline.assessment_store import AssessmentStore
+
+    store = await AssessmentStore.create()
+    try:
+        await store.ensure_schema()
+
+        def records() -> Iterator[GeneAssessment]:
+            if out is None:
+                yield from iter_assessments(path, info, stats)
+                return
+            # Write the JSONL as the records stream into MySQL (one conversion).
+            tmp = out.with_name(out.name + ".partial")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    for record in iter_assessments(path, info, stats):
+                        handle.write(record.model_dump_json() + "\n")
+                        yield record
+                os.replace(tmp, out)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+        result = await store.load_export(info, records())
+        if out is not None and result.status == "already_loaded":
+            write_jsonl(iter_assessments(path, info, stats), out)
+        return result
+    finally:
+        await store.close()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m src.pipeline.oncotagger_import",
+        description="Convert an OncoTagger export tarball to gene-assessment/1 records.",
+    )
+    parser.add_argument("--tarball", required=True, help="oncotagger_outputs_<YYYYMMDD>.tar.gz")
+    parser.add_argument("--out", help="Write the records to this .jsonl file")
+    parser.add_argument(
+        "--load-mysql",
+        action="store_true",
+        help="Load the records into MySQL gene_assessments (staging table + swap)",
+    )
+    parser.add_argument("--export-date", help="YYYYMMDD, if the file name does not carry it")
+    args = parser.parse_args(argv)
+    if not args.out and not args.load_mysql:
+        parser.error("give --out, --load-mysql, or both")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+    tarball = Path(args.tarball)
+    out = Path(args.out) if args.out else None
+    stats = ConversionStats()
+    try:
+        with materialize(tarball) as (path, digest):
+            info = export_info(path, digest, file_name=tarball.name, export_date=args.export_date)
+            if args.load_mysql:
+                result = asyncio.run(_load_mysql(path, info, out, stats))
+                print(
+                    json.dumps(
+                        {
+                            "export_id": info.export_id,
+                            "load": result.as_dict(),
+                            "conversion": stats.as_dict(),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                write_jsonl(iter_assessments(path, info, stats), out)
+                print(
+                    json.dumps(
+                        {
+                            "export_id": info.export_id,
+                            "out": str(out),
+                            "conversion": stats.as_dict(),
+                        },
+                        indent=2,
+                    )
+                )
+    except OncoTaggerExportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

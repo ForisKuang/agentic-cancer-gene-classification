@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -31,6 +31,11 @@ EvidenceType = Literal["pmid", "nct", "fda", "cdx", "url"]
 Bucket = Literal["I", "II", "III", "IV"]
 LevelCategory = Literal["sensitivity", "resistance", "diagnostic", "prognostic", "functional"]
 BlindingMode = Literal["all_curated_blinded", "oncokb_blinded", "unblinded"]
+# Explicit marker for a provenance value the producer's export does not record
+# (docs/gene-assessment-format.md#unknown-provenance). Never a guess: a field
+# is either the real value or exactly this string.
+UNKNOWN = "unknown"
+Unknown = Literal["unknown"]
 
 # Highest-first ladder per category (OncoKB-style labels as OncoTagger emits them).
 LEVEL_LADDERS: Dict[str, List[str]] = {
@@ -107,26 +112,31 @@ class Provenance(_Strict):
         min_length=1, max_length=64, description="Tool that produced the record, e.g. 'oncotagger'."
     )
     run_id: str = Field(min_length=1, max_length=128)
-    produced_at: datetime = Field(description="When this record was produced (ISO 8601 with timezone).")
+    produced_at: Union[datetime, Unknown] = Field(
+        description="When this record was produced (ISO 8601 with timezone), or 'unknown'."
+    )
     code_version: str = Field(
-        min_length=1, max_length=128, description="Producer code version: git commit SHA or release tag."
+        min_length=1,
+        max_length=128,
+        description="Producer code version: git commit SHA or release tag, or 'unknown'.",
     )
     model: str = Field(min_length=1, max_length=128, description="LLM used for fact extraction.")
-    prompt_versions: Dict[str, str] = Field(
-        min_length=1,
-        description="Prompt name -> version or content hash, for every prompt that ran.",
+    prompt_versions: Union[Annotated[Dict[str, str], Field(min_length=1)], Unknown] = Field(
+        description="Prompt name -> version or content hash, for every prompt that ran, or 'unknown'.",
     )
     config_version: str = Field(
-        min_length=1, max_length=128, description="Hash or tag of the effective rule/threshold config."
+        min_length=1,
+        max_length=128,
+        description="Hash or tag of the effective rule/threshold config, or 'unknown'.",
     )
-    blinding_mode: BlindingMode = Field(
+    blinding_mode: Union[BlindingMode, Unknown] = Field(
         description=(
-            "Which curated cancer-gene resources were hidden from the producer's LLM and rules. "
-            "Consumers may refuse anything but all_curated_blinded."
+            "Which curated cancer-gene resources were hidden from the producer's LLM and rules, "
+            "or 'unknown'. Consumers may refuse anything but all_curated_blinded."
         )
     )
-    literature_cutoff_date: date = Field(
-        description="Latest publication / search date the retrieval covered (YYYY-MM-DD)."
+    literature_cutoff_date: Union[date, Unknown] = Field(
+        description="Latest publication / search date the retrieval covered (YYYY-MM-DD), or 'unknown'."
     )
     pmids_considered: List[str] = Field(
         default_factory=list,
@@ -136,10 +146,16 @@ class Provenance(_Strict):
 
     @field_validator("produced_at")
     @classmethod
-    def _tz_aware(cls, value: datetime) -> datetime:
-        if value.tzinfo is None:
+    def _tz_aware(cls, value: Union[datetime, str]) -> Union[datetime, str]:
+        if isinstance(value, datetime) and value.tzinfo is None:
             raise ValueError("produced_at must include a timezone offset")
         return value
+
+    def unknown_fields(self) -> List[str]:
+        """Provenance fields the producer recorded as 'unknown'."""
+        names = ("produced_at", "code_version", "prompt_versions", "config_version",
+                 "blinding_mode", "literature_cutoff_date")
+        return [name for name in names if getattr(self, name) == UNKNOWN]
 
     @field_validator("pmids_considered")
     @classmethod

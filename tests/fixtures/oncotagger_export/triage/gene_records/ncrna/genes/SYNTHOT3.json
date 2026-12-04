@@ -1,0 +1,68 @@
+{
+ "_synthetic": "SYNTHETIC test fixture: invented gene, not OncoTagger output",
+ "basis": {},
+ "basis_detail": {},
+ "bucket": "IV",
+ "cancer_codes_level1": [],
+ "cancer_codes_unmapped": [],
+ "cancer_type_tiers": {},
+ "cost": {
+  "usd": 0.0
+ },
+ "evidence_filters": {},
+ "features": {
+  "synthetic_feature": 1
+ },
+ "four_class": {
+  "basis": {},
+  "class": "IV",
+  "class_i_ii_subtypes": [],
+  "class_iii_subtype": null,
+  "label": "SYNTHETIC none",
+  "rule": "SYNTHETIC: fewer than 2 usable cancer abstracts"
+ },
+ "gene": "SYNTHOT3",
+ "hgnc_id": "HGNC:999103",
+ "items": {
+  "abstracts": [],
+  "fda_cdx": [],
+  "fda_pgx_toxicity": [],
+  "trials": [],
+  "web": []
+ },
+ "levels": {
+  "flags": [],
+  "functional_direction": {
+   "oncogenic": 0,
+   "tumor_suppressive": 0
+  },
+  "functional_level": null,
+  "gate_pass": false,
+  "headline_level": null,
+  "highest_diagnostic_level": null,
+  "highest_prognostic_level": null,
+  "highest_resistance_level": null,
+  "highest_sensitive_level": null
+ },
+ "model_id": "synthetic-extractor-model",
+ "n_items": 0,
+ "n_reviewed": 0,
+ "n_usable_abstracts": 0,
+ "per_cancer_type_level1": {},
+ "per_cancer_type_unresolved": [],
+ "retrieval": {
+  "aliases": [],
+  "counts": {},
+  "queries": [
+   "SYNTHETIC query"
+  ]
+ },
+ "reviewed": [],
+ "run_id": "synthetic_run_b",
+ "s2": {},
+ "seconds": 1.0,
+ "source_scores": {
+  "synthetic": 0.5
+ },
+ "vocabulary": "oncotree_level1"
+}

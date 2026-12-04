@@ -1,0 +1,133 @@
+{
+ "_synthetic": "SYNTHETIC test fixture: invented gene, not OncoTagger output",
+ "basis": {
+  "1": [
+   "FDA:synthdrug4",
+   "CDX:SYNTHETIC CDx Assay|P990001"
+  ]
+ },
+ "basis_detail": {
+  "1": [
+   {
+    "alteration": "SYNTHETIC label-defined amplification",
+    "cancer_types": [
+     "SYNTHETIC skin"
+    ],
+    "drugs": [
+     "synthdrug4"
+    ],
+    "n": 0,
+    "phase": null,
+    "rule": "SYNTHETIC: drug label indication",
+    "source": "fda_label"
+   }
+  ]
+ },
+ "bucket": "II",
+ "cancer_codes_level1": [
+  "SKIN"
+ ],
+ "cancer_codes_unmapped": [],
+ "cancer_type_tiers": {},
+ "cost": {
+  "usd": 0.0
+ },
+ "evidence_filters": {},
+ "features": {
+  "synthetic_feature": 1
+ },
+ "four_class": {
+  "basis": {
+   "biomarker": [
+    "FDA:synthdrug4",
+    "CDX:SYNTHETIC CDx Assay|P990001",
+    "PMID:91000021"
+   ]
+  },
+  "class": "II",
+  "class_i_ii_subtypes": [
+   "IIb"
+  ],
+  "class_iii_subtype": null,
+  "label": "SYNTHETIC biomarker",
+  "rule": "SYNTHETIC: FDA label lists the biomarker"
+ },
+ "gene": "SYNTHOT4",
+ "hgnc_id": null,
+ "items": {
+  "abstracts": [
+   {
+    "extraction": {
+     "roles": [
+      {
+       "alteration": "mutation",
+       "analysis_type": "synthetic",
+       "biomarker_context": null,
+       "cancer_types": [
+        "LUNG"
+       ],
+       "diagnosis_defining": false,
+       "drugs": [],
+       "effect": "synthetic",
+       "guideline_quote": null,
+       "guideline_statement": false,
+       "resistance_kind": null,
+       "result_strength": "moderate",
+       "role": "biomarker",
+       "selected_by_biomarker": false
+      }
+     ]
+    },
+    "pmid": "91000021",
+    "title": "SYNTHETIC study twenty-one"
+   }
+  ],
+  "fda_cdx": [
+   {
+    "id": "CDX:SYNTHETIC CDx Assay|P990001"
+   }
+  ],
+  "fda_pgx_toxicity": [],
+  "trials": [],
+  "web": []
+ },
+ "levels": {
+  "flags": [],
+  "functional_direction": {
+   "oncogenic": 0,
+   "tumor_suppressive": 0
+  },
+  "functional_level": null,
+  "gate_pass": true,
+  "headline_level": "1",
+  "highest_diagnostic_level": null,
+  "highest_prognostic_level": null,
+  "highest_resistance_level": null,
+  "highest_sensitive_level": "1"
+ },
+ "model_id": "synthetic-extractor-model",
+ "n_items": 0,
+ "n_reviewed": 0,
+ "n_usable_abstracts": 0,
+ "per_cancer_type_level1": {
+  "SKIN": [
+   "1"
+  ]
+ },
+ "per_cancer_type_unresolved": [],
+ "retrieval": {
+  "aliases": [],
+  "counts": {},
+  "queries": [
+   "SYNTHETIC query"
+  ]
+ },
+ "reviewed": [],
+ "run_id": "synthetic_run_b",
+ "s2": {},
+ "seconds": 1.0,
+ "source_scores": {
+  "synthetic": 0.5
+ },
+ "vocabulary": "oncotree_level1"
+}
