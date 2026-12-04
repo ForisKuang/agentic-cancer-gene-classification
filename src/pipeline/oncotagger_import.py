@@ -36,18 +36,36 @@ can follow 2.7 GB of gene records), so it is not offered.
 Mapping (docs/gene-assessment-format.md, "Mapping from OncoTagger")
 ------------------------------------------------------------------
 - bucket: ``headline`` from classes/triage.tsv (Ia/Ib -> I, IIa/IIb -> II,
-  IIIa-c -> III, IV); rule text and supporting IDs from ``four_class``.
+  IIIa-c -> III, IV); rule text and supporting IDs from ``four_class``. The
+  exact headline is ``decisions.bucket.subtypes == [headline]`` (always one
+  element; the record's own subtypes are never added) and is what
+  ``gene_assessments.final_class`` stores.
 - levels: highest level per (OncoTree L1 code, category) from
   ``per_cancer_type_level1``; supporting IDs from ``basis[<level>]``. OncoTagger
   does not record IDs per (cancer type, level), so the IDs are the level's IDs
   across all cancer types; the rule text says so and keeps ``basis_detail``
   source/rule so drug-label-driven alterations stay traceable.
+- gene-wide levels: the record's ``levels`` block (highest_*_level,
+  functional_level) becomes ``LevelDecision`` entries with
+  ``cancer_type: null``; functional_direction, headline_level, gate_pass and
+  flags are kept in their rule text.
+
+Completeness
+------------
+An export is all-or-nothing: any gene record that cannot be converted
+(unparseable JSON, no or unknown headline, a malformed HGNC ID, a record the
+model rejects, a gene missing from triage.tsv or a triage.tsv gene without a
+record) raises :class:`GeneReconcileError`, so nothing is written or loaded.
+The only tolerated skip is an exact duplicate (byte-identical JSON content for
+the same gene in two places); conflicting duplicates are an error.
 - actionable: the export has no actionability field -> ``null`` (not decided).
 - provenance: run_id/model_id from the record (manifest ``source_run`` as a
   fallback) and the export ID. Fields the export lacks are ``"unknown"``,
   never guessed (docs/gene-assessment-format.md#unknown-provenance).
-- retracted abstracts are dropped from ``pmids_considered`` and from every
-  supporting-ID list (:func:`is_retracted_item`).
+- retracted abstracts are dropped from ``pmids_considered``, from every
+  supporting-ID list, from ``basis_detail`` (an entry that cites a retracted ID
+  is dropped whole, so none of its text is rendered) and from the alias-noise
+  flagged call (:func:`is_retracted_item`).
 - ``reviewed`` entries the producer flagged as alias noise and the triage
   ``driver`` column are kept only as ``flagged_calls`` (never consumed).
 
@@ -114,6 +132,15 @@ class OncoTaggerExportError(RuntimeError):
     """The tarball is not a usable OncoTagger export."""
 
 
+class GeneReconcileError(OncoTaggerExportError):
+    """One gene could not be converted, so the whole export is refused."""
+
+    def __init__(self, gene: str, reason: str, detail: str = ""):
+        super().__init__(f"gene {gene or '?'}: {reason}" + (f" ({detail})" if detail else ""))
+        self.gene = gene
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class ExportInfo:
     export_id: str  # oncotagger_outputs_<YYYYMMDD>
@@ -130,6 +157,7 @@ class ConversionStats:
     class_disagreements: int = 0
     levels_without_ids: int = 0
     unrepresentable_ids: int = 0
+    unrecognised_levels: int = 0
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -142,13 +170,8 @@ class ConversionStats:
             "class_disagreements": self.class_disagreements,
             "levels_without_ids": self.levels_without_ids,
             "unrepresentable_ids": self.unrepresentable_ids,
+            "unrecognised_levels": self.unrecognised_levels,
         }
-
-
-class _SkipGene(Exception):
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
 
 
 # --- source handling ---------------------------------------------------------
@@ -226,10 +249,21 @@ def _relative_member_name(name: str) -> Optional[str]:
 
 
 def _iter_members(path: Path) -> Iterator[Tuple[str, tarfile.TarFile, tarfile.TarInfo]]:
-    """Forward-only walk over regular files: (relative name, archive, member)."""
+    """Forward-only walk over regular files: (relative name, archive, member).
+
+    Uses ``TarFile.next()`` and clears ``TarFile.members`` after every header:
+    before Python 3.13, ``next()`` appends every header to ``members`` even in
+    stream mode (43k+ TarInfo objects here), and iterating the TarFile itself
+    indexes into that list. From 3.13 stream mode no longer caches them and the
+    clear is a no-op.
+    """
     try:
         with tarfile.open(path, mode="r|gz") as archive:
-            for member in archive:
+            while True:
+                member = archive.next()
+                archive.members.clear()
+                if member is None:
+                    break
                 if not member.isfile():
                     continue
                 relative = _relative_member_name(member.name)
@@ -343,6 +377,57 @@ def _typed_id(raw: Any, stats: ConversionStats) -> Optional[Dict[str, str]]:
     return evidence
 
 
+_DETAIL_ID_KEYS = (
+    "source",
+    "source_id",
+    "source_ids",
+    "id",
+    "ids",
+    "pmid",
+    "pmids",
+    "basis",
+    "evidence",
+)
+
+
+def _referenced_pmids(entry: Dict[str, Any]) -> set:
+    """PMIDs a basis_detail / reviewed entry cites, in any of the plausible keys."""
+    found = set()
+    for key in _DETAIL_ID_KEYS:
+        value = entry.get(key)
+        values = value if isinstance(value, list) else [value]
+        for raw in values:
+            if isinstance(raw, int):
+                raw = str(raw)
+            if not isinstance(raw, str):
+                continue
+            text = raw.strip()
+            if text.upper().startswith("PMID:"):
+                text = text[5:].strip()
+            elif key not in ("pmid", "pmids"):
+                continue
+            if re.fullmatch(r"[1-9][0-9]{0,9}", text):
+                found.add(text)
+    return found
+
+
+def _live_details(detail: Any, level: str, retracted: set) -> List[Dict[str, Any]]:
+    """basis_detail[level] entries that cite no retracted ID (others are dropped whole)."""
+    entries = detail.get(level) if isinstance(detail, dict) else None
+    return [
+        entry
+        for entry in entries or []
+        if isinstance(entry, dict) and not (_referenced_pmids(entry) & retracted)
+    ]
+
+
+def _detail_text(entries: List[Dict[str, Any]]) -> str:
+    return " | ".join(
+        f"source={e.get('source')}; rule={e.get('rule')}; alteration={e.get('alteration')}"
+        for e in entries
+    )
+
+
 def _evidence(
     raw_ids: Iterable[Any], retracted: set, stats: ConversionStats
 ) -> List[Dict[str, str]]:
@@ -384,7 +469,9 @@ def _strings(value: Any) -> List[str]:
     return []
 
 
-def alias_noise_reviews(record: Dict[str, Any]) -> List[Dict[str, Any]]:
+def alias_noise_reviews(
+    record: Dict[str, Any], retracted: frozenset = frozenset()
+) -> List[Dict[str, Any]]:
     """``reviewed`` entries the producer's review flagged as alias noise.
 
     No filtering rule is invented here: these items stay where the producer put
@@ -395,7 +482,7 @@ def alias_noise_reviews(record: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
     flagged = []
     for entry in record.get("reviewed") or []:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or (_referenced_pmids(entry) & retracted):
             continue
         review = entry.get("review") if isinstance(entry.get("review"), dict) else {}
         note = str(review.get("note") or "")
@@ -420,8 +507,10 @@ def _levels(record: Dict[str, Any], retracted: set, stats: ConversionStats) -> L
     level_block = record.get("levels") if isinstance(record.get("levels"), dict) else {}
     basis = record.get("basis") or level_block.get("basis") or {}
     detail = record.get("basis_detail") or level_block.get("basis_detail") or {}
-    if not isinstance(per_type, dict) or not isinstance(basis, dict):
-        return []
+    if not isinstance(per_type, dict):
+        per_type = {}
+    if not isinstance(basis, dict):
+        basis = {}
     decisions = []
     for cancer_type in sorted(per_type):
         best: Dict[str, str] = {}
@@ -440,20 +529,14 @@ def _levels(record: Dict[str, Any], retracted: set, stats: ConversionStats) -> L
             if not ids:
                 stats.levels_without_ids += 1
                 continue
-            sources = []
-            for entry in detail.get(level) or []:
-                if isinstance(entry, dict):
-                    sources.append(
-                        f"source={entry.get('source')}; rule={entry.get('rule')}; "
-                        f"alteration={entry.get('alteration')}"
-                    )
+            sources = _live_details(detail, level, retracted)
             rule = (
                 f"OncoTagger level {level} for {cancer_type} (per_cancer_type_level1). Supporting IDs "
                 f"are the export's level-{level} basis across all cancer types (not recorded per "
                 "cancer type)."
             )
             if sources:
-                rule += " basis_detail: " + " | ".join(sources)
+                rule += " basis_detail: " + _detail_text(sources)
             decisions.append(
                 {
                     "cancer_type": str(cancer_type),
@@ -463,6 +546,63 @@ def _levels(record: Dict[str, Any], retracted: set, stats: ConversionStats) -> L
                     "supporting_ids": ids,
                 }
             )
+    return decisions + _gene_wide_levels(level_block, basis, detail, retracted, stats)
+
+
+# levels block key -> category of the gene-wide (not cancer-type-specific) level
+_GENE_WIDE_KEYS = (
+    ("highest_sensitive_level", "sensitivity"),
+    ("highest_resistance_level", "resistance"),
+    ("highest_diagnostic_level", "diagnostic"),
+    ("highest_prognostic_level", "prognostic"),
+    ("functional_level", "functional"),
+)
+
+
+def _gene_wide_levels(
+    level_block: Dict[str, Any],
+    basis: Dict[str, Any],
+    detail: Any,
+    retracted: set,
+    stats: ConversionStats,
+) -> List[Dict[str, Any]]:
+    """The record's gene-wide highest levels as LevelDecisions with ``cancer_type: null``."""
+    context = (
+        f"headline_level={level_block.get('headline_level')}; "
+        f"gate_pass={json.dumps(level_block.get('gate_pass'))}; "
+        f"flags={json.dumps(level_block.get('flags') or [], sort_keys=True)}"
+    )
+    decisions = []
+    for key, category in _GENE_WIDE_KEYS:
+        level = level_block.get(key)
+        if level is None or level == "":
+            continue
+        level = str(level)
+        if level not in LEVEL_LADDERS[category]:
+            stats.unrecognised_levels += 1
+            continue
+        ids = _evidence(basis.get(level) or [], retracted, stats)
+        if not ids:
+            stats.levels_without_ids += 1
+            continue
+        rule = f"OncoTagger gene-wide {key}={level} (levels block); {context}."
+        if category == "functional":
+            rule += (
+                " functional_direction="
+                f"{json.dumps(level_block.get('functional_direction'), sort_keys=True)}."
+            )
+        sources = _live_details(detail, level, retracted)
+        if sources:
+            rule += " basis_detail: " + _detail_text(sources)
+        decisions.append(
+            {
+                "cancer_type": None,
+                "category": category,
+                "level": level,
+                "rule": _clip(rule),
+                "supporting_ids": ids,
+            }
+        )
     return decisions
 
 
@@ -480,22 +620,24 @@ def convert_record(
 ) -> GeneAssessment:
     """Map one OncoTagger gene record to a validated GeneAssessment.
 
-    Raises _SkipGene when the gene cannot be represented faithfully.
+    Raises GeneReconcileError when the gene cannot be represented faithfully.
     """
     stats = stats if stats is not None else ConversionStats()
     symbol = str(record.get("gene") or "").strip()
     if not symbol:
-        raise _SkipGene("no_gene_symbol")
+        raise GeneReconcileError(symbol, "no_gene_symbol")
+    if len(symbol) > 64:
+        raise GeneReconcileError(symbol[:64], "symbol_too_long")
     if triage_row is None:
-        raise _SkipGene("not_in_triage_tsv")
+        raise GeneReconcileError(symbol, "not_in_triage_tsv")
     headline = triage_row.get("headline", "")
     bucket = HEADLINE_TO_BUCKET.get(headline)
     if bucket is None:
-        raise _SkipGene("unknown_headline")
+        raise GeneReconcileError(symbol, "unknown_headline", repr(headline))
 
     hgnc_id = str(record.get("hgnc_id") or "").strip() or None
     if hgnc_id is not None and not re.fullmatch(r"HGNC:[0-9]+", hgnc_id):
-        hgnc_id = None
+        raise GeneReconcileError(symbol, "malformed_hgnc_id", repr(hgnc_id))
 
     abstracts = (record.get("items") or {}).get("abstracts") or []
     retracted = set()
@@ -515,7 +657,12 @@ def convert_record(
 
     four_class = record.get("four_class") if isinstance(record.get("four_class"), dict) else {}
     record_class = str(four_class.get("class") or record.get("bucket") or "").strip()
-    agrees = record_class == bucket
+    record_subtypes = _strings(four_class.get("class_i_ii_subtypes")) + _strings(
+        four_class.get("class_iii_subtype")
+    )
+    # Agreement needs the same bucket AND, if the record names subtypes, the
+    # headline among them: Ia in the record vs Ib in triage.tsv is a disagreement.
+    agrees = record_class == bucket and (not record_subtypes or headline in record_subtypes)
     if not agrees:
         stats.class_disagreements += 1
     if agrees and four_class.get("rule"):
@@ -523,25 +670,25 @@ def convert_record(
     elif agrees:
         rule = f"OncoTagger final triage headline {headline} (triage/classes/triage.tsv)"
     else:
+        own = record_class or "none"
+        if record_subtypes:
+            own += f" ({', '.join(record_subtypes)})"
         rule = (
             f"OncoTagger final triage headline {headline} (triage/classes/triage.tsv); the gene "
-            f"record's own class {record_class or 'none'} is superseded. Supporting IDs are the "
-            "record's four_class basis."
+            f"record's own class {own} is superseded. Supporting IDs are the record's four_class "
+            "basis."
         )
     floor = four_class.get("class_before_curated_floor")
     if floor:
         rule += f" Raised from class {floor} by the curated-database floor."
-    subtypes = [headline]
-    if agrees:
-        subtypes += _strings(four_class.get("class_i_ii_subtypes"))
-        subtypes += _strings(four_class.get("class_iii_subtype"))
 
     model = str(record.get("model_id") or "").strip() or UNKNOWN
-    source_run = str(record.get("run_id") or (manifest_row or {}).get("source_run") or "").strip()
-    run_id = f"{export.export_id}:{source_run or UNKNOWN}"[:128]
+    record_run = str(record.get("run_id") or "").strip()
+    manifest_run = str((manifest_row or {}).get("source_run") or "").strip()
+    run_id = f"{export.export_id}:{record_run or manifest_run or UNKNOWN}"[:128]
 
     flagged: List[Dict[str, Any]] = []
-    noise = alias_noise_reviews(record)
+    noise = alias_noise_reviews(record, frozenset(retracted))
     if noise:
         flagged.append({"name": "review:alias_noise", "value": noise})
     driver = triage_row.get("driver", "")
@@ -574,7 +721,8 @@ def convert_record(
             "bucket": {
                 "value": bucket,
                 "rule": _clip(rule),
-                "subtypes": list(dict.fromkeys(subtypes)),
+                # Exactly the triage.tsv headline; gene_assessments.final_class.
+                "subtypes": [headline],
                 "supporting_ids": _evidence(
                     _flatten_basis(four_class.get("basis")), retracted, stats
                 ),
@@ -590,13 +738,10 @@ def convert_record(
         },
         "flagged_calls": flagged,
     }
-    if len(symbol) > 64:
-        raise _SkipGene("symbol_too_long")
     try:
         return GeneAssessment.model_validate(payload)
     except ValidationError as exc:
-        logger.warning("OncoTagger record %s does not validate: %s", symbol, exc.errors()[0]["msg"])
-        raise _SkipGene("invalid_record") from exc
+        raise GeneReconcileError(symbol, "invalid_record", exc.errors()[0]["msg"]) from exc
 
 
 # --- archive conversion -------------------------------------------------------
@@ -628,42 +773,52 @@ def iter_assessments(
 ) -> Iterator[GeneAssessment]:
     """Two sequential streaming passes over ``path``; yields one record per gene.
 
-    At most one record per gene: a later record for a symbol or HGNC ID already
-    emitted is skipped (``duplicate_gene``), so the output obeys the file rule.
+    All-or-nothing (see "Completeness" above): raises GeneReconcileError for any
+    gene it cannot convert, for two different records of one gene (by symbol or
+    HGNC ID), and, after the last record, for triage.tsv genes that had none.
+    Byte-identical duplicate records are skipped (``exact_duplicate``).
+    Memory: the TSV dicts plus one SHA-256 per gene for duplicate detection.
     """
     stats = stats if stats is not None else ConversionStats()
     tables = _read_tables(path)
-    seen_symbols: set = set()
-    seen_hgnc: set = set()
+    by_symbol: Dict[str, str] = {}  # upper symbol -> sha256 of the raw record
+    by_hgnc: Dict[str, str] = {}  # hgnc id -> upper symbol
     for relative, archive, member in _iter_members(path):
         if not _GENE_RECORD_RE.match(relative):
             continue
+        raw = _read_member(archive, member, MAX_GENE_RECORD_BYTES)
         try:
-            record = json.loads(_read_member(archive, member, MAX_GENE_RECORD_BYTES))
-            if not isinstance(record, dict):
-                raise _SkipGene("not_a_json_object")
-            symbol = str(record.get("gene") or "").strip()
-            assessment = convert_record(
-                record, tables.triage.get(symbol), tables.manifest.get(symbol), export, stats
+            record = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise GeneReconcileError(relative, "unparseable_json", str(exc)[:200]) from exc
+        if not isinstance(record, dict):
+            raise GeneReconcileError(relative, "not_a_json_object")
+        symbol = str(record.get("gene") or "").strip()
+        digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+        previous = by_symbol.get(symbol.upper())
+        if previous is not None:
+            if previous == digest:
+                stats.skip("exact_duplicate")
+                continue
+            raise GeneReconcileError(symbol, "conflicting_duplicate_records", relative)
+        assessment = convert_record(
+            record, tables.triage.get(symbol), tables.manifest.get(symbol), export, stats
+        )
+        hgnc_id = assessment.gene.hgnc_id
+        if hgnc_id and by_hgnc.get(hgnc_id, symbol.upper()) != symbol.upper():
+            raise GeneReconcileError(
+                symbol, "conflicting_duplicate_records", f"{hgnc_id} is also {by_hgnc[hgnc_id]}"
             )
-        except json.JSONDecodeError:
-            stats.skip("unparseable_json")
-            logger.warning("%s: not valid JSON; skipped", relative)
-            continue
-        except _SkipGene as skip:
-            stats.skip(skip.reason)
-            continue
-        key_symbol = assessment.gene.symbol.upper()
-        if key_symbol in seen_symbols or (
-            assessment.gene.hgnc_id and assessment.gene.hgnc_id in seen_hgnc
-        ):
-            stats.skip("duplicate_gene")
-            continue
-        seen_symbols.add(key_symbol)
-        if assessment.gene.hgnc_id:
-            seen_hgnc.add(assessment.gene.hgnc_id)
+        by_symbol[symbol.upper()] = digest
+        if hgnc_id:
+            by_hgnc[hgnc_id] = symbol.upper()
         stats.records += 1
         yield assessment
+    missing = sorted(g for g in tables.triage if g.upper() not in by_symbol)
+    if missing:
+        raise GeneReconcileError(
+            missing[0], "no_gene_record", f"{len(missing)} triage.tsv gene(s) have no record"
+        )
 
 
 def export_info(

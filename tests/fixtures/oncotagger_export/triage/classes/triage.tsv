@@ -2,4 +2,4 @@ gene	four_class	stream1	stream2	headline	driver	marker_labels	lift_labels	v1_hea
 SYNTHOT1	I	synthetic	synthetic	Ib	synthetic_oncogene_like		synthetic_lift	IIa	synthetic			4	1
 SYNTHOT2	III	synthetic	synthetic	IIIa				IIIa				3	0
 SYNTHOT3	IV	synthetic	synthetic	IV				IV				0	0
-SYNTHOT4	II	synthetic	synthetic	IIb		synthetic_marker		IIb				1	1
+SYNTHOT4	II	synthetic	synthetic	IIa		synthetic_marker		IIb				1	1

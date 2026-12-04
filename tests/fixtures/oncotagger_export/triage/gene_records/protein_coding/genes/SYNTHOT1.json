@@ -39,7 +39,20 @@
     "n": 40,
     "phase": "2",
     "rule": "SYNTHETIC: phase 2 response",
-    "source": "abstract"
+    "source": "PMID:91000001"
+   },
+   {
+    "alteration": "RETRACTED_DETAIL_ALTERATION_MARKER",
+    "cancer_types": [
+     "SYNTHETIC lung"
+    ],
+    "drugs": [
+     "synthdrug9"
+    ],
+    "n": 12,
+    "phase": "2",
+    "rule": "SYNTHETIC RETRACTED_DETAIL_RULE_MARKER",
+    "source": "PMID:91000009"
    }
   ]
  },
@@ -277,6 +290,20 @@
    "source": "abstract",
    "title": "SYNTHETIC study one",
    "weight": 1.0
+  },
+  {
+   "id": "PMID:91000009",
+   "quality": "low",
+   "review": {
+    "design_fit": "poor",
+    "directness": "indirect",
+    "independence": "yes",
+    "note": "SYNTHETIC: alias collision RETRACTED_REVIEW_MARKER",
+    "overstatement": "no"
+   },
+   "source": "abstract",
+   "title": "RETRACTED: SYNTHETIC retracted study",
+   "weight": 0.5
   }
  ],
  "run_id": "synthetic_run_a",

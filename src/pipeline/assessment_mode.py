@@ -333,7 +333,8 @@ def _verdict_block(assessment: GeneAssessment) -> List[str]:
     ]
     if decisions.levels:
         levels = "; ".join(
-            f"{level.category} {level.level} in {level.cancer_type}" for level in decisions.levels
+            f"{level.category} {level.level} in {level.cancer_type or 'any cancer type (gene-wide)'}"
+            for level in decisions.levels
         )
         lines.append(f"- Evidence levels ({decisions.cancer_type_vocabulary}): {levels}")
     return lines

@@ -454,14 +454,21 @@
           }
         }
       ],
-      "description": "The highest level in one category for one cancer type.",
+      "description": "The highest level in one category for one cancer type (or gene-wide: cancer_type null).",
       "properties": {
         "cancer_type": {
-          "description": "Code in `cancer_type_vocabulary`.",
-          "maxLength": 128,
-          "minLength": 1,
-          "title": "Cancer Type",
-          "type": "string"
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Code in `cancer_type_vocabulary`, or null for a gene-wide level that the producer does not tie to a cancer type. Required key.",
+          "title": "Cancer Type"
         },
         "category": {
           "enum": [

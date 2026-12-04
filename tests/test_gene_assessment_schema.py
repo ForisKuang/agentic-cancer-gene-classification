@@ -92,16 +92,29 @@ def test_level_must_belong_to_its_category_ladder():
 def test_only_highest_level_per_category_per_cancer_type():
     record = _valid()
     record["decisions"]["levels"].append(
-        {"cancer_type": "LUNG", "category": "prognostic", "level": "Px3",
-         "supporting_ids": [{"type": "pmid", "id": "90000003"}]}
+        {
+            "cancer_type": "LUNG",
+            "category": "prognostic",
+            "level": "Px3",
+            "supporting_ids": [{"type": "pmid", "id": "90000003"}],
+        }
     )
     with pytest.raises(ValidationError, match="twice"):
         GeneAssessment.model_validate(record)
 
 
 @pytest.mark.parametrize(
-    "field", ["run_id", "produced_at", "code_version", "model", "prompt_versions",
-              "config_version", "blinding_mode", "literature_cutoff_date"],
+    "field",
+    [
+        "run_id",
+        "produced_at",
+        "code_version",
+        "model",
+        "prompt_versions",
+        "config_version",
+        "blinding_mode",
+        "literature_cutoff_date",
+    ],
 )
 def test_provenance_fields_are_mandatory(field):
     record = _valid()
@@ -182,8 +195,8 @@ def _set(record, path, value):
         (("decisions", "bucket", "supporting_ids"), [{"type": "pmid", "id": "PMID:1"}]),
         (("decisions", "bucket", "supporting_ids"), [{"type": "nct", "id": "NCT1"}]),
         (("decisions", "bucket", "supporting_ids"), [{"type": "url", "id": "ftp://x"}]),
-        (("decisions", "levels", 0, "level"), "R1"),          # not a prognostic level
-        (("decisions", "cancer_relevant"), False),            # bucket II
+        (("decisions", "levels", 0, "level"), "R1"),  # not a prognostic level
+        (("decisions", "cancer_relevant"), False),  # bucket II
         (("provenance", "pmids_considered"), ["PMID1"]),
         (("change",), {"new_pmids_since_previous": ["90000003"]}),  # no previous_assessment_id
     ],
@@ -213,8 +226,12 @@ def test_runtime_only_rules_are_documented():
 # --- explicit "unknown" provenance (docs/gene-assessment-format.md#unknown-provenance) ---
 
 UNKNOWABLE_PROVENANCE = (
-    "produced_at", "code_version", "prompt_versions", "config_version",
-    "blinding_mode", "literature_cutoff_date",
+    "produced_at",
+    "code_version",
+    "prompt_versions",
+    "config_version",
+    "blinding_mode",
+    "literature_cutoff_date",
 )
 
 
@@ -275,3 +292,50 @@ def test_unknown_blinding_is_ignored_by_assessment_mode_by_default():
 def test_unknown_provenance_documented():
     doc = (ROOT / "docs" / "gene-assessment-format.md").read_text()
     assert "#### Unknown provenance" in doc
+
+
+# --- gene-wide levels (cancer_type: null) -----------------------------------------
+
+
+def _gene_wide(level="Px3", category="prognostic"):
+    return {
+        "cancer_type": None,
+        "category": category,
+        "level": level,
+        "supporting_ids": [{"type": "pmid", "id": "90000003"}],
+    }
+
+
+def test_gene_wide_level_is_accepted_by_model_and_json_schema():
+    record = _valid()
+    record["decisions"]["levels"].append(_gene_wide())
+    assert not list(_validator().iter_errors(record))
+    levels = GeneAssessment.model_validate(record).decisions.levels
+    assert levels[-1].cancer_type is None
+
+
+def test_gene_wide_level_still_needs_the_key_and_one_per_category():
+    record = _valid()
+    level = _gene_wide()
+    del level["cancer_type"]
+    record["decisions"]["levels"].append(level)
+    assert list(_validator().iter_errors(record))
+    with pytest.raises(ValidationError):
+        GeneAssessment.model_validate(record)
+    record = _valid()
+    record["decisions"]["levels"] += [_gene_wide("Px3"), _gene_wide("Px2")]
+    with pytest.raises(ValidationError, match="twice"):
+        GeneAssessment.model_validate(record)
+
+
+def test_gene_wide_level_still_follows_the_ladder():
+    record = _valid()
+    record["decisions"]["levels"].append(_gene_wide("R1", "prognostic"))
+    assert list(_validator().iter_errors(record))
+    with pytest.raises(ValidationError):
+        GeneAssessment.model_validate(record)
+
+
+def test_gene_wide_levels_documented():
+    doc = (ROOT / "docs" / "gene-assessment-format.md").read_text()
+    assert "**gene-wide** level" in doc

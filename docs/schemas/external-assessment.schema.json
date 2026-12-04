@@ -43,8 +43,15 @@
     "ExternalAssessmentLevel": {
       "properties": {
         "cancer_type": {
-          "title": "Cancer Type",
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Cancer Type"
         },
         "category": {
           "title": "Category",

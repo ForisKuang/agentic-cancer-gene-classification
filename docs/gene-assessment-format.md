@@ -105,9 +105,11 @@ records whose `blinding_mode` is not `all_curated_blinded` by default
 | `actionable.value` | bool \| null | **Required key.** `null` means "not decided", never "false". |
 | `actionable.rule`, `actionable.supporting_ids` | | |
 | `cancer_type_vocabulary` | string | Default `oncotree_level1`. |
-| `levels[]` | LevelDecision[] | The **highest** level per category per cancer type, so each `(cancer_type, category)` pair appears at most once. |
+| `levels[]` | LevelDecision[] | The **highest** level per category per cancer type, so each `(cancer_type, category)` pair appears at most once. A gene-wide level (`cancer_type: null`) counts as its own pair. |
 
-`LevelDecision` = `{cancer_type, category, level, rule?, supporting_ids (≥1)}`, where `level` must
+`LevelDecision` = `{cancer_type, category, level, rule?, supporting_ids (≥1)}`. `cancer_type` is a
+code in `cancer_type_vocabulary`, or `null` for a **gene-wide** level the producer does not tie to
+a cancer type (the key is still required). `level` must
 belong to its category's ladder (highest first):
 
 | `category` | Ladder |
@@ -175,9 +177,9 @@ Per-gene JSON written by `src/ota/triage/run.py::run_gene`:
 | `provenance.blinding_mode` | run config `run.blinded` (`yes`/`oncokb`/`no` → `all_curated_blinded`/`oncokb_blinded`/`unblinded`), not in the gene record | ❌ missing from the record |
 | `provenance.literature_cutoff_date` | — | ❌ missing |
 | `provenance.pmids_considered` | `items.abstracts[].pmid` | derivable |
-| `decisions.bucket` | `bucket`, `four_class.{class, rule, class_i_ii_subtypes, class_iii_subtype, basis}` | ✅ (the `basis` IDs must be re-typed, see below) |
+| `decisions.bucket` | `classes/triage.tsv` `headline` (authoritative) → `value`; `bucket.subtypes` is exactly `[headline]`; `four_class.{class, rule, basis}` | ✅ (the `basis` IDs must be re-typed, see below) |
 | `decisions.actionable` | — | ❌ missing (no explicit field) |
-| `decisions.levels` | `per_cancer_type_level1` (levels per OncoTree L1 code, **without IDs**). `levels.basis` (IDs per level, **without cancer type**). `levels.basis_detail[level][].cancer_types` (only the first 2, free text) | ⚠️ the per-(cancer type, level) evidence IDs cannot be rebuilt reliably |
+| `decisions.levels` | `per_cancer_type_level1` (levels per OncoTree L1 code, **without IDs**). `levels.basis` (IDs per level, **without cancer type**). `levels.basis_detail[level][].cancer_types` (only the first 2, free text). The `levels` block's `highest_*_level` / `functional_level` → gene-wide levels (`cancer_type: null`) | ⚠️ the per-(cancer type, level) evidence IDs cannot be rebuilt reliably |
 | `flagged_calls` | tag pipeline `final` / arbiter outputs (`src/ota/tags/`) | include only as flagged |
 | `change` | — | ❌ missing |
 | (do not export) | `features`, `source_scores`, within-bucket and composite scores | These are within-run percentiles, so they are not comparable across runs. |

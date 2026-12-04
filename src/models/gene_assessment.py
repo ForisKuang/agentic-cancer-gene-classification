@@ -192,7 +192,7 @@ class ActionabilityDecision(_Strict):
 
 
 class LevelDecision(_Strict):
-    """The highest level in one category for one cancer type."""
+    """The highest level in one category for one cancer type (or gene-wide: cancer_type null)."""
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -203,7 +203,14 @@ class LevelDecision(_Strict):
         }
     )
 
-    cancer_type: str = Field(min_length=1, max_length=128, description="Code in `cancer_type_vocabulary`.")
+    cancer_type: Optional[str] = Field(
+        min_length=1,
+        max_length=128,
+        description=(
+            "Code in `cancer_type_vocabulary`, or null for a gene-wide level that the producer "
+            "does not tie to a cancer type. Required key."
+        ),
+    )
     category: LevelCategory
     level: str
     rule: Optional[str] = Field(default=None, max_length=500)

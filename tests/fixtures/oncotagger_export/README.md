@@ -16,10 +16,10 @@ What each gene exercises:
 
 | Gene | triage.tsv headline | Record bucket | Exercises |
 |---|---|---|---|
-| SYNTHOT1 | Ib | II | headline wins over the record; a retracted abstract (PMID 91000009) in items and in basis lists |
-| SYNTHOT2 | IIIa | III | alias-noise review flag; unrepresentable `GL:` ID |
+| SYNTHOT1 | Ib | II | headline wins over the record; a retracted abstract (PMID 91000009) in items, basis lists, a basis_detail entry and a review |
+| SYNTHOT2 | IIIa | III (IIIa) | agreement; alias-noise review flag; unrepresentable `GL:` ID; gene-wide Px3 with no per-cancer-type entry |
 | SYNTHOT3 (ncRNA) | IV | IV | bucket IV, no levels |
-| SYNTHOT4 (pseudogene) | IIb | II | no HGNC ID; drug-label-driven alteration in basis_detail |
+| SYNTHOT4 (pseudogene) | IIa | II (IIb) | same-parent disagreement (record IIb, headline IIa); no HGNC ID; drug-label-driven alteration in basis_detail |
 
 `tags/synthetic_tags.tsv` contains the marker `SYNTHETIC_TAG_MARKER_DO_NOT_LEAK`;
 the tests assert it never appears in any emitted record.

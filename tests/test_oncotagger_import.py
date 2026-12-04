@@ -16,7 +16,7 @@ import pytest
 from src.models.gene_assessment import GeneAssessment
 from src.pipeline import oncotagger_import as oi
 from src.pipeline.assessments import build_index, read_assessments
-from tests.oncotagger_fixture import TAG_MARKER, build_tarball
+from tests.oncotagger_fixture import TAG_MARKER, build_tarball, gene_record
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_FILE = ROOT / "docs" / "schemas" / "gene-assessment.schema.json"
@@ -121,15 +121,51 @@ def test_bucket_mapping_and_bucket_iv(tarball):
     assert records["SYNTHOT3"].decisions.bucket.value == "IV"
     assert records["SYNTHOT3"].decisions.cancer_relevant is False
     assert records["SYNTHOT4"].decisions.bucket.value == "II"
+    assert records["SYNTHOT2"].decisions.bucket.rule.startswith("SYNTHETIC: >=2 relevant")
+
+
+def test_headline_is_stored_exactly_and_never_mixed_with_record_subtypes(tarball):
+    records = _convert(tarball)
+    # Every record carries exactly its triage.tsv headline as the only subtype.
+    assert {g: r.decisions.bucket.subtypes for g, r in records.items()} == {
+        "SYNTHOT1": ["Ib"],
+        "SYNTHOT2": ["IIIa"],
+        "SYNTHOT3": ["IV"],
+        "SYNTHOT4": ["IIa"],
+    }
+
+
+def test_same_parent_subtype_disagreement_keeps_only_the_headline(tarball):
+    stats = oi.ConversionStats()
+    four = _convert(tarball, stats)["SYNTHOT4"]  # record II / IIb, triage.tsv headline IIa
+    assert four.decisions.bucket.value == "II"
+    assert four.decisions.bucket.subtypes == ["IIa"]
+    assert "IIb" not in four.decisions.bucket.subtypes
+    assert "superseded" in four.decisions.bucket.rule and "(IIb)" in four.decisions.bucket.rule
+    assert stats.class_disagreements == 2  # SYNTHOT1 (II vs Ib) and SYNTHOT4 (IIb vs IIa)
 
 
 def test_retracted_abstract_is_dropped_everywhere(tarball):
     stats = oi.ConversionStats()
-    one = _convert(tarball, stats)["SYNTHOT1"]
-    dumped = one.model_dump_json()
+    records = _convert(tarball, stats)
+    one = records["SYNTHOT1"]
+    dumped = "".join(r.model_dump_json() for r in records.values())
     assert "91000009" not in dumped
     assert "91000009" not in one.provenance.pmids_considered
     assert stats.retracted_pmids_dropped == 1
+    # The retracted basis_detail entry and its review leave no trace; the
+    # surviving entry at the same level is still rendered.
+    for marker in (
+        "RETRACTED_DETAIL_RULE_MARKER",
+        "RETRACTED_DETAIL_ALTERATION_MARKER",
+        "synthdrug9",
+        "RETRACTED_REVIEW_MARKER",
+    ):
+        assert marker not in dumped
+    (lung_3a,) = [
+        lv for lv in one.decisions.levels if lv.cancer_type == "LUNG" and lv.level == "3A"
+    ]
+    assert "source=PMID:91000001" in lung_3a.rule and "phase 2 response" in lung_3a.rule
     # Dx3 for BREAST rested only on the retracted PMID, so it is gone.
     assert not any(level.category == "diagnostic" for level in one.decisions.levels)
     assert stats.levels_without_ids == 1
@@ -184,10 +220,47 @@ def test_levels_take_highest_per_category_with_ids_and_traceable_detail(tarball)
         ("nct", "NCT91000001"),
     ]
     # Drug-label-driven alteration keeps its basis_detail source/rule.
-    (skin,) = records["SYNTHOT4"].decisions.levels
+    (skin,) = [lv for lv in records["SYNTHOT4"].decisions.levels if lv.cancer_type]
     assert (skin.cancer_type, skin.category, skin.level) == ("SKIN", "sensitivity", "1")
     assert "source=fda_label" in skin.rule and "label-defined amplification" in skin.rule
     assert {e.type for e in skin.supporting_ids} == {"fda", "cdx"}
+
+
+def test_gene_wide_levels_are_kept_with_ids(tarball):
+    records = _convert(tarball)
+    two = {(lv.cancer_type, lv.category): lv for lv in records["SYNTHOT2"].decisions.levels}
+    # Px3 is gene-wide only: there is no per-cancer-type prognostic entry.
+    assert not any(ct for ct, cat in two if cat == "prognostic")
+    px3 = two[(None, "prognostic")]
+    assert px3.level == "Px3"
+    assert [(e.type, e.id) for e in px3.supporting_ids] == [("pmid", "91000012")]
+    assert "highest_prognostic_level=Px3" in px3.rule and "gate_pass=true" in px3.rule
+    functional = two[(None, "functional")]
+    assert functional.level == "F3"
+    assert '"tumor_suppressive": 1' in functional.rule  # functional_direction kept
+    one = {(lv.cancer_type, lv.category): lv.level for lv in records["SYNTHOT1"].decisions.levels}
+    assert {k: v for k, v in one.items() if k[0] is None} == {
+        (None, "sensitivity"): "3A",
+        (None, "resistance"): "R2",
+        (None, "prognostic"): "Px2",
+        (None, "functional"): "F2",
+    }
+    assert records["SYNTHOT3"].decisions.levels == []  # IV: no levels at all
+
+
+def test_gene_wide_levels_survive_without_per_cancer_type_block(tmp_path):
+    def strip_per_type(relative, data):
+        if relative.endswith("SYNTHOT2.json"):
+            record = json.loads(data)
+            del record["per_cancer_type_level1"]
+            return json.dumps(record).encode()
+        return data
+
+    two = _convert(build_tarball(tmp_path, mutate=strip_per_type))["SYNTHOT2"]
+    assert {(lv.cancer_type, lv.level) for lv in two.decisions.levels} == {
+        (None, "F3"),
+        (None, "Px3"),
+    }
 
 
 def test_typed_id_mapping():
@@ -215,6 +288,7 @@ def test_tags_and_site_never_leak_and_background_calls_stay_flagged(tarball):
         outside = record.model_dump(exclude={"flagged_calls"})
         assert "synthetic_oncogene_like" not in json.dumps(outside)
     one = records["SYNTHOT1"]
+    # Its only alias-noise review cites the retracted PMID, so it is gone too.
     assert [(c.name, c.value) for c in one.flagged_calls] == [
         ("triage:driver", "synthetic_oncogene_like")
     ]
@@ -256,26 +330,79 @@ def test_provenance_unknowns_are_explicit_and_ids_follow_export(tarball):
     assert one.decisions.actionable.value is None
     assert one.gene.aliases_searched == ["SOT1", "SYNTH-ONE"]
     assert one.synthetic is False  # mirrors a real export; the fixture data is invented
+    assert records["SYNTHOT3"].provenance.run_id == "oncotagger_outputs_20261101:synthetic_run_b"
     four = records["SYNTHOT4"]  # no HGNC ID
     assert four.gene.hgnc_id is None
     assert four.assessment_id == "oncotagger:20261101:SYNTHOT4"
 
 
-def test_gene_missing_from_triage_tsv_is_skipped(tmp_path):
-    def drop_three(relative, data):
-        if relative.endswith("triage.tsv"):
-            return b"\n".join(
-                line for line in data.split(b"\n") if not line.startswith(b"SYNTHOT3")
-            )
+def _mutate_record(gene: str, change):
+    def mutate(relative, data):
+        if relative.endswith(f"/{gene}.json"):
+            record = json.loads(data)
+            change(record)
+            return json.dumps(record).encode()
         return data
 
-    stats = oi.ConversionStats()
-    records = _convert(build_tarball(tmp_path, mutate=drop_three), stats)
-    assert "SYNTHOT3" not in records and len(records) == 3
-    assert stats.skipped == {"not_in_triage_tsv": 1}
+    return mutate
 
 
-def test_duplicate_gene_record_is_skipped(tmp_path):
+def _drop_triage_row(gene: str):
+    def mutate(relative, data):
+        if relative.endswith("triage.tsv"):
+            return b"\n".join(x for x in data.split(b"\n") if not x.startswith(gene.encode()))
+        return data
+
+    return mutate
+
+
+def _set_headline(gene: str, headline: str):
+    def mutate(relative, data):
+        if relative.endswith("triage.tsv"):
+            lines = []
+            for line in data.decode().split("\n"):
+                cells = line.split("\t")
+                if cells[0] == gene:
+                    cells[4] = headline
+                lines.append("\t".join(cells))
+            return "\n".join(lines).encode()
+        return data
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        (_drop_triage_row("SYNTHOT3"), "not_in_triage_tsv"),
+        (_set_headline("SYNTHOT3", ""), "unknown_headline"),
+        (_set_headline("SYNTHOT3", "V"), "unknown_headline"),
+        (_mutate_record("SYNTHOT3", lambda r: r.update(hgnc_id="HGNC-1")), "malformed_hgnc_id"),
+        (_mutate_record("SYNTHOT3", lambda r: r.update(gene="")), "no_gene_symbol"),
+        (
+            lambda rel, data: b"{not json" if rel.endswith("/SYNTHOT3.json") else data,
+            "unparseable_json",
+        ),
+        (lambda rel, data: b"[1]" if rel.endswith("/SYNTHOT3.json") else data, "not_a_json_object"),
+        (
+            lambda rel, data: None if rel.endswith("/SYNTHOT3.json") else data,
+            "no_gene_record",
+        ),
+        (
+            # cancer_type_vocabulary longer than the model's 64 characters
+            _mutate_record("SYNTHOT3", lambda r: r.update(vocabulary="v" * 65)),
+            "invalid_record",
+        ),
+    ],
+)
+def test_any_unreconcilable_gene_fails_the_whole_export(tmp_path, mutate, reason):
+    path = build_tarball(tmp_path, mutate=mutate)
+    with pytest.raises(oi.GeneReconcileError) as excinfo:
+        _convert(path)
+    assert excinfo.value.reason == reason
+
+
+def test_exact_duplicate_record_is_tolerated(tmp_path):
     dup = (
         Path(__file__).parent / "fixtures/oncotagger_export/triage/gene_records/"
         "protein_coding/genes/SYNTHOT1.json"
@@ -283,7 +410,81 @@ def test_duplicate_gene_record_is_skipped(tmp_path):
     path = build_tarball(tmp_path, extra={"triage/gene_records/ncrna/genes/SYNTHOT1.json": dup})
     stats = oi.ConversionStats()
     assert len(_convert(path, stats)) == 4
-    assert stats.skipped == {"duplicate_gene": 1}
+    assert stats.skipped == {"exact_duplicate": 1}
+
+
+def test_conflicting_duplicate_record_fails(tmp_path):
+    record = gene_record("SYNTHOT1")
+    record["bucket"] = "III"
+    path = build_tarball(
+        tmp_path,
+        extra={"triage/gene_records/ncrna/genes/SYNTHOT1.json": json.dumps(record).encode()},
+    )
+    with pytest.raises(oi.GeneReconcileError, match="conflicting_duplicate_records"):
+        _convert(path)
+
+
+def test_same_hgnc_id_on_two_symbols_fails(tmp_path):
+    path = build_tarball(
+        tmp_path, mutate=_mutate_record("SYNTHOT2", lambda r: r.update(hgnc_id="HGNC:999101"))
+    )
+    with pytest.raises(oi.GeneReconcileError, match="conflicting_duplicate_records"):
+        _convert(path)
+
+
+def test_cli_leaves_no_jsonl_when_one_gene_is_bad(tmp_path, capsys):
+    path = build_tarball(tmp_path, mutate=_set_headline("SYNTHOT4", "IIc"))
+    out = tmp_path / "records.jsonl"
+    assert oi.main(["--tarball", str(path), "--out", str(out)]) == 2
+    assert "unknown_headline" in capsys.readouterr().err
+    assert not out.exists()
+    assert list(tmp_path.glob("records.jsonl*")) == []  # no .partial either
+
+
+def test_record_run_id_is_stripped_and_blank_falls_back_to_manifest(tmp_path):
+    def change(record):
+        record["run_id"] = "   "
+        del record["model_id"]
+
+    records = _convert(build_tarball(tmp_path, mutate=_mutate_record("SYNTHOT2", change)))
+    assert records["SYNTHOT2"].provenance.run_id == "oncotagger_outputs_20261101:synthetic_run_a"
+    assert records["SYNTHOT2"].provenance.model == "unknown"
+
+    def padded(relative, data):
+        if relative.endswith("manifest.tsv"):
+            return data.replace(b"\tsynthetic_run_b\t", b"\t  synthetic_run_b \t")
+        return data
+
+    path = build_tarball(
+        tmp_path / "padded",
+        mutate=lambda rel, data: padded(
+            rel, _mutate_record("SYNTHOT3", lambda r: r.update(run_id=None))(rel, data)
+        ),
+    )
+    assert _convert(path)["SYNTHOT3"].provenance.run_id == (
+        "oncotagger_outputs_20261101:synthetic_run_b"
+    )
+
+
+def test_tar_walk_does_not_keep_member_headers(tmp_path, monkeypatch):
+    """Emulate Python < 3.13, where next() caches every header even in stream mode."""
+    real_next = oi.tarfile.TarFile.next
+
+    def caching_next(self):
+        member = real_next(self)
+        if member is not None:
+            self.members.append(member)
+        return member
+
+    monkeypatch.setattr(oi.tarfile.TarFile, "next", caching_next)
+    extra = {f"triage/scores/synthetic_{i:04d}.txt": b"x" for i in range(3000)}
+    path = build_tarball(tmp_path, extra=extra)
+    held = []
+    for _relative, archive, _member in oi._iter_members(path):
+        held.append(len(archive.members))
+    assert len(held) > 3000
+    assert max(held) == 0
+    assert len(_convert(path)) == 4
 
 
 def test_missing_triage_tsv_rejects_the_export(tmp_path):
@@ -329,3 +530,13 @@ def test_cli_requires_an_output(tarball):
 def test_cli_reports_missing_tarball(tmp_path, capsys):
     assert oi.main(["--tarball", str(tmp_path / "nope.tar.gz"), "--out", str(tmp_path / "o")]) == 2
     assert "not found" in capsys.readouterr().err
+
+
+def test_assessment_mode_renders_gene_wide_levels(tarball):
+    from src.pipeline import assessment_mode
+
+    two = _convert(tarball)["SYNTHOT2"]
+    block = "\n".join(assessment_mode._verdict_block(two))
+    assert "prognostic Px3 in any cancer type (gene-wide)" in block
+    external = assessment_mode._external_assessment(two, status="complete")
+    assert any(lv["cancer_type"] is None for lv in external["levels"])

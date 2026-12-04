@@ -3,6 +3,9 @@
  "basis": {
   "F3": [
    "PMID:91000011"
+  ],
+  "Px3": [
+   "PMID:91000012"
   ]
  },
  "basis_detail": {},
@@ -128,7 +131,7 @@
   "gate_pass": true,
   "headline_level": "F3",
   "highest_diagnostic_level": null,
-  "highest_prognostic_level": null,
+  "highest_prognostic_level": "Px3",
   "highest_resistance_level": null,
   "highest_sensitive_level": null
  },
