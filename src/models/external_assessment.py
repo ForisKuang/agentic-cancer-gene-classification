@@ -83,6 +83,9 @@ class ExternalAssessment(BaseModel):
         default=None, description="Model that actually served the rationale call (None: no call made)."
     )
     rationale_prompt_version: str
+    annotation_mode: Literal["full", "core"] = Field(
+        default="full", description="Annotation mode of the request (core: compact prompt and output)."
+    )
     acgc_cancer_associated: Optional[bool] = Field(
         default=None, description="ACGC's own reading of the fetched abstracts (None: not read)."
     )

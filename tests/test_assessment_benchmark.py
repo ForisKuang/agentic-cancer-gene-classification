@@ -89,10 +89,23 @@ async def test_arm_runner_validates_before_running(monkeypatch, tmp_path):
         await assessment_arms.run_assessment_arms(
             holdout_path=tmp_path / "unused.jsonl", assessment_file=FIXTURE, local_backend="claude"
         )
-    with pytest.raises(ValueError, match="--mode full"):
-        await assessment_arms.run_assessment_arms(
-            holdout_path=tmp_path / "unused.jsonl", assessment_file=FIXTURE, mode="core"
-        )
+
+
+async def test_core_mode_is_honoured_in_every_arm(monkeypatch, tmp_path):
+    holdout = tmp_path / "holdout.jsonl"
+    holdout.write_text('{"gene": "SYNTHGENE1", "fusions": ["SYNTHGENE1"], "cancer_associated": true}\n')
+    modes = []
+
+    async def fake_run_pipeline(fusions, local_backend=None, mode="full"):
+        modes.append((settings.assessment_mode_enabled, mode))
+        return {"annotations": [], "warnings": []}
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", fake_run_pipeline)
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=holdout, assessment_file=FIXTURE, mode="core"
+    )
+    assert modes == [(False, "core"), (True, "core"), (True, "core")]
+    assert report["mode"] == "core"
 
 
 @pytest.mark.parametrize(
@@ -101,7 +114,6 @@ async def test_arm_runner_validates_before_running(monkeypatch, tmp_path):
         (["--results", "saved.json"], "--results"),
         (["--results-csv", "out.csv"], "--results-csv"),
         (["--route", "local"], "--route local"),
-        (["--mode", "core"], "--mode full"),
         (["--local"], "--local cannot run assessment arms"),
         (["--assessment-arms", "normal,assessment-sonnet"], "distinct values"),
     ],

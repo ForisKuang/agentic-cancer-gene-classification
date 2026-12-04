@@ -23,6 +23,11 @@ verdict and Opus escalation with:
 5. if the fetch or rationale fails, return the verdict + provenance as an
    explicitly incomplete, uncached result.
 
+Both annotation modes use it: a core-mode request gets the core prompt, the
+core tool (no quotes/pathways/class), core paper and abstract limits and the
+core output shape (no evidence cards); full mode gets the full ones. The
+mode is part of the prompt version, so the two never share a cache row.
+
 Nothing here writes back to the producer. See docs/gene-assessment-format.md.
 """
 
@@ -46,10 +51,11 @@ from src.models.external_assessment import (
     RationaleStatus,
 )
 from src.models.gene_assessment import GeneAssessment
-from src.models.schema import GeneAnnotation, LiteratureRecord, QualityFlag
+from src.models.schema import AnnotationMode, GeneAnnotation, LiteratureRecord, QualityFlag
 from src.pipeline import literature, llm_client
 from src.pipeline.synthesis import (
     ANNOTATE_TOOL,
+    CORE_ANNOTATE_TOOL,
     _postprocess_synthesis_output,
     build_gene_annotation,
 )
@@ -57,7 +63,8 @@ from src.pipeline.synthesis import (
 logger = logging.getLogger(__name__)
 
 # Bump when the prompt, tool or post-processing changes: it is part of the cache key.
-ASSESSMENT_PROMPT_VERSION = "assessment-rationale-v2"
+ASSESSMENT_PROMPT_VERSION = "assessment-rationale-v3"
+ASSESSMENT_CORE_PROMPT_VERSION = "assessment-rationale-core-v3"
 
 ASSESSMENT_SYSTEM_PROMPT = """\
 You write the curator-facing rationale for one row of the OncoKB MSK TARGET Gene Triaging database.
@@ -90,15 +97,51 @@ End the `gene_summary` with: "(Verdict from an external rule-based assessment; A
 from the assessment's supporting abstracts.)"
 """
 
+ASSESSMENT_CORE_SYSTEM_PROMPT = """\
+You write the compact, latency-sensitive rationale for one row of the OncoKB MSK TARGET Gene Triaging
+database.
+
+The gene's cancer-relevance verdict was ALREADY assigned by an external, rule-based assessor (given
+below as provenance). You do not re-decide it. Call the `annotate_gene` tool with:
+- `cancer_association_rationale`: one concise sentence on whether the supplied abstracts support the
+  external verdict, naming evidence type(s) and cancer context.
+- `gene_summary`: 1-2 concise sentences grounded only in the supplied abstracts, with inline PMIDs.
+- `citations`: the strongest supporting PMIDs, ONLY from the supplied abstracts.
+- `abstracts_support_cancer_association`: your OWN reading of the supplied abstracts alone, regardless
+  of the external verdict.
+- `insufficient_evidence`: true when the supplied abstracts are too weak or sparse.
+
+Do not produce supporting quotes, pathways, prevalence, gene class, or extended background.
+Never invent PMIDs, recall them from memory, or use facts outside the supplied abstracts (no OncoKB,
+COSMIC or other background knowledge). Abstracts marked [PREPRINT – not peer-reviewed] are weaker
+support. Do not assign a certainty/probability score.
+End the `gene_summary` with: "(Verdict from an external rule-based assessment.)"
+"""
+
 _REQUIRED_TEXT = ("cancer_association_rationale", "gene_summary")
 _OPTIONAL_TEXT = ("cancer_type_prevalence", "gene_class", "signaling_pathways")
 _PROSE_FIELDS = _REQUIRED_TEXT + _OPTIONAL_TEXT
 
 
+def prompt_version(mode: AnnotationMode = "full") -> str:
+    return ASSESSMENT_CORE_PROMPT_VERSION if mode == "core" else ASSESSMENT_PROMPT_VERSION
+
+
+def system_prompt(mode: AnnotationMode = "full") -> str:
+    return ASSESSMENT_CORE_SYSTEM_PROMPT if mode == "core" else ASSESSMENT_SYSTEM_PROMPT
+
+
+def paper_cap(mode: AnnotationMode = "full") -> int:
+    """Abstracts given to the rationale model: core mode also honours the core synthesis cap."""
+    cap = settings.assessment_mode_max_papers
+    return min(cap, settings.core_synthesis_max_papers) if mode == "core" else cap
+
+
 @functools.cache
-def assessment_tool() -> dict:
+def assessment_tool(mode: AnnotationMode = "full") -> dict:
     """The rationale tool definition (built on first use, never at import)."""
-    properties = dict(ANNOTATE_TOOL["input_schema"]["properties"])
+    base = CORE_ANNOTATE_TOOL if mode == "core" else ANNOTATE_TOOL
+    properties = dict(base["input_schema"]["properties"])
     properties.pop("cancer_associated", None)
     properties["abstracts_support_cancer_association"] = {
         "type": "boolean",
@@ -154,11 +197,14 @@ def normalize_tumor_type(tumor_type: Optional[str]) -> str:
     return " ".join((tumor_type or "").strip().lower().split())
 
 
-def assessment_cache_key(assessment: GeneAssessment, tumor_type: Optional[str]) -> Optional[Dict[str, Any]]:
+def assessment_cache_key(
+    assessment: GeneAssessment, tumor_type: Optional[str], mode: AnnotationMode = "full"
+) -> Optional[Dict[str, Any]]:
     """Every input that changes an assessment-mode result. None: do not cache.
 
     Kept in a separate table from normal-mode rows; assessment_id is compared
-    exactly (binary collation) by the store.
+    exactly (binary collation) by the store. The annotation mode is carried by
+    the prompt version (each mode has its own prompt and tool) and the cap.
     """
     try:
         model = effective_rationale_model()
@@ -167,9 +213,9 @@ def assessment_cache_key(assessment: GeneAssessment, tumor_type: Optional[str]) 
     return {
         "assessment_id": assessment.assessment_id,
         "rationale_model": model,
-        "prompt_version": ASSESSMENT_PROMPT_VERSION,
+        "prompt_version": prompt_version(mode),
         "tumor_type": normalize_tumor_type(tumor_type),
-        "max_papers": settings.assessment_mode_max_papers,
+        "max_papers": paper_cap(mode),
     }
 
 
@@ -239,6 +285,7 @@ def build_assessment_user_prompt(
     records: List[LiteratureRecord],
     gene_identity: Optional[str],
     cancer_type_prevalence: Optional[str],
+    mode: AnnotationMode = "full",
 ) -> str:
     lines = [
         f"## Gene: {gene}",
@@ -252,6 +299,12 @@ def build_assessment_user_prompt(
         "",
         f"### Supplied abstracts behind the verdict ({len(records)} papers):",
     ]
+    if mode == "core":
+        lines += [
+            "",
+            "Core mode: return only the one-sentence rationale, 1-2 sentence summary, citations, "
+            "your own reading and the insufficient_evidence flag.",
+        ]
     for record in records:
         journal_tag = f" [{record.journal}]" if record.journal else ""
         impact_tag = " ★" if record.journal in literature._HIGH_IMPACT_JOURNALS else ""
@@ -261,7 +314,8 @@ def build_assessment_user_prompt(
             "---",
             f"PMID: {record.pmid}{journal_tag}{impact_tag}",
             f"Title: {record.title}",
-            f"Abstract: {record.abstract}",
+            "Abstract: "
+            + (record.abstract[: settings.core_synthesis_abstract_chars] if mode == "core" else record.abstract),
         ]
     return "\n".join(lines)
 
@@ -419,6 +473,7 @@ def _external_assessment(
     unused: List[str] = (),
     removed_inline: List[str] = (),
     model: Optional[str] = None,
+    mode: AnnotationMode = "full",
     acgc_cancer_associated: Optional[bool] = None,
     acgc_insufficient: Optional[bool] = None,
     unverified: bool = False,
@@ -461,7 +516,8 @@ def _external_assessment(
         removed_inline_pmids=list(removed_inline),
         rationale_status=status,
         rationale_model=model,
-        rationale_prompt_version=ASSESSMENT_PROMPT_VERSION,
+        rationale_prompt_version=prompt_version(mode),
+        annotation_mode=mode,
         acgc_cancer_associated=acgc_cancer_associated,
         acgc_insufficient_evidence=acgc_insufficient,
         acgc_association_unverified=unverified,
@@ -550,6 +606,7 @@ async def annotate_gene_from_assessment(
     tumor_type: Optional[str] = None,
     local_mode: bool = False,
     local_backend: Optional[str] = None,
+    mode: AnnotationMode = "full",
 ) -> GeneAnnotation:
     """Annotate one gene from its external assessment. Never raises for NCBI/LLM failures."""
     total_start = perf_counter()
@@ -587,7 +644,7 @@ async def annotate_gene_from_assessment(
             cache_status="bypassed",
             cache_reason=f"assessment_{status}",
             error=f"Assessment-mode rationale incomplete ({message}); please retry.",
-            external_assessment=_external_assessment(assessment, status=status, **external),
+            external_assessment=_external_assessment(assessment, status=status, mode=mode, **external),
         )
         timings["total"] = _elapsed_ms(total_start)
         annotation.timings_ms = timings
@@ -596,7 +653,7 @@ async def annotate_gene_from_assessment(
     fetch_start = perf_counter()
     try:
         records, tried, dropped, unused = await fetch_assessment_records(
-            candidate_pmids(assessment), settings.assessment_mode_max_papers
+            candidate_pmids(assessment), paper_cap(mode)
         )
     except (httpx.HTTPError, literature.NCBIResponseError) as exc:
         logger.error("Assessment PMID fetch failed for %s: %s", gene, exc)
@@ -625,12 +682,12 @@ async def annotate_gene_from_assessment(
                 ),
             },
             retrieval_tier=0,
-            mode="full",
+            mode=mode,
             tumor_type=tumor_type,
         )
         annotation.quality_flags.extend(_assessment_flags(assessment, dropped, [], reasons, tumor_type))
         annotation.external_assessment = _external_assessment(
-            assessment, status="no_fetchable_pmids", reasons=reasons, **fetch_state
+            assessment, status="no_fetchable_pmids", mode=mode, reasons=reasons, **fetch_state
         )
         annotation.cache_reason = "computed_from_external_assessment"
         timings["total"] = _elapsed_ms(total_start)
@@ -647,10 +704,12 @@ async def annotate_gene_from_assessment(
     try:
         raw = await llm_client.complete_with_tool(
             model=model,
-            system=ASSESSMENT_SYSTEM_PROMPT,
-            user=build_assessment_user_prompt(gene, assessment, records, gene_identity, cancer_type_prevalence),
-            tool=assessment_tool(),
-            max_tokens=2048,
+            system=system_prompt(mode),
+            user=build_assessment_user_prompt(
+                gene, assessment, records, gene_identity, cancer_type_prevalence, mode=mode
+            ),
+            tool=assessment_tool(mode),
+            max_tokens=settings.core_synthesis_max_tokens if mode == "core" else 2048,
             local_mode=local_mode,
             local_backend=local_backend,
             model_purpose=_model_purpose(model),
@@ -714,7 +773,7 @@ async def annotate_gene_from_assessment(
         records=records,
         synthesis_result={**tool_input, "cancer_associated": decisions.cancer_relevant},
         retrieval_tier=0,
-        mode="full",
+        mode=mode,
         tumor_type=tumor_type,
     )
     annotation.quality_flags.extend(
@@ -723,6 +782,7 @@ async def annotate_gene_from_assessment(
     annotation.external_assessment = _external_assessment(
         assessment,
         status="complete",
+        mode=mode,
         removed_inline=removed_inline,
         model=used_model,
         acgc_cancer_associated=acgc_cancer_associated,
@@ -749,6 +809,7 @@ async def reuse_cached_assessment_annotation(
     now: datetime,
     run_store: Any,
     find_retracted,
+    mode: AnnotationMode = "full",
 ) -> Optional[GeneAnnotation]:
     """A cached annotation for exactly this assessment/model/prompt/tumor/cap, if usable.
 
@@ -756,7 +817,7 @@ async def reuse_cached_assessment_annotation(
     cache window and retraction of a referenced PMID. Fails open (None).
     """
     getter = getattr(run_store, "get_assessment_annotation", None)
-    key = assessment_cache_key(assessment, tumor_type)
+    key = assessment_cache_key(assessment, tumor_type, mode)
     if getter is None or key is None:
         return None
     try:
@@ -789,10 +850,11 @@ async def save_assessment_annotation(
     assessment: GeneAssessment,
     tumor_type: Optional[str],
     updated_at: datetime,
+    mode: AnnotationMode = "full",
 ) -> None:
     """Persist a complete assessment-mode annotation; incomplete ones are never saved."""
     saver = getattr(run_store, "save_assessment_annotation", None)
-    key = assessment_cache_key(assessment, tumor_type)
+    key = assessment_cache_key(assessment, tumor_type, mode)
     external = annotation.external_assessment or {}
     if (
         saver is None

@@ -659,6 +659,7 @@ async def _annotate_gene_from_assessment(
             tumor_type=tumor_type,
             local_mode=local_mode,
             local_backend=local_backend,
+            mode=mode,
         )
         annotation.timings_ms = {**timings, **annotation.timings_ms, "total": _elapsed_ms(total_start)}
         _record_annotation_duration(annotation, gene, fusions, metric_tags)
@@ -666,11 +667,10 @@ async def _annotate_gene_from_assessment(
 
 
 def _lookup_assessment(
-    index: Optional["AssessmentIndex"], resolved_gene: ResolvedGene, mode: AnnotationMode
+    index: Optional["AssessmentIndex"], resolved_gene: ResolvedGene
 ) -> Optional["GeneAssessment"]:
-    """Assessment for this gene, or None. Assessment mode serves full-mode requests only;
-    core-mode requests keep the normal (latency-tuned core) pipeline."""
-    if index is None or mode != "full":
+    """Assessment for this gene, or None. Used in both annotation modes."""
+    if index is None:
         return None
     return index.lookup(resolved_gene)
 
@@ -791,7 +791,7 @@ async def run_pipeline(
         associated_fusions = [value for value in gene_inputs if is_fusion_input(value)]
         tumor_type = gene_tumor_type.get(canonical)
         annotation = None
-        assessment = _lookup_assessment(assessment_index, resolved_gene, mode)
+        assessment = _lookup_assessment(assessment_index, resolved_gene)
         if assessment is not None:
             if not (force_refresh or local_mode or run_store is None or not settings.gene_cache_enabled):
                 from src.pipeline import assessment_mode
@@ -804,6 +804,7 @@ async def run_pipeline(
                     now=started_at,
                     run_store=run_store,
                     find_retracted=find_retracted_annotation_pmids,
+                    mode=mode,
                 )
         elif not (strict_gene_lookup and resolved_gene.unresolvable):
             annotation = await _maybe_reuse_cached_annotation(
@@ -868,7 +869,7 @@ async def run_pipeline(
 
                     # Separate table/key: never collides with normal-mode rows.
                     await assessment_mode.save_assessment_annotation(
-                        run_store, annotation, assessment, tumor_type, started_at
+                        run_store, annotation, assessment, tumor_type, started_at, mode=mode
                     )
                 else:
                     annotation.last_pubmed_checked_at = timestamp

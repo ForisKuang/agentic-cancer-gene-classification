@@ -599,6 +599,12 @@ async def test_assessment_cache_key_holds_every_result_input(
     await run(force_refresh=True)
     assert len(llm.calls) == 5
 
+    # Annotation mode -> miss (core has its own prompt version and cap); core then hits.
+    core = await run(mode="core")
+    assert core.cache_status == "refreshed" and len(llm.calls) == 6
+    assert store.assessment_saved[-1][1]["prompt_version"] == assessment_mode.ASSESSMENT_CORE_PROMPT_VERSION
+    assert (await run(mode="core")).cache_status == "reused" and len(llm.calls) == 6
+
 
 async def test_assessment_cache_keys_on_the_effective_not_the_requested_model(
     assessment_settings, pipeline_fakes, efetch_calls, llm, monkeypatch
@@ -936,13 +942,48 @@ async def test_corrupt_file_falls_back_to_normal_pipeline(assessment_settings, p
 # --- core mode, gene ambiguity, inline PMIDs -----------------------------------
 
 
-async def test_core_mode_requests_keep_the_normal_pipeline(
+async def test_core_mode_request_uses_the_assessment_with_the_core_prompt_and_shape(
+    assessment_settings, pipeline_fakes, efetch_calls, llm, monkeypatch
+):
+    monkeypatch.setattr(orchestrator.settings, "core_synthesis_max_papers", 2)
+    monkeypatch.setattr(orchestrator.settings, "core_synthesis_abstract_chars", 20)
+    llm.response = {**_GOOD, "citations": ["90000001"], "gene_summary": "Core (PMID 90000001)."}
+    store = FakeStore()
+    result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store, mode="core")
+    annotation = _annotation(result, "SYNTHGENE1")
+
+    # The external verdict, not the normal pipeline.
+    assert pipeline_fakes["retrieved"] == [] and pipeline_fakes["synthesized"] == []
+    assert annotation.cancer_associated is True and annotation.citations == ["90000001"]
+    ext = _ext(annotation)
+    assert ext.annotation_mode == "core" and ext.rationale_status == "complete"
+    assert ext.rationale_prompt_version == assessment_mode.ASSESSMENT_CORE_PROMPT_VERSION
+    # Core prompt, tool, token budget, paper cap and abstract truncation.
+    call = llm.calls[0]
+    assert call["system"] == assessment_mode.ASSESSMENT_CORE_SYSTEM_PROMPT
+    assert call["max_tokens"] == orchestrator.settings.core_synthesis_max_tokens
+    properties = call["tool"]["input_schema"]["properties"]
+    assert "abstracts_support_cancer_association" in properties and "cancer_associated" not in properties
+    assert not {"supporting_quotes", "signaling_pathways", "gene_class"} & set(properties)
+    assert len(ext.fetched_pmids) == 2
+    abstract = _record("90000001").abstract
+    assert f"Abstract: {abstract[:20]}\n" in call["user"] + "\n" and abstract not in call["user"]
+    # Core output shape: no evidence cards.
+    assert annotation.evidence_cards == []
+    assert store.assessment_saved[0][1]["max_papers"] == 2
+
+
+async def test_full_mode_request_uses_the_full_prompt_and_shape(
     assessment_settings, pipeline_fakes, efetch_calls, llm
 ):
-    result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=FakeStore(), mode="core")
+    llm.response = {**_GOOD, "citations": ["90000001"]}
+    result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=FakeStore(), mode="full")
     annotation = _annotation(result, "SYNTHGENE1")
-    assert pipeline_fakes["retrieved"] == ["SYNTHGENE1"]
-    assert annotation.external_assessment is None and llm.calls == []
+    call = llm.calls[0]
+    assert call["system"] == assessment_mode.ASSESSMENT_SYSTEM_PROMPT and call["max_tokens"] == 2048
+    assert "supporting_quotes" in call["tool"]["input_schema"]["properties"]
+    assert _ext(annotation).annotation_mode == "full"
+    assert annotation.evidence_cards  # full shape
 
 
 async def test_fetched_pmid_rejected_for_gene_ambiguity_is_not_cited(monkeypatch, llm):

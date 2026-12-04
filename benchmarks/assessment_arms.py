@@ -24,13 +24,15 @@ Arm order matters for latency: the first arm warms the Redis PubMed cache.
 Warm it first (python -m benchmarks.warm_literature_cache) or compare arms
 from separate runs with --assessment-arms.
 
+--mode core is honoured: every arm runs core mode, and the assessment arms
+use assessment mode's core prompt, tool and output shape.
+
 Rejected before any pipeline call (validate_arms_request): --local with an
 assessment arm (local CLI backends ignore the requested model, so the Haiku
-and Opus arms would both be the same backend), --mode core (assessment mode
-serves full-mode requests only, so core arms would silently be normal mode),
-arms whose rationale models resolve to the same served model, and a missing
-assessment file. run_benchmark.main also rejects --results, --results-csv
-and --route local with --assessment-file.
+and Opus arms would both be the same backend), arms whose rationale models
+resolve to the same served model, and a missing assessment file.
+run_benchmark.main also rejects --results, --results-csv and --route local
+with --assessment-file.
 """
 
 from __future__ import annotations
@@ -67,11 +69,8 @@ def validate_arms_request(
             "--local cannot run assessment arms: local CLI backends ignore the requested model, so "
             "the Haiku and Opus arms would both be the same local backend"
         )
-    if assessed and mode != "full":
-        raise ValueError(
-            "assessment arms need --mode full: assessment mode serves full-mode requests only, so "
-            "core-mode arms would silently run the normal pipeline"
-        )
+    if mode not in ("full", "core"):
+        raise ValueError(f"--mode must be full or core; got {mode!r}")
     if assessed and not Path(assessment_file).is_file():
         raise ValueError(f"assessment file not found: {assessment_file}")
     effective: Dict[str, Optional[str]] = {}

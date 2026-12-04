@@ -122,6 +122,16 @@
       "title": "Actionable Rule",
       "type": "string"
     },
+    "annotation_mode": {
+      "default": "full",
+      "description": "Annotation mode of the request (core: compact prompt and output).",
+      "enum": [
+        "full",
+        "core"
+      ],
+      "title": "Annotation Mode",
+      "type": "string"
+    },
     "assessment_id": {
       "title": "Assessment Id",
       "type": "string"
