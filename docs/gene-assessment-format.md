@@ -235,13 +235,21 @@ For a gene that has a usable record, in either annotation mode:
      `, or` `&` `/`, with optional whitespace.
      - A **citation group** is a parenthesised or bracketed span that starts with a PMID label and
        holds only PMIDs and separators (`[PMID:1, PMID:2]`, `(PMID 1; 2, 3)`,
-       `(PMIDs 1, 2, and 3)`). Every number in it is a PMID, whatever its length. A rebuilt
-       `[PMID:n]` group keeps that style.
-     - A **plural** label (`PMIDs`) starts a list, in prose or brackets. Every number joined by
-       separators is a PMID, up to the first other token (`PMIDs 1, 2, and 3 agree`).
-     - A **singular** label (`PMID 1`, `PMID:1`, `PMID #1`, `PMID=1`, `PMID-1`, `PMID no. 1`)
-       covers only the next number. A further number counts only with its own label.
-     - The ID in a PubMed link (`pubmed.ncbi.nlm.nih.gov/<id>`, `www.ncbi.nlm.nih.gov/pubmed/<id>`).
+       `(PMIDs 1, 2, and 3)`). Every number in it is a PMID, whatever its length; unverified ones
+       are removed. A rebuilt `[PMID:n]` group keeps that style.
+     - A **singular** label in free prose (`PMID 1`, `PMID:1`, `PMID #1`, `PMID=1`, `PMID-1`,
+       `PMID no. 1`) covers only the next number, which is removed if unverified. A further number
+       counts only with its own label.
+     - The ID in a PubMed link (`pubmed.ncbi.nlm.nih.gov/<id>`, `www.ncbi.nlm.nih.gov/pubmed/<id>`)
+       is removed if unverified.
+     - A **plural** list in free prose (`PMIDs` followed by every number joined by separators) is
+       **never edited**, because where it ends is ambiguous ("Across PMIDs 1234567 and 2222222, 30
+       patients responded."). If any number in it is a *known-unverified* PMID (a supplied PMID that
+       was dropped, or one the model cited that the checker rejected), the output is a
+       citation-format violation: the model is retried **once** with a short correction asking for
+       `[PMID:n]`. If the retry still violates, the result is incomplete with `rationale_status`
+       `citation_format_violation` (see 6). A list of only verified or unknown numbers is left as
+       written. `rationale_attempts` records the number of model calls.
 
      Any other number is prose and is never removed, even when it equals a rejected PMID ("a cohort
      of 90000019 patients", "PMID 1234567 and 1000000 records", "in 2019" keep their numbers).
@@ -258,10 +266,11 @@ For a gene that has a usable record, in either annotation mode:
    follows ACGC's reading alone; when that reading finds a cancer association but none of its
    citations was verified, `acgc_association_unverified` is set (with a quality flag of the same
    name) in addition, never instead.
-6. If the PMID fetch fails, the model call fails, or the model returns empty or malformed output,
-   the result still carries the external verdict and provenance, but it is explicitly incomplete:
-   - `external_assessment.rationale_status` is `pmid_fetch_failed`, `rationale_failed` or
-     `rationale_invalid`;
+6. If the PMID fetch fails, the model call fails, the model returns empty or malformed output, or
+   it keeps listing unverified PMIDs as free text after a retry, the result still carries the
+   external verdict and provenance, but it is explicitly incomplete:
+   - `external_assessment.rationale_status` is `pmid_fetch_failed`, `rationale_failed`,
+     `rationale_invalid` or `citation_format_violation`;
    - it has an `assessment_rationale_incomplete` critical flag and an `error` asking for a retry;
    - it is **never cached**.
 7. Complete results are cached in a separate `assessment_gene_annotations` table. The key is
@@ -271,7 +280,7 @@ For a gene that has a usable record, in either annotation mode:
    - the **effective** rationale model, meaning the model that actually serves the call after any
      Bedrock mapping;
    - the prompt identity `<version>+<fingerprint>`: the per-mode prompt version
-     (`assessment-rationale-v4`, `assessment-rationale-core-v4`) plus a 12-hex hash of the system
+     (`assessment-rationale-v5`, `assessment-rationale-core-v5`) plus a 12-hex hash of the system
      prompt, tool definition, token budget and abstract truncation. Core and full results never
      share a row, and changing `CORE_SYNTHESIS_MAX_TOKENS` or `CORE_SYNTHESIS_ABSTRACT_CHARS` never
      reuses an old one. Both parts are also in each result's provenance
@@ -317,6 +326,9 @@ It refuses these before running anything:
 
 Each arm reports `assessed_genes` (an external verdict was attached) and `completed_rationales`
 (the model wrote a rationale that was used) separately, with the incomplete ones counted by status.
+They are counted on the **scored holdout predictions**, the same aligned predictions the metrics
+use, so an unscored fusion partner (PFKL in PFKL::AIRE) never counts. Counts over every annotation
+the run produced are reported separately as `pipeline_wide`, for information only.
 After the run, each assessment arm must have `assessed_genes > 0` and `completed_rationales > 0`,
 because an arm whose every fetch or model call failed never measured its model. If either check
 fails, the report is marked invalid (`valid: false`, `invalid_reasons`) and the remaining
