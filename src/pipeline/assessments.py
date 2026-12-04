@@ -213,3 +213,80 @@ def load_assessment_index_for_run() -> Tuple[Optional[AssessmentIndex], Optional
     except AssessmentFileError as exc:
         logger.error("Assessment file unusable, falling back to the normal pipeline: %s", exc)
         return None, "Assessment file could not be loaded; normal pipeline used for every gene."
+
+
+# --- MySQL source (ASSESSMENT_MODE_SOURCE=mysql) ---------------------------------
+
+# producer -> (signature, index); the signature changes whenever an import swaps rows in.
+_DB_INDEX_CACHE: Dict[str, Tuple[tuple, AssessmentIndex]] = {}
+
+
+async def get_db_assessment_index(producer: str) -> AssessmentIndex:
+    """Index of ``producer``'s rows in gene_assessments (src/pipeline/assessment_store.py).
+
+    Raises AssessmentFileError when the table cannot be read, holds no rows for
+    the producer, or holds invalid records (the same all-or-nothing rule as a file).
+    """
+    from src.pipeline.assessment_store import AssessmentStore
+
+    try:
+        store = await AssessmentStore.create()
+    except Exception as exc:
+        raise AssessmentFileError(f"gene_assessments unreachable: {type(exc).__name__}") from exc
+    source = f"mysql:{store.table}?producer={producer}"
+    try:
+        try:
+            signature = (
+                *await store.snapshot_signature(producer),
+                settings.assessment_mode_require_full_blinding,
+                settings.assessment_mode_allow_synthetic,
+            )
+        except Exception as exc:
+            raise AssessmentFileError(f"{source}: unreadable ({type(exc).__name__})") from exc
+        if not signature[0]:
+            raise AssessmentFileError(f"{source}: no records")
+        cached = _DB_INDEX_CACHE.get(producer)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        try:
+            records = await store.fetch_records(producer)
+        except ValidationError as exc:
+            raise AssessmentFileError(f"{source}: a stored record is not a valid gene assessment") from exc
+        except Exception as exc:
+            raise AssessmentFileError(f"{source}: unreadable ({type(exc).__name__})") from exc
+    finally:
+        await store.close()
+    index = build_index(
+        records,
+        path=source,
+        require_full_blinding=settings.assessment_mode_require_full_blinding,
+        allow_synthetic=settings.assessment_mode_allow_synthetic,
+    )
+    logger.info(
+        "Loaded %d usable gene assessment(s) from %s (ignored: %s)", len(index), source, index.ignored or "none"
+    )
+    _DB_INDEX_CACHE[producer] = (signature, index)
+    return index
+
+
+async def load_assessment_index_for_run_async() -> Tuple[Optional[AssessmentIndex], Optional[str]]:
+    """Like load_assessment_index_for_run, honouring ASSESSMENT_MODE_SOURCE.
+
+    "file" (default) is exactly load_assessment_index_for_run. "mysql" reads the
+    gene_assessments table; if that is unreachable, empty or invalid it falls
+    back to ASSESSMENT_MODE_FILE (when set), with a run warning either way.
+    """
+    if not settings.assessment_mode_enabled:
+        return None, None
+    if settings.assessment_mode_source != "mysql":
+        return load_assessment_index_for_run()
+    try:
+        return await get_db_assessment_index(settings.assessment_mode_db_producer), None
+    except AssessmentFileError as exc:
+        logger.error("Assessment table unusable: %s", exc)
+    if not settings.assessment_mode_file.strip():
+        return None, "Assessment table could not be loaded; normal pipeline used for every gene."
+    index, warning = load_assessment_index_for_run()
+    if index is None:
+        return None, warning
+    return index, "Assessment table could not be loaded; the assessment file was used instead."

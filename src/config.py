@@ -203,6 +203,11 @@ class Settings(BaseSettings):
     assessment_mode_max_papers: int = Field(default=15, ge=1, le=100)
     assessment_mode_require_full_blinding: bool = True
     assessment_mode_allow_synthetic: bool = False
+    # Where assessment mode reads records: "file" (ASSESSMENT_MODE_FILE) or
+    # "mysql" (the gene_assessments table, rows of ASSESSMENT_MODE_DB_PRODUCER),
+    # which falls back to ASSESSMENT_MODE_FILE when the table is unreadable or empty.
+    assessment_mode_source: Literal["file", "mysql"] = "file"
+    assessment_mode_db_producer: str = "oncotagger"
     # Prefix for the gene_assessments / assessment_imports tables
     # (src/pipeline/assessment_store.py); empty in production.
     assessment_db_table_prefix: str = ""

@@ -201,6 +201,8 @@ Assessment mode is off by default. It is controlled by these settings (environme
 |---|---|---|
 | `ASSESSMENT_MODE_ENABLED` | `false` | Master switch. When off, ACGC imports no assessment code, reads no file, creates no table, and its API schema and output are identical to before. |
 | `ASSESSMENT_MODE_FILE` | `""` | Path to the versioned `.jsonl` / `.jsonl.gz` / `.parquet` file. |
+| `ASSESSMENT_MODE_SOURCE` | `file` | `file` reads `ASSESSMENT_MODE_FILE`. `mysql` reads the `gene_assessments` table filled by the OncoTagger importer (README "OncoTagger import"); if the table is unreachable, empty or invalid, it falls back to `ASSESSMENT_MODE_FILE` when set, with a run warning. |
+| `ASSESSMENT_MODE_DB_PRODUCER` | `oncotagger` | With `mysql`: whose rows are read (one producer per run, so file-level rules still hold). |
 | `ASSESSMENT_MODE_RATIONALE_MODEL` | Haiku | Model that writes the rationale and summary. |
 | `ASSESSMENT_MODE_MAX_PAPERS` | `15` | Maximum number of supporting PMIDs fetched and shown to the model. |
 | `ASSESSMENT_MODE_REQUIRE_FULL_BLINDING` | `true` | Ignore records whose `blinding_mode` is not `all_curated_blinded`. |

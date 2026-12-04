@@ -769,9 +769,9 @@ async def run_pipeline(
     # Assessment mode (default off): nothing is imported or read unless enabled.
     assessment_index = None
     if settings.assessment_mode_enabled:
-        from src.pipeline.assessments import load_assessment_index_for_run
+        from src.pipeline.assessments import load_assessment_index_for_run_async
 
-        assessment_index, assessment_warning = load_assessment_index_for_run()
+        assessment_index, assessment_warning = await load_assessment_index_for_run_async()
         if assessment_warning:
             warnings.append(assessment_warning)
 
