@@ -1144,8 +1144,9 @@ Pieces:
   `export_id`.** Each class sits in its own score band (in the Dec-3 export:
   I 0.8–1.0, II 0.6–0.8, IIIa/IIIb 0.4–0.6, IIIc 0.2–0.4, IV 0–0.1), so the class
   (`final_class`) is the primary filter and the score only adds information
-  within IIIa/IIIb. Nothing reads the scores yet: read-time filtering and any
-  assessment-mode policy are deliberately not implemented. Existing tables are
+  within IIIa/IIIb. The only reader is the optional evidence-tier score
+  filter (`ONCOTAGGER_EVIDENCE_MIN_SCORE`, see "Using OncoTagger records in
+  assessment mode"); `central_score` is not read unless it is set. Existing tables are
   upgraded in place (columns added, and the index added or rebuilt if its
   columns differ) the first time the importer or sync job runs, while holding
   the same MySQL named lock as a load, so the upgrade never overlaps a load.
@@ -1191,13 +1192,66 @@ record (the default 64 MiB does).
 | `ASSESSMENT_MODE_SOURCE` | `file` | `mysql` makes assessment mode read `gene_assessments` (falling back to `ASSESSMENT_MODE_FILE`). |
 | `ASSESSMENT_MODE_DB_PRODUCER` | `oncotagger` | Whose rows assessment mode reads with `mysql`. |
 | `ASSESSMENT_DB_TABLE_PREFIX` | `""` | Table-name prefix (tests and staging environments). |
+| `ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS` | `""` | Comma-separated producers whose `blinding_mode: "unknown"` records pass the full-blinding gate (see below). |
+| `ONCOTAGGER_REUSE_MIN_CLASS` | `IIb` | Lowest OncoTagger class whose verdict is reused. |
+| `ONCOTAGGER_EVIDENCE_MIN_CLASS` | `IIIb` | Lowest class whose papers are used as evidence. Must be at or below the reuse floor. |
+| `ONCOTAGGER_EVIDENCE_MIN_SCORE` | unset | Optional `central_score` minimum for the evidence tier (0-1). Unset: no score filter. |
+
+These are annotation-service settings (they act when genes are annotated), not
+sync-job settings. An unknown class, an evidence floor above the reuse floor, or
+a score outside [0, 1] stops the service at startup.
+
+### Using OncoTagger records in assessment mode
 
 Assessment mode itself still needs `ASSESSMENT_MODE_ENABLED=true` (see
-[docs/gene-assessment-format.md](docs/gene-assessment-format.md#how-acgc-consumes-it-assessment-mode)).
-Today's export records no blinding mode, so its records have
+[docs/gene-assessment-format.md](docs/gene-assessment-format.md#how-acgc-consumes-it-assessment-mode))
+and `ASSESSMENT_MODE_SOURCE=mysql`.
+
+**Blinding.** The export records no blinding mode, so every OncoTagger record has
 `blinding_mode: "unknown"`, and the default
-`ASSESSMENT_MODE_REQUIRE_FULL_BLINDING=true` ignores every one of them. Set it to
-`false` only on purpose.
+`ASSESSMENT_MODE_REQUIRE_FULL_BLINDING=true` ignores all of them. Setting
+`ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS=oncotagger` lets them through.
+That is a deliberate trust decision: the operator accepts that the export does
+not say whether OncoTagger saw curated (e.g. OncoKB) answers. It admits only records from the
+listed producers whose blinding is `unknown`; a record that says
+`oncokb_blinded` or `unblinded`, or comes from an unlisted producer, is still
+ignored. Prefer this over `ASSESSMENT_MODE_REQUIRE_FULL_BLINDING=false`, which
+drops the gate for every producer.
+
+**Class policy.** For `oncotagger` records read from `gene_assessments`, the
+exact class (`final_class`, the triage.tsv headline; order Ia > Ib > IIa > IIb >
+IIIa > IIIb > IIIc > IV) picks one of three tiers:
+
+| Tier | Classes (defaults) | What ACGC does |
+|---|---|---|
+| REUSE | at or above `ONCOTAGGER_REUSE_MIN_CLASS` (Ia, Ib, IIa, IIb) | Adopts OncoTagger's verdict and only writes the rationale (assessment mode as before). |
+| EVIDENCE | below that, at or above `ONCOTAGGER_EVIDENCE_MIN_CLASS` (IIIa, IIIb), and `central_score >= ONCOTAGGER_EVIDENCE_MIN_SCORE` if that is set | Runs its normal pipeline. The record's papers (decision-supporting PMIDs first) are fetched from PubMed (retracted and unknown ones dropped, at most `ASSESSMENT_MODE_MAX_PAPERS`) and join the retrieved papers as candidates. ACGC ranks, selects and decides the class itself; an info flag `oncotagger_evidence_context` says so. These genes skip the normal gene cache, so that cache never depends on assessment mode. OncoTagger's levels and trial IDs are not passed to the model. |
+| IGNORE | everything else (IIIc, IV) | No effect: the gene is annotated exactly as if there were no record. A low class is never evidence that a gene is not a cancer gene. |
+
+The policy applies only to `oncotagger` rows read from MySQL; an assessment
+file, and other producers, behave as before (every usable record is reused).
+
+**Scores.** Within one export each class occupies its own `central_score` band.
+In the Dec-3 export: I 0.8–1.0, II 0.6–0.8, IIIa/IIIb 0.4–0.6, IIIc 0.2–0.4,
+IV 0–0.1. So the class is the primary filter, and the score only adds
+information inside IIIa/IIIb, which is why it applies to the evidence tier
+only. The scores are percentile ranks within one export, so a fixed cutoff
+means different things in different exports; there is therefore no default
+cutoff, and when one is set it is compared only with the live export's own
+scores (one row per gene, all from the live export).
+
+**Coverage.** Against OncoKB's gene list, the Dec-3 export gives (figures from
+the analysis behind this policy; ACGC does not compute them):
+
+| Genes included | Genes | OncoKB genes covered |
+|---|---|---|
+| Classes I-II | 1,022 | 41% |
+| I-II plus IIIa/IIIb with score >= 0.50 | 3,067 | 67% |
+| I-II plus all IIIa/IIIb | 9,682 | 90% |
+| Everything except IV | 18,847 | 99% |
+
+With the defaults (reuse I-II, evidence all IIIa/IIIb), 1,022 genes are reused
+and about 8,660 more get OncoTagger's papers as evidence.
 
 ### Local usage
 

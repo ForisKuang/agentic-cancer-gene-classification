@@ -88,7 +88,9 @@ A producer whose export does not record one of `produced_at`, `code_version`, `p
 for it. It must never guess a value. The key stays required, so a record still says explicitly what
 it does not know. `"unknown"` is not a value any consumer may rely on: ACGC's assessment mode ignores
 records whose `blinding_mode` is not `all_curated_blinded` by default
-(`ASSESSMENT_MODE_REQUIRE_FULL_BLINDING`), which includes `unknown`. The OncoTagger export importer
+(`ASSESSMENT_MODE_REQUIRE_FULL_BLINDING`), which includes `unknown`, unless the operator lists
+the record's producer in `ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS` (a deliberate trust
+decision; see README "Using OncoTagger records in assessment mode"). The OncoTagger export importer
 ([`src/pipeline/oncotagger_import.py`](../src/pipeline/oncotagger_import.py)) currently writes
 `"unknown"` for all six fields because the export has none of them.
 

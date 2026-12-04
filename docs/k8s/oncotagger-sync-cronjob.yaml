@@ -42,6 +42,10 @@ spec:
               image: <ACGC_IMAGE>:<TAG>
               command: ["python", "-m", "src.pipeline.oncotagger_sync"]
               env:
+                # The assessment-mode policy settings (ASSESSMENT_MODE_*,
+                # ONCOTAGGER_REUSE_MIN_CLASS, ONCOTAGGER_EVIDENCE_MIN_CLASS,
+                # ONCOTAGGER_EVIDENCE_MIN_SCORE) belong on the annotation
+                # service, not here: this job only loads gene_assessments.
                 - name: ONCOTAGGER_SYNC_ENABLED
                   value: "true"
                 - name: ONCOTAGGER_EXPORT_DIR

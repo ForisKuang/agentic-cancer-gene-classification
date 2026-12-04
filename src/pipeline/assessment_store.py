@@ -26,8 +26,10 @@ The scores are percentile ranks WITHIN ONE EXPORT: never compare them across
 exports, and always filter by ``export_id``. Each class sits in its own band
 (in the Dec-3 export: I 0.8-1.0, II 0.6-0.8, IIIa/IIIb 0.4-0.6, IIIc 0.2-0.4,
 IV 0-0.1), so the class (``final_class``) is the primary filter and a score
-only adds information within IIIa/IIIb. Nothing reads these columns yet; any
-read-time filtering or assessment-mode policy is deliberately not implemented.
+only adds information within IIIa/IIIb. The only reader is
+:meth:`AssessmentStore.fetch_central_scores`, called by the evidence-tier score
+filter of the OncoTagger class policy only when ONCOTAGGER_EVIDENCE_MIN_SCORE
+is set (src/pipeline/oncotagger_policy.py).
 
 DOUBLE rather than DECIMAL(6,4): the precision OncoTagger writes is not
 confirmed, and DECIMAL(6,4) would silently round (0.87345 -> 0.8735), creating
