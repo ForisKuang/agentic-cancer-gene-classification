@@ -570,7 +570,7 @@ async def test_assessment_cache_key_holds_every_result_input(
     assert store.assessment_saved[0][1] == {
         "assessment_id": "synthetic:SYNTHGENE1:0001",
         "rationale_model": orchestrator.settings.assessment_mode_rationale_model,
-        "prompt_version": assessment_mode.ASSESSMENT_PROMPT_VERSION,
+        "prompt_version": assessment_mode.prompt_identity("full"),
         "tumor_type": "",
         "max_papers": orchestrator.settings.assessment_mode_max_papers,
     }
@@ -602,8 +602,20 @@ async def test_assessment_cache_key_holds_every_result_input(
     # Annotation mode -> miss (core has its own prompt version and cap); core then hits.
     core = await run(mode="core")
     assert core.cache_status == "refreshed" and len(llm.calls) == 6
-    assert store.assessment_saved[-1][1]["prompt_version"] == assessment_mode.ASSESSMENT_CORE_PROMPT_VERSION
+    assert store.assessment_saved[-1][1]["prompt_version"] == assessment_mode.prompt_identity("core")
+    assert store.assessment_saved[-1][1]["prompt_version"].startswith(
+        assessment_mode.ASSESSMENT_CORE_PROMPT_VERSION + "+"
+    )
     assert (await run(mode="core")).cache_status == "reused" and len(llm.calls) == 6
+
+    # Core abstract truncation and token budget are part of the identity -> miss.
+    monkeypatch.setattr(orchestrator.settings, "core_synthesis_abstract_chars", 123)
+    assert (await run(mode="core")).cache_status == "refreshed" and len(llm.calls) == 7
+    monkeypatch.setattr(orchestrator.settings, "core_synthesis_max_tokens", 321)
+    assert (await run(mode="core")).cache_status == "refreshed" and len(llm.calls) == 8
+    assert (await run(mode="core")).cache_status == "reused" and len(llm.calls) == 8
+    # ...and do not touch the full-mode identity.
+    assert (await run()).cache_status == "reused" and len(llm.calls) == 8
 
 
 async def test_assessment_cache_keys_on_the_effective_not_the_requested_model(
@@ -973,6 +985,36 @@ async def test_core_mode_request_uses_the_assessment_with_the_core_prompt_and_sh
     assert store.assessment_saved[0][1]["max_papers"] == 2
 
 
+_FULL_ONLY = {
+    "supporting_quotes": [{"pmid": "90000001", "quote": "SYNTHGENE alteration observed"}],
+    "signaling_pathways": "Synthetic pathway",
+    "gene_class": "Synthetic kinase",
+    "cancer_type_prevalence": "Synthetic prevalence",
+}
+
+
+@pytest.mark.parametrize("mode", ["core", "full"])
+async def test_output_fields_outside_the_mode_tool_are_dropped(efetch_calls, llm, mode):
+    """Core: full-mode fields are dropped (recorded), not invalid. Full: they are kept."""
+    llm.response = {**_GOOD, "citations": ["90000001"], **_FULL_ONLY, "made_up_field": "x"}
+    annotation = await assessment_mode.annotate_gene_from_assessment(
+        gene="SYNTHGENE1", fusions=[], assessment=_assessment("SYNTHGENE1"), in_oncokb=False,
+        cancer_type_prevalence=None, gene_identity=None, mode=mode,
+    )
+    ext = _ext(annotation)
+    assert ext.rationale_status == "complete" and annotation.citations == ["90000001"]
+    if mode == "core":
+        assert ext.dropped_output_fields == sorted([*_FULL_ONLY, "made_up_field"])
+        assert annotation.supporting_quotes == [] and annotation.evidence_cards == []
+        assert annotation.signaling_pathways is None and annotation.gene_class is None
+        assert annotation.cancer_type_prevalence is None
+    else:
+        assert ext.dropped_output_fields == ["made_up_field"]
+        assert [q.pmid for q in annotation.supporting_quotes] == ["90000001"]
+        assert annotation.signaling_pathways == "Synthetic pathway"
+        assert annotation.gene_class == "Synthetic kinase"
+
+
 async def test_full_mode_request_uses_the_full_prompt_and_shape(
     assessment_settings, pipeline_fakes, efetch_calls, llm
 ):
@@ -1121,7 +1163,7 @@ async def test_mysql_assessment_cache_round_trip_is_isolated_from_gene_cache(mys
     annotation = GeneAnnotation(gene="SYNTHGENE1", cancer_associated=True, citations=["90000001"])
     updated_at = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
     key = {"assessment_id": "synthetic:SYNTHGENE1:0001", "rationale_model": "m",
-           "prompt_version": assessment_mode.ASSESSMENT_PROMPT_VERSION, "tumor_type": "luad",
+           "prompt_version": assessment_mode.prompt_identity("full"), "tumor_type": "luad",
            "max_papers": 15}
     await mysql_store.save_assessment_annotation(annotation, updated_at, **key)
 

@@ -78,6 +78,13 @@ class ExternalAssessment(BaseModel):
         default_factory=list,
         description="PMIDs the rationale model wrote in prose that failed verification and were removed.",
     )
+    dropped_output_fields: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Fields the rationale model returned that the request mode's tool does not offer "
+            "(e.g. supporting_quotes in core mode). Dropped, never used."
+        ),
+    )
     rationale_status: RationaleStatus
     rationale_model: Optional[str] = Field(
         default=None, description="Model that actually served the rationale call (None: no call made)."

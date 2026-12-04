@@ -34,6 +34,8 @@ Nothing here writes back to the producer. See docs/gene-assessment-format.md.
 from __future__ import annotations
 
 import functools
+import hashlib
+import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -170,6 +172,38 @@ def assessment_tool(mode: AnnotationMode = "full") -> dict:
     }
 
 
+def allowed_output_fields(mode: AnnotationMode = "full") -> frozenset:
+    """Tool-input fields the selected mode's tool offers; anything else is dropped."""
+    return frozenset(assessment_tool(mode)["input_schema"]["properties"])
+
+
+def max_tokens(mode: AnnotationMode = "full") -> int:
+    return settings.core_synthesis_max_tokens if mode == "core" else 2048
+
+
+def abstract_chars(mode: AnnotationMode = "full") -> Optional[int]:
+    """Abstract truncation in the rationale prompt (None: whole abstract)."""
+    return settings.core_synthesis_abstract_chars if mode == "core" else None
+
+
+def prompt_identity(mode: AnnotationMode = "full") -> str:
+    """Cache identity of the rationale call: prompt version + a hash of its effective config.
+
+    The hash covers the system prompt, the tool definition, the token budget
+    and the abstract truncation, so changing any of them (including the
+    CORE_SYNTHESIS_* settings) never reuses an old row. Fits the store's
+    64-character prompt_version column.
+    """
+    config = {
+        "system": system_prompt(mode),
+        "tool": assessment_tool(mode),
+        "max_tokens": max_tokens(mode),
+        "abstract_chars": abstract_chars(mode),
+    }
+    digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:12]
+    return f"{prompt_version(mode)}+{digest}"
+
+
 def rationale_model() -> str:
     return settings.assessment_mode_rationale_model
 
@@ -204,7 +238,8 @@ def assessment_cache_key(
 
     Kept in a separate table from normal-mode rows; assessment_id is compared
     exactly (binary collation) by the store. The annotation mode is carried by
-    the prompt version (each mode has its own prompt and tool) and the cap.
+    the prompt identity (each mode has its own prompt, tool, token budget and
+    abstract truncation, all hashed into it) and the cap.
     """
     try:
         model = effective_rationale_model()
@@ -213,7 +248,7 @@ def assessment_cache_key(
     return {
         "assessment_id": assessment.assessment_id,
         "rationale_model": model,
-        "prompt_version": prompt_version(mode),
+        "prompt_version": prompt_identity(mode),
         "tumor_type": normalize_tumor_type(tumor_type),
         "max_papers": paper_cap(mode),
     }
@@ -315,15 +350,32 @@ def build_assessment_user_prompt(
             f"PMID: {record.pmid}{journal_tag}{impact_tag}",
             f"Title: {record.title}",
             "Abstract: "
-            + (record.abstract[: settings.core_synthesis_abstract_chars] if mode == "core" else record.abstract),
+            + (record.abstract[: abstract_chars(mode)] if abstract_chars(mode) else record.abstract),
         ]
     return "\n".join(lines)
 
 
-def validate_tool_output(raw: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """(clean tool input, None) or (None, problem). Run before the citation checker."""
+def dropped_output_fields(raw: Any, mode: AnnotationMode = "full") -> List[str]:
+    """Non-empty fields in the model output that the selected mode's tool does not offer."""
+    if not isinstance(raw, dict):
+        return []
+    allowed = allowed_output_fields(mode)
+    return sorted(key for key, value in raw.items() if key not in allowed and value not in (None, "", [], {}))
+
+
+def validate_tool_output(
+    raw: Any, mode: AnnotationMode = "full"
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """(clean tool input, None) or (None, problem). Run before the citation checker.
+
+    Only fields the selected mode's tool offers are read: in core mode a
+    stray supporting_quotes / signaling_pathways / gene_class /
+    cancer_type_prevalence is dropped (see dropped_output_fields), never
+    passed on. Required fields are validated the same way in both modes.
+    """
     if not isinstance(raw, dict) or not raw:
         return None, "empty response"
+    allowed = allowed_output_fields(mode)
     clean: Dict[str, Any] = {}
     for key in ("abstracts_support_cancer_association", "insufficient_evidence"):
         if not isinstance(raw.get(key), bool):
@@ -335,6 +387,8 @@ def validate_tool_output(raw: Any) -> Tuple[Optional[Dict[str, Any]], Optional[s
             return None, f"{key} is missing or empty"
         clean[key] = value
     for key in _OPTIONAL_TEXT:
+        if key not in allowed:
+            continue
         value = raw.get(key)
         if value is not None and not isinstance(value, str):
             return None, f"{key} is not a string"
@@ -344,6 +398,8 @@ def validate_tool_output(raw: Any) -> Tuple[Optional[Dict[str, Any]], Optional[s
     if not isinstance(citations, list) or not all(isinstance(c, str) for c in citations):
         return None, "citations is not a list of strings"
     clean["citations"] = [c.strip() for c in citations]
+    if "supporting_quotes" not in allowed:
+        return clean, None
     quotes = raw.get("supporting_quotes", [])
     if quotes is None:
         quotes = []
@@ -490,6 +546,7 @@ def _external_assessment(
     dropped: List[ExternalAssessmentDroppedPMID] = (),
     unused: List[str] = (),
     removed_inline: List[str] = (),
+    dropped_fields: List[str] = (),
     model: Optional[str] = None,
     mode: AnnotationMode = "full",
     acgc_cancer_associated: Optional[bool] = None,
@@ -532,6 +589,7 @@ def _external_assessment(
         dropped_pmids=list(dropped),
         unused_pmids=list(unused),
         removed_inline_pmids=list(removed_inline),
+        dropped_output_fields=list(dropped_fields),
         rationale_status=status,
         rationale_model=model,
         rationale_prompt_version=prompt_version(mode),
@@ -727,7 +785,7 @@ async def annotate_gene_from_assessment(
                 gene, assessment, records, gene_identity, cancer_type_prevalence, mode=mode
             ),
             tool=assessment_tool(mode),
-            max_tokens=settings.core_synthesis_max_tokens if mode == "core" else 2048,
+            max_tokens=max_tokens(mode),
             local_mode=local_mode,
             local_backend=local_backend,
             model_purpose=_model_purpose(model),
@@ -737,12 +795,18 @@ async def annotate_gene_from_assessment(
         return incomplete("rationale_failed", "the rationale model call failed", model=used_model, **fetch_state)
     timings["assessment_rationale"] = _elapsed_ms(rationale_start)
 
-    tool_input, problem = validate_tool_output(raw)
+    tool_input, problem = validate_tool_output(raw, mode)
+    dropped_fields = dropped_output_fields(raw, mode)
+    if dropped_fields:
+        logger.warning(
+            "Assessment rationale for %s (%s mode) returned fields its tool does not offer; dropped: %s",
+            gene, mode, ", ".join(dropped_fields),
+        )
     if tool_input is None:
         logger.error("Assessment rationale for %s is unusable: %s", gene, problem)
         return incomplete(
             "rationale_invalid", f"the rationale model returned unusable output ({problem})",
-            model=used_model, **fetch_state,
+            model=used_model, dropped_fields=dropped_fields, **fetch_state,
         )
     try:
         # The normal citation checker, with the fetched records as the retrieved set.
@@ -801,6 +865,7 @@ async def annotate_gene_from_assessment(
         assessment,
         status="complete",
         mode=mode,
+        dropped_fields=dropped_fields,
         removed_inline=removed_inline,
         model=used_model,
         acgc_cancer_associated=acgc_cancer_associated,

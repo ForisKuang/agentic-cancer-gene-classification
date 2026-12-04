@@ -178,6 +178,14 @@
       "title": "Disagreement Reasons",
       "type": "array"
     },
+    "dropped_output_fields": {
+      "description": "Fields the rationale model returned that the request mode's tool does not offer (e.g. supporting_quotes in core mode). Dropped, never used.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Dropped Output Fields",
+      "type": "array"
+    },
     "dropped_pmids": {
       "items": {
         "$ref": "#/$defs/ExternalAssessmentDroppedPMID"
