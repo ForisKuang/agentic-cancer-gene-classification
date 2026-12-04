@@ -2120,18 +2120,27 @@ def _parse_pub_year(pub_date_el: Optional[ET.Element]) -> Optional[int]:
 async def _efetch(
     pmids: List[str], client: httpx.AsyncClient, *, filter_retracted: bool = True,
     use_cache: bool = True, strict: bool = False, notes: Optional[List[str]] = None,
+    fail_closed: bool = False,
 ) -> List[LiteratureRecord]:
     """Fetch and cache chunks of at most 200 PMIDs, preserving input order.
 
     strict raises NCBIResponseError on a malformed or errored response instead
     of returning no records, and caches under its own key. A response missing
     requested PMIDs is retried, then accepted as EMPTY (no articles kept for
-    that chunk), cached with the short TTL and reported in `notes`."""
+    that chunk), cached with the short TTL and reported in `notes`.
+
+    fail_closed (assessment mode) also raises NCBIResponseError on a malformed
+    response instead of treating it as "no articles", but keeps the shared
+    cache and per-PMID results (a PMID PubMed does not return is simply
+    absent), and never trusts a cached empty chunk (it may be a lenient
+    caller's malformed response).
+    """
     records = []
     for start in range(0, len(pmids), 200):
         records.extend(await _efetch_chunk(
             pmids[start:start + 200], client, filter_retracted=filter_retracted, use_cache=use_cache,
             **({"strict": True, "notes": notes} if strict else {}),
+            **({"fail_closed": True} if fail_closed else {}),
         ))
     by_pmid = {record.pmid: record for record in records}
     return [by_pmid[pmid] for pmid in pmids if pmid in by_pmid]
@@ -2145,6 +2154,7 @@ async def _efetch_chunk(
     use_cache: bool = True,
     strict: bool = False,
     notes: Optional[List[str]] = None,
+    fail_closed: bool = False,
 ) -> List[LiteratureRecord]:
     """Fetch abstracts for a list of PMIDs, including journal and publication type metadata."""
     if not pmids:
@@ -2216,7 +2226,7 @@ async def _efetch_chunk(
                         "pubmed_comment_pmids": comment_pmids,
                     })
         except ET.ParseError as exc:
-            if strict or not use_cache:
+            if strict or fail_closed or not use_cache:
                 raise NCBIResponseError("Invalid PubMed article response") from exc
             logger.warning("XML parse error in efetch: %s", exc)
         return records
@@ -2241,6 +2251,10 @@ async def _efetch_chunk(
     else:
         cache_key = f"pubmed:efetch:v2:{','.join(sorted(pmids))}"
         records = await cached_call(cache_key, _fetch) if use_cache else await _fetch()
+        if fail_closed and use_cache and not records:
+            # Only well-formed responses are trusted from the shared cache; an empty
+            # cached chunk is re-verified live (raises if PubMed is still malformed).
+            records = await _fetch()
     parsed_records = [LiteratureRecord(**r) for r in records]
     return _filter_retracted_records(parsed_records) if filter_retracted else parsed_records
 

@@ -12,9 +12,9 @@ applied release would silently mix verdicts from different runs).
 from __future__ import annotations
 
 import gzip
-import json
 import logging
 import os
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -82,10 +82,17 @@ def _parquet_lines(path: Path) -> Iterable[Tuple[int, str]]:
         raise AssessmentFileError(
             "Reading a .parquet assessment file needs pyarrow; install it or use the JSONL form"
         ) from exc
-    table = pq.read_table(path, columns=["record_json"])
-    for number, value in enumerate(table.column("record_json").to_pylist(), start=1):
-        if value is None:
-            raise AssessmentFileError(f"{path}: row {number} has no record_json")
+    try:
+        table = pq.read_table(path, columns=["record_json"])
+        values = table.column("record_json").to_pylist()
+    except Exception as exc:  # pyarrow raises ArrowInvalid / KeyError / OSError subclasses
+        raise AssessmentFileError(
+            f"{path}: not a readable Parquet assessment file with a record_json column "
+            f"({type(exc).__name__})"
+        ) from exc
+    for number, value in enumerate(values, start=1):
+        if not isinstance(value, str):
+            raise AssessmentFileError(f"{path}: row {number} has no record_json string")
         yield number, value
 
 
@@ -105,8 +112,13 @@ def read_assessments(path: str | os.PathLike) -> List[GeneAssessment]:
                     f"{file_path}: record {number} is not a valid gene assessment: "
                     f"{exc.error_count()} error(s), first: {exc.errors()[0]['msg']}"
                 ) from exc
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise AssessmentFileError(f"Could not read assessment file {file_path}: {exc}") from exc
+    except AssessmentFileError:
+        raise
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError) as exc:
+        # gzip.BadGzipFile is an OSError; a truncated .gz raises EOFError.
+        raise AssessmentFileError(
+            f"Could not read assessment file {file_path}: {type(exc).__name__}: {exc}"
+        ) from exc
     return records
 
 
