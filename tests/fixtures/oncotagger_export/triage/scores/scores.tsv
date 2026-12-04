@@ -1,0 +1,5 @@
+gene	stream1_score	stream2_score	central_score	level	label
+SYNTHOT1	0.9123	0.8876	0.93456789	synthetic	SYNTHETIC
+SYNTHOT2	0.5100	NA	0.4721	synthetic	SYNTHETIC
+SYNTHOT3	0.0200		0.0312	synthetic	SYNTHETIC
+SYNTHOTX9	0.3000	0.3000	0.3000	synthetic	SYNTHETIC not in triage.tsv

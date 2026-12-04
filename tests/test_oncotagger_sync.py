@@ -204,6 +204,11 @@ async def test_sync_against_mysql_loads_then_is_a_no_op(store, tmp_path):  # noq
         "n_records": 4,
     }
     assert set(await store.done_export_ids()) == {"oncotagger_outputs_20261201"}
+    # The sync job loads scores.tsv into the score columns too.
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(f"SELECT central_score FROM {store.table} WHERE gene = 'SYNTHOT1'")
+            assert await cursor.fetchall() == ((0.93456789,),)
     second = await sync_once(client, store, directory=EXPORT_DIR)
     assert second["status"] == "up_to_date"
 

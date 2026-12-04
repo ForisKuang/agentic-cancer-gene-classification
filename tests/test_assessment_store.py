@@ -690,6 +690,170 @@ async def test_lock_name_includes_the_database(store):
     assert settings.mysql_database in name and store.table in name and len(name) <= 64
 
 
+# --- scores.tsv columns ---------------------------------------------------------------
+
+# gene_assessments as first released (before the score columns), verbatim.
+_PREVIOUS_GENE_ASSESSMENTS_DDL = """
+CREATE TABLE {table} (
+    assessment_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    gene VARCHAR(64) NOT NULL,
+    hgnc_id VARCHAR(32) NULL,
+    producer VARCHAR(64) NOT NULL,
+    export_id VARCHAR(128) NOT NULL,
+    final_class VARCHAR(8) NOT NULL,
+    record_json JSON NOT NULL,
+    created_at DATETIME NOT NULL,
+    INDEX idx_gene_assessments_gene (gene),
+    INDEX idx_gene_assessments_hgnc_id (hgnc_id),
+    INDEX idx_gene_assessments_producer (producer),
+    INDEX idx_gene_assessments_export_id (export_id)
+)
+"""
+
+
+def _scores_by_gene(store) -> dict:
+    rows = _sync_query(
+        f"SELECT gene, stream1_score, stream2_score, central_score, export_id "
+        f"FROM {store.table} WHERE producer = 'oncotagger'"
+    )
+    return {gene: (s1, s2, c, export) for gene, s1, s2, c, export in rows}
+
+
+async def _load_scored(store, path, info):
+    return await store.load_export(info, oi.iter_scored_assessments(path, info))
+
+
+async def test_scores_land_in_the_columns_of_the_right_gene(store, tmp_path):
+    path, info = _export(tmp_path, "20261101")
+    await _load_scored(store, path, info)
+    export = info.export_id
+    assert _scores_by_gene(store) == {
+        "SYNTHOT1": (0.9123, 0.8876, 0.93456789, export),  # DOUBLE: no rounding
+        "SYNTHOT2": (0.51, None, 0.4721, export),
+        "SYNTHOT3": (0.02, None, 0.0312, export),
+        "SYNTHOT4": (None, None, None, export),  # no scores.tsv row
+    }
+    # The record itself carries no scores.
+    for (value,) in _sync_query(f"SELECT record_json FROM {store.table}"):
+        assert "central" not in value and "stream1" not in value
+    # Plain records (no side metadata) still load, with NULL scores.
+    other_path, other_info = _export(tmp_path, "20261201")
+    await store.load_export(other_info, oi.iter_assessments(other_path, other_info))
+    assert {v[:3] for v in _scores_by_gene(store).values()} == {(None, None, None)}
+
+
+async def test_missing_scores_tsv_loads_with_null_scores(store, tmp_path):
+    def drop_scores(relative, data):
+        return None if relative == oi.SCORES_TSV else data
+
+    path = build_tarball(tmp_path, "20261101", mutate=drop_scores)
+    info = oi.export_info(path, oi.sha256_file(path))
+    assert (await _load_scored(store, path, info)).n_records == 4
+    assert {v[:3] for v in _scores_by_gene(store).values()} == {(None, None, None)}
+
+
+async def test_staging_swap_keeps_the_scores(store, tmp_path):
+    path, info = _export(tmp_path, "20261101")
+    await _load_scored(store, path, info)
+    # Another producer's row that happens to have scores: copied as-is.
+    _sync_query(
+        f"INSERT INTO {store.table} (assessment_id, gene, hgnc_id, producer, export_id, "
+        "final_class, record_json, created_at, stream1_score, stream2_score, central_score) "
+        "SELECT 'synthetic:other', 'SYNTHOTHER', NULL, 'synthetic-fixture', 'other-export', "
+        "'I', record_json, created_at, 0.1, 0.2, 0.3 FROM "
+        f"{store.table} WHERE gene = 'SYNTHOT1'"
+    )
+
+    def rescore(relative, data):
+        if relative == oi.SCORES_TSV:
+            return data.replace(b"0.93456789", b"0.95").replace(b"0.4721", b"0.5")
+        return data
+
+    new_path = build_tarball(tmp_path / "new", "20261201", mutate=rescore)
+    new_info = oi.export_info(new_path, oi.sha256_file(new_path))
+    await _load_scored(store, new_path, new_info)
+    scores = _scores_by_gene(store)
+    assert scores["SYNTHOT1"] == (0.9123, 0.8876, 0.95, new_info.export_id)
+    assert scores["SYNTHOT2"] == (0.51, None, 0.5, new_info.export_id)
+    assert scores["SYNTHOT4"] == (None, None, None, new_info.export_id)
+    assert _sync_query(
+        f"SELECT stream1_score, stream2_score, central_score FROM {store.table} "
+        "WHERE assessment_id = 'synthetic:other'"
+    ) == [(0.1, 0.2, 0.3)]
+    # The score index is on the swapped-in table too.
+    assert _sync_query(
+        f"SHOW INDEX FROM {store.table} WHERE Key_name = 'idx_gene_assessments_export_score'"
+    )
+
+
+async def test_cli_load_mysql_writes_scores(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "assessment_db_table_prefix", _prefix(store))
+    path, _ = _export(tmp_path, "20261101")
+    out = tmp_path / "records.jsonl"
+    argv = ["--tarball", str(path), "--load-mysql", "--out", str(out)]
+    assert await asyncio.to_thread(oi.main, argv) == 0
+    assert _scores_by_gene(store)["SYNTHOT1"][2] == 0.93456789
+    assert b"0.93456789" not in out.read_bytes()
+
+
+async def test_migration_adds_score_columns_to_a_table_with_the_previous_ddl(store, tmp_path):
+    # Recreate the live table as an existing deployment has it, with a row.
+    path, info = _export(tmp_path, "20261101")
+    _sync_query(f"DROP TABLE {store.table}")
+    _sync_query(_PREVIOUS_GENE_ASSESSMENTS_DDL.format(table=store.table))
+    _sync_query(
+        f"INSERT INTO {store.table} VALUES ('synthetic:old', 'SYNTHOLD', NULL, "
+        "'synthetic-fixture', 'old-export', 'I', '{{}}', NOW())".replace("{{}}", "{}")
+    )
+    columns = {row[0] for row in _sync_query(f"SHOW COLUMNS FROM {store.table}")}
+    assert not columns & {"stream1_score", "stream2_score", "central_score"}
+
+    await store.ensure_schema()
+    await store.ensure_schema()  # idempotent
+    described = {
+        row[0]: (row[1].lower(), row[2]) for row in _sync_query(f"SHOW COLUMNS FROM {store.table}")
+    }
+    for column in ("stream1_score", "stream2_score", "central_score"):
+        assert described[column] == ("double", "YES")
+    index = _sync_query(
+        f"SHOW INDEX FROM {store.table} WHERE Key_name = 'idx_gene_assessments_export_score'"
+    )
+    assert [row[4] for row in sorted(index, key=lambda r: r[3])] == ["export_id", "central_score"]
+    assert _sync_query(
+        f"SELECT stream1_score, stream2_score, central_score FROM {store.table}"
+    ) == [(None, None, None)]
+
+    # A load on the migrated table works and keeps the old producer's row.
+    await _load_scored(store, path, info)
+    assert _scores_by_gene(store)["SYNTHOT1"][2] == 0.93456789
+    assert _sync_query(
+        f"SELECT gene, central_score FROM {store.table} WHERE producer = 'synthetic-fixture'"
+    ) == [("SYNTHOLD", None)]
+
+
+async def test_migration_tolerates_a_concurrent_upgrade(store, monkeypatch):
+    """Another process adds the columns between our check and our ALTER."""
+    _sync_query(f"DROP TABLE {store.table}")
+    _sync_query(_PREVIOUS_GENE_ASSESSMENTS_DDL.format(table=store.table))
+    real_columns = AssessmentStore._columns
+    calls = []
+
+    async def stale_then_real(self, cursor):
+        calls.append(1)
+        if len(calls) == 1:
+            found = await real_columns(self, cursor)
+            _sync_query(
+                f"ALTER TABLE {store.table} ADD COLUMN stream1_score DOUBLE NULL, "
+                "ADD COLUMN stream2_score DOUBLE NULL, ADD COLUMN central_score DOUBLE NULL"
+            )
+            return found  # what we saw before the other process's ALTER
+        return await real_columns(self, cursor)
+
+    monkeypatch.setattr(AssessmentStore, "_columns", stale_then_real)
+    await store.ensure_schema()
+    assert len(calls) == 2
+
+
 # --- no database needed ------------------------------------------------------------------
 
 

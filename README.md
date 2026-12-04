@@ -1122,6 +1122,28 @@ Pieces:
   already loaded (same export ID and SHA-256) does nothing. A failed load leaves
   the previous data in place and records the error. Only the importer and the
   sync job create these tables.
+- **Scores.** `triage/scores/scores.tsv`, if the export has it, fills three
+  nullable `DOUBLE` columns of `gene_assessments`: `stream1_score`,
+  `stream2_score` and `central_score` (indexed with `export_id`). They are
+  database columns only: they are not part of the `gene-assessment/1` record
+  and never appear in the JSONL. Exactly two header spellings are accepted,
+  `s1_score`/`s2_score`/`central` (older runs) and
+  `stream1_score`/`stream2_score`/`central_score` (the Dec-3 download); any
+  other header set fails the import and the error lists the headers found.
+  Values must be numbers in [0, 1]; blank, `NA` and `nan` are stored as NULL;
+  anything else fails the import for that gene. Duplicate rows follow the
+  triage.tsv rules. If scores.tsv is missing, or a gene has no row, the scores
+  are NULL and the import still succeeds (counted as `genes_without_scores`);
+  rows for genes not in triage.tsv are ignored and counted
+  (`score_rows_not_in_triage`). **The scores are percentile ranks within ONE
+  export: never compare them across exports, and always filter by
+  `export_id`.** Each class sits in its own score band (in the Dec-3 export:
+  I 0.8–1.0, II 0.6–0.8, IIIa/IIIb 0.4–0.6, IIIc 0.2–0.4, IV 0–0.1), so the class
+  (`final_class`) is the primary filter and the score only adds information
+  within IIIa/IIIb. Nothing reads the scores yet: read-time filtering and any
+  assessment-mode policy are deliberately not implemented. Existing tables are
+  upgraded in place (columns and index added) the first time the importer or
+  sync job runs.
 - An export is **all-or-nothing**: if any gene cannot be converted (bad JSON,
   missing or unknown headline, a record the format rejects, a gene missing on
   either side of triage.tsv, two different records for one gene), nothing is
@@ -1189,8 +1211,9 @@ python -m src.pipeline.oncotagger_import \
 written to a uniquely named temp file beside it and renamed into place only
 when complete; with `--load-mysql` only after MySQL has published the export.
 On any failure an existing `--out` file is left untouched. Each run prints a
-summary: records written, exact duplicates skipped, retracted PMIDs dropped, and
-records whose class disagreed with the headline. A manual `--load-mysql` of an
+summary: records written, exact duplicates skipped, retracted PMIDs dropped,
+records whose class disagreed with the headline, genes without scores, and
+scores.tsv rows for genes not in triage.tsv. A manual `--load-mysql` of an
 export older than the live one is refused (see below).
 
 ### Sync job

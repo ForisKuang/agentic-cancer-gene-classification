@@ -58,7 +58,7 @@ from src.pipeline.oncotagger_import import (
     EXPORT_NAME_RE,
     ConversionStats,
     export_info,
-    iter_assessments,
+    iter_scored_assessments,
     materialize,
 )
 from src.pipeline.oncotagger_import import PRODUCER
@@ -162,7 +162,7 @@ async def sync_once(
                 info = export_info(path, digest, file_name=chosen.name, export_date=chosen.date)
                 # From here load_export records conversion / load failures itself.
                 loading = True
-                result = await store.load_export(info, iter_assessments(path, info, stats))
+                result = await store.load_export(info, iter_scored_assessments(path, info, stats))
         finally:
             close = getattr(stream, "close", None)
             if close is not None:

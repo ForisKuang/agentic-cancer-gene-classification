@@ -21,5 +21,12 @@ What each gene exercises:
 | SYNTHOT3 (ncRNA) | IV | IV | bucket IV, no levels |
 | SYNTHOT4 (pseudogene) | IIa | II (IIb) | same-parent disagreement (record IIb, headline IIa); no HGNC ID; drug-label-driven alteration in basis_detail |
 
+`triage/scores/scores.tsv` uses the Dec-3 header variant (`stream1_score`,
+`stream2_score`, `central_score`; the tests rewrite it to the older `s1_score`,
+`s2_score`, `central` variant too). SYNTHOT1-3 have rows (SYNTHOT2's
+stream2 is `NA`, SYNTHOT3's is blank: both NULL); SYNTHOT4 has none (NULL
+scores); SYNTHOTX9 is not in triage.tsv (ignored and counted). All values are
+invented.
+
 `tags/synthetic_tags.tsv` contains the marker `SYNTHETIC_TAG_MARKER_DO_NOT_LEAK`;
 the tests assert it never appears in any emitted record.

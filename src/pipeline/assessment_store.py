@@ -10,6 +10,37 @@ Two tables, created with CREATE TABLE IF NOT EXISTS like run_store.py:
   its SHA-256, status and the error of a failed load. Statuses: ``running``,
   ``done``, ``failed``, ``superseded`` (refused because a newer export is live).
 
+Scores
+------
+``gene_assessments`` also has three nullable DOUBLE columns, ``stream1_score``,
+``stream2_score`` and ``central_score``, with ``INDEX (export_id,
+central_score)``. They come from OncoTagger's ``triage/scores/scores.tsv`` and
+are database columns ONLY: they are not part of the gene-assessment/1 record
+(``record_json``) or the JSONL. ``load_export`` takes them as side metadata:
+each item may be a ``GeneAssessment`` or a ``(GeneAssessment, scores)`` pair
+where ``scores`` has those three attributes (oncotagger_import.GeneScores).
+NULL means no scores.tsv, no row for the gene, or a blank/NA value; other
+producers' rows are NULL.
+
+The scores are percentile ranks WITHIN ONE EXPORT: never compare them across
+exports, and always filter by ``export_id``. Each class sits in its own band
+(in the Dec-3 export: I 0.8-1.0, II 0.6-0.8, IIIa/IIIb 0.4-0.6, IIIc 0.2-0.4,
+IV 0-0.1), so the class (``final_class``) is the primary filter and a score
+only adds information within IIIa/IIIb. Nothing reads these columns yet; any
+read-time filtering or assessment-mode policy is deliberately not implemented.
+
+DOUBLE rather than DECIMAL(6,4): the precision OncoTagger writes is not
+confirmed, and DECIMAL(6,4) would silently round (0.87345 -> 0.8735), creating
+artificial ties in what is a ranking; DOUBLE keeps the parsed value exactly
+and range filters / ORDER BY work the same.
+
+Tables created before these columns existed are upgraded by
+``ensure_schema`` (every load runs it): the missing columns are added in one
+``ALTER TABLE ... ADD COLUMN`` (ALGORITHM=INSTANT, falling back to INPLACE,
+LOCK=NONE), and the index with ALGORITHM=INPLACE, LOCK=NONE, the pattern
+run_store.py uses for ``runs``. A concurrent upgrade by another process
+(duplicate column / key name) is tolerated and the columns are re-checked.
+
 These tables are created only by the importer / sync job, or when assessment
 mode reads from MySQL; the API never creates them on startup.
 
@@ -78,6 +109,12 @@ import aiomysql
 
 from src.config import settings
 from src.models.gene_assessment import GeneAssessment
+from src.pipeline.run_store import (
+    _ER_DUP_FIELDNAME,
+    _ER_DUP_KEYNAME,
+    _INSTANT_UNSUPPORTED_ERRORS,
+    _mysql_errno,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,12 +144,32 @@ CREATE TABLE IF NOT EXISTS {table} (
     final_class VARCHAR(8) NOT NULL,
     record_json JSON NOT NULL,
     created_at DATETIME NOT NULL,
+    stream1_score DOUBLE NULL,
+    stream2_score DOUBLE NULL,
+    central_score DOUBLE NULL,
     INDEX idx_gene_assessments_gene (gene),
     INDEX idx_gene_assessments_hgnc_id (hgnc_id),
     INDEX idx_gene_assessments_producer (producer),
-    INDEX idx_gene_assessments_export_id (export_id)
+    INDEX idx_gene_assessments_export_id (export_id),
+    INDEX idx_gene_assessments_export_score (export_id, central_score)
 )
 """
+# Added after the first release of the table: _ensure_score_columns adds them
+# (and the index) to tables created with the older DDL. Same order as above.
+SCORE_COLUMNS = ("stream1_score", "stream2_score", "central_score")
+_SCORE_COLUMN_TYPE = "DOUBLE NULL"
+_SCORE_INDEX = "idx_gene_assessments_export_score"
+_GENE_ASSESSMENT_COLUMNS = (
+    "assessment_id",
+    "gene",
+    "hgnc_id",
+    "producer",
+    "export_id",
+    "final_class",
+    "record_json",
+    "created_at",
+    *SCORE_COLUMNS,
+)
 
 _CREATE_ASSESSMENT_IMPORTS_SQL = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -208,7 +265,18 @@ def final_class(record: GeneAssessment) -> str:
     return subtypes[0]
 
 
-def _row(record: GeneAssessment, export_id: str, created_at: datetime) -> Tuple[Any, ...]:
+def _split(item: Any) -> Tuple[GeneAssessment, Any]:
+    """``GeneAssessment`` or ``(GeneAssessment, scores)`` -> (record, scores or None)."""
+    if isinstance(item, tuple):
+        record, scores = item
+        return record, scores
+    return item, None
+
+
+def _row(
+    record: GeneAssessment, export_id: str, created_at: datetime, scores: Any = None
+) -> Tuple[Any, ...]:
+    # record_json must stay at index 6 (batches(json_index=6)).
     return (
         record.assessment_id,
         record.gene.symbol,
@@ -218,6 +286,7 @@ def _row(record: GeneAssessment, export_id: str, created_at: datetime) -> Tuple[
         final_class(record),
         record.model_dump_json(),
         created_at,
+        *(getattr(scores, column, None) for column in SCORE_COLUMNS),
     )
 
 
@@ -285,7 +354,46 @@ class AssessmentStore:
 
     async def _ensure_schema(self, cursor) -> None:
         await cursor.execute(_CREATE_GENE_ASSESSMENTS_SQL.format(table=self.table))
+        await self._ensure_score_columns(cursor)
         await cursor.execute(_CREATE_ASSESSMENT_IMPORTS_SQL.format(table=self.imports_table))
+
+    async def _columns(self, cursor) -> set:
+        await cursor.execute(f"SHOW COLUMNS FROM {self.table}")
+        return {row[0] for row in await cursor.fetchall()}
+
+    async def _ensure_score_columns(self, cursor) -> None:
+        """Add the score columns and index to a table created with the older DDL."""
+        present = await self._columns(cursor)
+        missing = [c for c in SCORE_COLUMNS if c not in present]
+        if missing:
+            add = ", ".join(f"ADD COLUMN {c} {_SCORE_COLUMN_TYPE}" for c in missing)
+            logger.info("Adding %s to %s", ", ".join(missing), self.table)
+            try:
+                try:
+                    await cursor.execute(f"ALTER TABLE {self.table} {add}, ALGORITHM=INSTANT")
+                except aiomysql.MySQLError as exc:
+                    if _mysql_errno(exc) not in _INSTANT_UNSUPPORTED_ERRORS:
+                        raise
+                    await cursor.execute(
+                        f"ALTER TABLE {self.table} {add}, ALGORITHM=INPLACE, LOCK=NONE"
+                    )
+            except aiomysql.MySQLError as exc:
+                if _mysql_errno(exc) != _ER_DUP_FIELDNAME:  # another process added them
+                    raise
+            present = await self._columns(cursor)
+            still = [c for c in SCORE_COLUMNS if c not in present]
+            if still:
+                raise RuntimeError(f"{self.table} is still missing {still} after the upgrade")
+        await cursor.execute(f"SHOW INDEX FROM {self.table} WHERE Key_name = %s", (_SCORE_INDEX,))
+        if not await cursor.fetchall():
+            try:
+                await cursor.execute(
+                    f"ALTER TABLE {self.table} ADD INDEX {_SCORE_INDEX} (export_id, central_score), "
+                    "ALGORITHM=INPLACE, LOCK=NONE"
+                )
+            except aiomysql.MySQLError as exc:
+                if _mysql_errno(exc) != _ER_DUP_KEYNAME:
+                    raise
 
     # --- lock ---------------------------------------------------------------------
 
@@ -467,7 +575,9 @@ class AssessmentStore:
 
         ``export`` needs ``export_id``, ``file_name`` and ``sha256`` (an
         oncotagger_import.ExportInfo). ``records`` is consumed lazily, so a
-        no-op or refused load never converts anything.
+        no-op or refused load never converts anything. Each item is a
+        ``GeneAssessment`` or a ``(GeneAssessment, scores)`` pair (see
+        "Scores" above).
         """
         async with self._locked() as cursor:
             return await self._load_locked(cursor, export, records, producer)
@@ -595,27 +705,29 @@ class AssessmentStore:
         await cursor.execute(f"DROP TABLE IF EXISTS {self.staging_table}")
         await cursor.execute(f"CREATE TABLE {self.staging_table} LIKE {self.table}")
         # Keep every other producer's rows: an export replaces only its own.
+        # Named columns (not SELECT *), so the score columns are carried as-is.
+        columns = ", ".join(_GENE_ASSESSMENT_COLUMNS)
         await cursor.execute(
-            f"INSERT INTO {self.staging_table} SELECT * FROM {self.table} WHERE producer <> %s",
+            f"INSERT INTO {self.staging_table} ({columns}) "
+            f"SELECT {columns} FROM {self.table} WHERE producer <> %s",
             (producer,),
         )
-        insert = (
-            f"INSERT INTO {self.staging_table} (assessment_id, gene, hgnc_id, producer, export_id, "
-            f"final_class, record_json, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
-        )
+        placeholders = ", ".join(["%s"] * len(_GENE_ASSESSMENT_COLUMNS))
+        insert = f"INSERT INTO {self.staging_table} ({columns}) VALUES ({placeholders})"
         created_at = _now()
         count = 0
 
         def rows() -> Iterator[Tuple[Any, ...]]:
             nonlocal count
-            for record in records:
+            for item in records:
+                record, scores = _split(item)
                 if record.provenance.producer != producer:
                     raise ValueError(
                         f"{record.assessment_id}: producer {record.provenance.producer!r} "
                         f"is not {producer!r}"
                     )
                 count += 1
-                yield _row(record, export_id, created_at)
+                yield _row(record, export_id, created_at, scores)
 
         for batch in batches(rows()):
             await self._insert_batch(cursor, insert, batch)

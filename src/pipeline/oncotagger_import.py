@@ -9,6 +9,12 @@ uncompressed) with one top directory ``oncotagger_outputs_<YYYYMMDD>/``:
 - ``triage/gene_records/{protein_coding,ncrna,pseudogene}/genes/<GENE>.json``:
   one JSON object per gene (~43,700 of them).
 - ``triage/gene_records/manifest.tsv``: gene, subfolder, source_run, class.
+- ``triage/scores/scores.tsv`` (optional): per-gene stream 1, stream 2 and
+  central scores. They are NOT part of the gene-assessment/1 record: they
+  travel beside it (:class:`GeneScores`, :func:`iter_scored_assessments`) into
+  the ``gene_assessments`` score columns only. See :func:`_score_columns` for
+  the accepted headers and "Scores" in src/pipeline/assessment_store.py for
+  what they mean.
 - ``tags/`` and ``site/``: never read. Tag calls partly reflect curated
   knowledge (OncoKB); nothing from them may reach a rule-based decision.
 
@@ -19,7 +25,7 @@ nothing is extracted to disk. The small TSVs may come AFTER the gene records
 in the archive, so conversion makes TWO sequential passes over the compressed
 file:
 
-1. pass 1 reads ``triage.tsv`` and ``manifest.tsv`` into dicts keyed by gene
+1. pass 1 reads ``triage.tsv``, ``manifest.tsv`` and ``scores.tsv`` into dicts keyed by gene
    (~44k short rows, a few MB) and parses each gene record, one at a time, only
    to collect the export-wide set of retracted PMIDs (a handful of strings);
 2. pass 2 streams the gene records again and converts them, holding one record
@@ -113,6 +119,20 @@ EXPORT_NAME_RE = re.compile(r"^oncotagger_outputs_(?P<date>[0-9]{8})\.tar\.gz$")
 _TOP_DIR_RE = re.compile(r"^oncotagger_outputs_(?P<date>[0-9]{8})$")
 TRIAGE_TSV = "triage/classes/triage.tsv"
 MANIFEST_TSV = "triage/gene_records/manifest.tsv"
+SCORES_TSV = "triage/scores/scores.tsv"
+# The two scores.tsv header variants seen so far (canonical name -> header).
+# Exactly these are accepted; anything else is refused, never guessed.
+SCORE_HEADER_VARIANTS: Tuple[Dict[str, str], ...] = (
+    # older runs (alongside s1_strength, s2_strength, level, label, ...)
+    {"stream1_score": "s1_score", "stream2_score": "s2_score", "central_score": "central"},
+    # the Dec-3 flat download
+    {
+        "stream1_score": "stream1_score",
+        "stream2_score": "stream2_score",
+        "central_score": "central_score",
+    },
+)
+_SCORE_NULLS = frozenset({"", "na", "nan"})
 _GENE_RECORD_RE = re.compile(r"^triage/gene_records/(?P<sub>[^/]+)/genes/(?P<file>[^/]+)\.json$")
 SPOOL_CHUNK_BYTES = 1024 * 1024
 # A gene record is ~60 KB on average; refuse absurd members instead of reading them.
@@ -166,6 +186,8 @@ class ConversionStats:
     levels_without_ids: int = 0
     unrepresentable_ids: int = 0
     unrecognised_levels: int = 0
+    genes_without_scores: int = 0
+    score_rows_not_in_triage: int = 0
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -179,6 +201,8 @@ class ConversionStats:
             "levels_without_ids": self.levels_without_ids,
             "unrepresentable_ids": self.unrepresentable_ids,
             "unrecognised_levels": self.unrecognised_levels,
+            "genes_without_scores": self.genes_without_scores,
+            "score_rows_not_in_triage": self.score_rows_not_in_triage,
         }
 
 
@@ -811,15 +835,68 @@ def convert_record(
 # --- archive conversion -------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class GeneScores:
+    """One gene's scores.tsv values (0-1, or None). Database columns only."""
+
+    stream1_score: Optional[float] = None
+    stream2_score: Optional[float] = None
+    central_score: Optional[float] = None
+
+
+NO_SCORES = GeneScores()
+
+
+def _score_columns(fieldnames: Optional[List[str]], name: str) -> Dict[str, str]:
+    """canonical column -> header of the one SCORE_HEADER_VARIANTS entry present."""
+    found = set(fieldnames or [])
+    matches = [v for v in SCORE_HEADER_VARIANTS if set(v.values()) <= found]
+    if len(matches) != 1:
+        expected = " or ".join(", ".join(v.values()) for v in SCORE_HEADER_VARIANTS)
+        problem = "both" if matches else "neither"
+        raise OncoTaggerExportError(
+            f"{name}: has {problem} of the known score header sets ({expected}); "
+            f"headers found: {', '.join(fieldnames or []) or 'none'}"
+        )
+    return matches[0]
+
+
+def _parse_score(gene: str, column: str, raw: str) -> Optional[float]:
+    text = raw.strip()
+    if text.lower() in _SCORE_NULLS:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        raise GeneReconcileError(
+            gene, "invalid_score", f"{column}={raw!r} is not a number"
+        ) from None
+    if not (0.0 <= value <= 1.0):  # also false for inf and nan
+        raise GeneReconcileError(gene, "invalid_score", f"{column}={raw!r} is outside [0, 1]")
+    return value
+
+
+def gene_scores(gene: str, row: Optional[Dict[str, str]], columns: Dict[str, str]) -> GeneScores:
+    """Parse one scores.tsv row; GeneReconcileError for a non-numeric or out-of-range value."""
+    if row is None:
+        return NO_SCORES
+    return GeneScores(**{c: _parse_score(gene, h, row.get(h, "")) for c, h in columns.items()})
+
+
 @dataclass
 class _Tables:
     triage: Dict[str, Dict[str, str]]
     manifest: Dict[str, Dict[str, str]]
     retracted: frozenset = frozenset()
+    scores: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    score_columns: Dict[str, str] = field(default_factory=dict)
 
 
 def _read_tables(path: Path) -> _Tables:
     """Pass 1: the small TSVs, plus the export-wide set of retracted PMIDs.
+
+    scores.tsv is optional; when present it must use one of
+    SCORE_HEADER_VARIANTS (else OncoTaggerExportError naming the headers).
 
     A TSV member that appears twice is tolerated only if both copies are
     byte-identical; otherwise the export is refused. Every gene record is also
@@ -832,8 +909,9 @@ def _read_tables(path: Path) -> _Tables:
     """
     tsvs: Dict[str, Tuple[str, Dict[str, Dict[str, str]]]] = {}
     retracted: set = set()
+    score_columns: Dict[str, str] = {}
     for relative, archive, member in _iter_members(path):
-        if relative in (TRIAGE_TSV, MANIFEST_TSV):
+        if relative in (TRIAGE_TSV, MANIFEST_TSV, SCORES_TSV):
             data = _read_member(archive, member, MAX_TSV_BYTES)
             digest = hashlib.sha256(data).hexdigest()
             if relative in tsvs:
@@ -844,6 +922,13 @@ def _read_tables(path: Path) -> _Tables:
                 continue
             if relative == TRIAGE_TSV:
                 tsvs[relative] = (digest, _read_tsv(data, relative, "gene", ("headline",)))
+            elif relative == SCORES_TSV:
+                text = data.decode("utf-8")
+                header = next(csv.reader(io.StringIO(text), delimiter="\t"), [])
+                columns = _score_columns(header, relative)
+                rows = _read_tsv(data, relative, "gene", tuple(columns.values()))
+                tsvs[relative] = (digest, rows)
+                score_columns = columns
             else:
                 tsvs[relative] = (digest, _read_tsv(data, relative, "gene"))
         elif _GENE_RECORD_RE.match(relative):
@@ -857,13 +942,36 @@ def _read_tables(path: Path) -> _Tables:
     if TRIAGE_TSV not in tsvs:
         raise OncoTaggerExportError(f"{path.name}: no {TRIAGE_TSV}")
     manifest = tsvs.get(MANIFEST_TSV, ("", {}))[1]
-    return _Tables(triage=tsvs[TRIAGE_TSV][1], manifest=manifest, retracted=frozenset(retracted))
+    scores = tsvs.get(SCORES_TSV, ("", {}))[1]
+    if SCORES_TSV not in tsvs:
+        logger.info("%s: no %s; score columns will be NULL", path.name, SCORES_TSV)
+    return _Tables(
+        triage=tsvs[TRIAGE_TSV][1],
+        manifest=manifest,
+        retracted=frozenset(retracted),
+        scores=scores,
+        score_columns=score_columns,
+    )
 
 
 def iter_assessments(
     path: Path, export: ExportInfo, stats: Optional[ConversionStats] = None
 ) -> Iterator[GeneAssessment]:
-    """Two sequential streaming passes over ``path``; yields one record per gene.
+    """The gene-assessment/1 records only; see :func:`iter_scored_assessments`."""
+    for assessment, _scores in iter_scored_assessments(path, export, stats):
+        yield assessment
+
+
+def iter_scored_assessments(
+    path: Path, export: ExportInfo, stats: Optional[ConversionStats] = None
+) -> Iterator[Tuple[GeneAssessment, GeneScores]]:
+    """Two sequential streaming passes over ``path``; yields (record, scores) per gene.
+
+    ``scores`` is side metadata for the database columns (never part of the
+    record); NO_SCORES (all None) when scores.tsv is absent or has no row for
+    the gene (counted in ``genes_without_scores``). scores.tsv rows for genes
+    not in triage.tsv are ignored and counted (``score_rows_not_in_triage``).
+    A non-numeric or out-of-range score is a GeneReconcileError (invalid_score).
 
     All-or-nothing (see "Completeness" above): raises GeneReconcileError for any
     gene it cannot convert, for two different records of one gene (by symbol or
@@ -875,6 +983,7 @@ def iter_assessments(
     """
     stats = stats if stats is not None else ConversionStats()
     tables = _read_tables(path)
+    stats.score_rows_not_in_triage = sum(1 for g in tables.scores if g not in tables.triage)
     by_symbol: Dict[str, str] = {}  # upper symbol -> sha256 of the raw member bytes
     by_hgnc: Dict[str, str] = {}  # hgnc id -> upper symbol
     for relative, archive, member in _iter_members(path):
@@ -911,12 +1020,22 @@ def iter_assessments(
         by_symbol[symbol.upper()] = digest
         if hgnc_id:
             by_hgnc[hgnc_id] = symbol.upper()
+        scores = gene_scores(symbol, tables.scores.get(symbol), tables.score_columns)
+        if symbol not in tables.scores:
+            stats.genes_without_scores += 1
         stats.records += 1
-        yield assessment
+        yield assessment, scores
     missing = sorted(g for g in tables.triage if g.upper() not in by_symbol)
     if missing:
         raise GeneReconcileError(
             missing[0], "no_gene_record", f"{len(missing)} triage.tsv gene(s) have no record"
+        )
+    if stats.genes_without_scores:
+        logger.info("%d gene(s) have no scores.tsv row", stats.genes_without_scores)
+    if stats.score_rows_not_in_triage:
+        logger.info(
+            "%d scores.tsv row(s) for genes not in triage.tsv ignored",
+            stats.score_rows_not_in_triage,
         )
 
 
@@ -988,15 +1107,16 @@ async def _load_mysql(path: Path, info: ExportInfo, out: Optional[Path], stats: 
     try:
         await store.ensure_schema()
         if out is None:
-            return await store.load_export(info, iter_assessments(path, info, stats))
+            return await store.load_export(info, iter_scored_assessments(path, info, stats))
         handle, tmp = _temp_beside(out)
         complete = []
 
-        def records() -> Iterator[GeneAssessment]:
-            # One conversion feeds both MySQL and the JSONL temp file.
-            for record in iter_assessments(path, info, stats):
+        def records() -> Iterator[Tuple[GeneAssessment, GeneScores]]:
+            # One conversion feeds both MySQL and the JSONL temp file (the
+            # JSONL gets the record only, never the scores).
+            for record, scores in iter_scored_assessments(path, info, stats):
                 handle.write(record.model_dump_json() + "\n")
-                yield record
+                yield record, scores
             complete.append(True)
 
         result = await store.load_export(info, records())

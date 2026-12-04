@@ -788,3 +788,158 @@ def test_write_jsonl_uses_a_unique_temp_and_keeps_out_on_failure(tarball, tmp_pa
         "records.jsonl",
         "records.jsonl.partial",
     ]
+
+
+# --- scores.tsv (database columns only) ------------------------------------------
+
+SCORES_TSV_FILE = Path(__file__).parent / "fixtures/oncotagger_export/triage/scores/scores.tsv"
+OLDER_HEADER = {
+    "stream1_score": "s1_score",
+    "stream2_score": "s2_score",
+    "central_score": "central",
+}
+
+
+def _scores_mutation(change):
+    def mutate(relative, data):
+        return change(data) if relative == oi.SCORES_TSV else data
+
+    return mutate
+
+
+def _older_header(data: bytes) -> bytes:
+    header, rest = data.split(b"\n", 1)
+    cells = [OLDER_HEADER.get(c, c) for c in header.decode().split("\t")]
+    # The older runs also had s1_strength / s2_strength columns.
+    return ("\t".join(cells + ["s1_strength"]) + "\n").encode() + b"".join(
+        line + b"\tsynthetic\n" for line in rest.rstrip(b"\n").split(b"\n")
+    )
+
+
+def _scored(path: Path, stats=None) -> dict:
+    info = oi.export_info(path, oi.sha256_file(path))
+    return {a.gene.symbol: s for a, s in oi.iter_scored_assessments(path, info, stats)}
+
+
+def test_fixture_puts_scores_tsv_after_the_gene_records(tarball):
+    with tarfile.open(tarball, "r:gz") as archive:
+        names = archive.getnames()
+    last_record = max(i for i, n in enumerate(names) if n.endswith(".json"))
+    assert names.index(f"oncotagger_outputs_20261101/{oi.SCORES_TSV}") > last_record
+
+
+@pytest.mark.parametrize("variant", ["dec3", "older"])
+def test_scores_are_read_for_the_right_gene_in_both_header_variants(tmp_path, variant):
+    mutate = _scores_mutation(_older_header) if variant == "older" else None
+    if variant == "older":
+        built = build_tarball(tmp_path, mutate=mutate)
+        with tarfile.open(built, "r:gz") as archive:
+            member = archive.extractfile(f"oncotagger_outputs_20261101/{oi.SCORES_TSV}")
+            assert member.read().startswith(b"gene\ts1_score\ts2_score\tcentral\t")
+    path = build_tarball(tmp_path, mutate=mutate)
+    stats = oi.ConversionStats()
+    scores = _scored(path, stats)
+    assert scores["SYNTHOT1"] == oi.GeneScores(0.9123, 0.8876, 0.93456789)
+    assert scores["SYNTHOT2"] == oi.GeneScores(0.51, None, 0.4721)  # NA -> NULL
+    assert scores["SYNTHOT3"] == oi.GeneScores(0.02, None, 0.0312)  # blank -> NULL
+    assert scores["SYNTHOT4"] == oi.NO_SCORES  # no row
+    assert "SYNTHOTX9" not in scores  # not in triage.tsv: ignored ...
+    assert stats.score_rows_not_in_triage == 1  # ... and counted
+    assert stats.genes_without_scores == 1
+    assert stats.as_dict()["genes_without_scores"] == 1
+
+
+def test_missing_scores_tsv_gives_nulls_and_succeeds(tmp_path):
+    path = build_tarball(tmp_path, mutate=_scores_mutation(lambda data: None))
+    stats = oi.ConversionStats()
+    scores = _scored(path, stats)
+    assert sorted(scores) == ["SYNTHOT1", "SYNTHOT2", "SYNTHOT3", "SYNTHOT4"]
+    assert set(scores.values()) == {oi.NO_SCORES}
+    assert stats.genes_without_scores == 4 and stats.score_rows_not_in_triage == 0
+
+
+@pytest.mark.parametrize("value", ["nan", "NaN", "na", "NA", " ", ""])
+def test_null_score_spellings(value):
+    assert oi.gene_scores("G", {"c": value}, {"central_score": "c"}) == oi.NO_SCORES
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "gene\tscore1\tscore2\tcentral_score",  # neither variant complete
+        "gene\ts1_score\tstream2_score\tcentral",  # a mix is neither
+        "gene\tstream1_score\tstream2_score\tcentral_score\ts1_score\ts2_score\tcentral",  # both
+    ],
+)
+def test_unknown_score_headers_fail_naming_the_headers(tmp_path, header):
+    def change(data):
+        rows = data.decode().rstrip("\n").split("\n")[1:]
+        width = len(header.split("\t"))
+        padded = ["\t".join((r.split("\t") + [""] * width)[:width]) for r in rows]
+        return ("\n".join([header, *padded]) + "\n").encode()
+
+    path = build_tarball(tmp_path, mutate=_scores_mutation(change))
+    with pytest.raises(oi.OncoTaggerExportError) as excinfo:
+        _convert(path)
+    message = str(excinfo.value)
+    assert "scores.tsv" in message and "headers found: " + header.replace("\t", ", ") in message
+
+
+@pytest.mark.parametrize("value", ["1.5", "-0.1", "1.0001", "inf", "high", "0,5"])
+def test_out_of_range_or_non_numeric_score_fails(tmp_path, value):
+    path = build_tarball(
+        tmp_path,
+        mutate=_scores_mutation(lambda data: data.replace(b"0.4721", value.encode())),
+    )
+    with pytest.raises(oi.GeneReconcileError) as excinfo:
+        _convert(path)
+    assert excinfo.value.gene == "SYNTHOT2" and excinfo.value.reason == "invalid_score"
+
+
+def test_score_bounds_are_inclusive(tmp_path):
+    def change(data):
+        return data.replace(b"0.93456789", b"1").replace(b"0.0312", b"0.0")
+
+    scores = _scored(build_tarball(tmp_path, mutate=_scores_mutation(change)))
+    assert scores["SYNTHOT1"].central_score == 1.0 and scores["SYNTHOT3"].central_score == 0.0
+
+
+def test_conflicting_duplicate_score_rows_fail(tmp_path):
+    def change(data):
+        return data + b"SYNTHOT2\t0.5100\tNA\t0.4999\tsynthetic\tSYNTHETIC\n"
+
+    path = build_tarball(tmp_path, mutate=_scores_mutation(change))
+    with pytest.raises(oi.OncoTaggerExportError, match="scores.tsv: conflicting.*SYNTHOT2"):
+        _convert(path)
+
+
+def test_identical_duplicate_score_row_is_tolerated(tmp_path):
+    def change(data):
+        return data + b"SYNTHOT2\t0.5100\tNA\t0.4721\tsynthetic\tSYNTHETIC\n"
+
+    scores = _scored(build_tarball(tmp_path, mutate=_scores_mutation(change)))
+    assert scores["SYNTHOT2"] == oi.GeneScores(0.51, None, 0.4721)
+
+
+def test_repeated_scores_member_must_be_byte_identical(tmp_path):
+    same = build_tarball(tmp_path / "same", extra={oi.SCORES_TSV: SCORES_TSV_FILE.read_bytes()})
+    assert len(_scored(same)) == 4
+    changed = SCORES_TSV_FILE.read_bytes().replace(b"0.4721", b"0.4722")
+    different = build_tarball(tmp_path / "diff", extra={oi.SCORES_TSV: changed})
+    with pytest.raises(oi.OncoTaggerExportError, match="appears twice with different content"):
+        _convert(different)
+
+
+def test_jsonl_is_byte_identical_with_and_without_scores_tsv(tmp_path):
+    with_scores = build_tarball(tmp_path / "with")
+    without = build_tarball(tmp_path / "without", mutate=_scores_mutation(lambda data: None))
+    outputs = []
+    for path in (with_scores, without):
+        out = path.parent / "records.jsonl"
+        assert oi.main(["--tarball", str(path), "--out", str(out)]) == 0
+        outputs.append(out.read_bytes())
+    assert outputs[0] == outputs[1]
+    assert b"score" not in outputs[0].lower().replace(b"source_scores", b"")
+    # iter_assessments still yields bare gene-assessment/1 records.
+    info = oi.export_info(with_scores, oi.sha256_file(with_scores))
+    assert all(isinstance(r, GeneAssessment) for r in oi.iter_assessments(with_scores, info))
