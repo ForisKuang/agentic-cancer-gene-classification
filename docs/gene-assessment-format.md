@@ -218,17 +218,26 @@ For a gene that has a usable record, in either annotation mode:
 3. One rationale call writes the rationale and summary over the fetched records. Full mode uses the
    full prompt and tool; core mode uses a compact prompt and tool (one-sentence rationale, 1-2
    sentence summary, no quotes/pathways/class), core token budget and abstract truncation, and
-   produces the core output shape (no evidence cards). Its output is validated first:
+   produces the core output shape (no evidence cards). Its output is validated first, against the
+   fields the selected mode's tool offers: anything else (for example `supporting_quotes`,
+   `signaling_pathways` or `gene_class` in core mode) is dropped, never used, and listed in
+   `external_assessment.dropped_output_fields`. Dropping rather than failing keeps a usable core
+   rationale; the required fields are still validated in full.
    - **Citations:** structured citations go through ACGC's normal citation checker, with the fetched
      records as the retrieved set. There is no bypass, so identity and ambiguity filtering still
      apply.
    - **Prose:** PMID *citations* written in the rationale, summary or other text fields that did
      not survive the checker are removed, and listed in `removed_inline_pmids` with an
-     `unverified_inline_pmids_removed` flag. Only explicit citation syntax is touched: `PMID` /
-     `PMIDs` with any common separator (`PMID 1`, `PMID:1`, `PMID #1`, `PMID=1`, `PMID-1`,
-     `PMID no. 1`), lists (`PMIDs 1, 2 and 3`, `PMID 1; PMID 2`), `[PMID 1]`, and PubMed links
-     (`pubmed.ncbi.nlm.nih.gov/<id>`, `www.ncbi.nlm.nih.gov/pubmed/<id>`). Bare numbers are never
-     removed, even when they equal a rejected PMID ("a cohort of 90000019 patients" stays).
+     `unverified_inline_pmids_removed` flag. Only explicit citation syntax is touched, by two rules:
+     - a **citation group**, a parenthesised or bracketed span that starts with a PMID label and
+       holds only PMIDs and separators (`(PMID 1; 2, 3)`, `[PMIDs 1, 2 and 3]`,
+       `(PMID 1; PMID 2)`): every number in it is a PMID, whatever its length;
+     - in **free prose**, a number counts only with its own label right before it (`PMID 1`,
+       `PMID:1`, `PMID #1`, `PMID=1`, `PMID-1`, `PMID no. 1`) or as the ID in a PubMed link
+       (`pubmed.ncbi.nlm.nih.gov/<id>`, `www.ncbi.nlm.nih.gov/pubmed/<id>`).
+
+     Bare numbers are never removed, even after "and" or a comma, or when they equal a rejected PMID
+     ("a cohort of 90000019 patients" and "PMID 1234567 and 1000000 records" keep their numbers).
    - If removing citations leaves the rationale or summary empty or without prose, the result is
      `rationale_invalid` (see 6). An optional field that was only citations is dropped.
 4. `cancer_associated` is set from `cancer_relevant`. The bucket, levels, `actionable` and
@@ -254,8 +263,11 @@ For a gene that has a usable record, in either annotation mode:
    - `assessment_id`, compared exactly, so IDs that differ only in case are different;
    - the **effective** rationale model, meaning the model that actually serves the call after any
      Bedrock mapping;
-   - the prompt version, which differs per annotation mode (`assessment-rationale-v3`,
-     `assessment-rationale-core-v3`), so core and full results never share a row;
+   - the prompt identity: the per-mode prompt version (`assessment-rationale-v3`,
+     `assessment-rationale-core-v3`) plus a hash of the system prompt, tool definition, token budget
+     and abstract truncation (e.g. `assessment-rationale-core-v3+486acabd40cb`). Core and full results
+     never share a row, and changing `CORE_SYNTHESIS_MAX_TOKENS` or `CORE_SYNTHESIS_ABSTRACT_CHARS`
+     never reuses an old one;
    - the normalized tumor type;
    - the effective paper cap.
 
@@ -280,13 +292,22 @@ runs core mode.
 
 It refuses these before running anything:
 
-- an export that does not load and validate, has no usable record (with the current blinding and
-  synthetic settings), or covers none of the holdout genes (by symbol or searched alias)
+- an export that does not load and validate, or has no usable record (with the current blinding and
+  synthetic settings)
+- an export that the pipeline would use for none of the holdout genes. Coverage is computed the way
+  the run matches genes: the holdout fusions go through the pipeline's own resolver, and each
+  resolved gene through the runtime lookup (HGNC ID first, then canonical symbol, refusing an HGNC
+  conflict). So a searched alias alone does not count, and a renamed gene with a matching HGNC ID
+  does. Resolution needs HGNC/Ensembl/NCBI; if it fails, the run stops and says so
 - an `assessment-haiku` arm not served by a Haiku model, or an `assessment-opus` arm not served by
   an Opus model, judged on the effective (post-Bedrock) model ID; an ID whose family cannot be
   told is refused too
 - `--local` (local CLI backends ignore the requested model)
 - `--results`, `--results-csv` or `--route local`
+
+After the run, each assessment arm must have used at least one assessment (`assessed_genes > 0`).
+If one did not, the report is marked invalid (`valid: false`, `invalid_reasons`) and the remaining
+arms are not run. The command writes `--output` but prints no comparison, and exits 1.
 
 The standalone benchmark (without `--assessment-file`) always forces assessment mode off, so it
 stays the independent baseline.
