@@ -1092,6 +1092,109 @@ change a role.
 `?role=curator` for a new user (or run with auth disabled, which allows
 curation).
 
+## OncoTagger import
+
+ACGC can import OncoTagger's per-gene triage export as
+[`gene-assessment/1`](docs/gene-assessment-format.md) records, so assessment
+mode can reuse OncoTagger's rule-based verdicts. Everything here is **off by
+default** and nothing runs unless you invoke it.
+
+Pieces:
+
+- `src/pipeline/oncotagger_import.py`: converts
+  `oncotagger_outputs_<YYYYMMDD>.tar.gz` (streamed, never extracted) to one
+  record per gene. The final class is the `headline` column of
+  `triage/classes/triage.tsv`. Retracted abstracts are dropped from every
+  evidence list. `tags/` and `site/` are never read. Alias-noise reviews and
+  the triage `driver` column are kept only as `flagged_calls`, which consumers
+  never use. Provenance the export does not record (code, prompt and config
+  versions, blinding mode, literature cutoff, produced-at) is written as
+  `"unknown"`, never guessed.
+- `src/pipeline/assessment_store.py`: MySQL tables `gene_assessments` and
+  `assessment_imports`. An export loads into a staging table and is swapped in
+  with one atomic `RENAME TABLE`, so readers never see a partial export.
+  Re-loading an export that is already loaded (same export ID and SHA-256) does
+  nothing. A failed load leaves the previous data in place and records the error.
+  Only the importer and the sync job create these tables.
+- `src/pipeline/oncotagger_sync.py`: the scheduled job. It lists the exports in
+  the Databricks volume, picks the newest one that is newer than every loaded
+  export, streams it in through the Databricks Files API and loads it.
+
+### Setup
+
+`databricks-sdk` is a regular dependency (`uv sync` / `pip install .`). Local
+use needs only a downloaded tarball and, for `--load-mysql`, the MySQL from
+`docker compose up -d mysql` (or any MySQL configured with the usual `MYSQL_*` /
+`DB_URL` settings).
+
+### Environment variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ONCOTAGGER_SYNC_ENABLED` | `false` | The sync job exits without doing anything unless this is `true`. |
+| `ONCOTAGGER_EXPORT_DIR` | `/Volumes/cdsi_prod/oncotagger/files/runs/exports` | Unity Catalog volume directory with the exports. |
+| `ONCOTAGGER_SPOOL_DIR` | system temp | Where the sync job keeps the compressed export (~374 MB) while it converts it. |
+| `DATABRICKS_HOST` | | Workspace URL (workspace mode-prod). |
+| `DATABRICKS_CLIENT_ID` / `DATABRICKS_CLIENT_SECRET` | | Service principal OAuth (M2M) credentials. Never logged. |
+| `ASSESSMENT_MODE_SOURCE` | `file` | `mysql` makes assessment mode read `gene_assessments` (falling back to `ASSESSMENT_MODE_FILE`). |
+| `ASSESSMENT_MODE_DB_PRODUCER` | `oncotagger` | Whose rows assessment mode reads with `mysql`. |
+| `ASSESSMENT_DB_TABLE_PREFIX` | `""` | Table-name prefix (tests and staging environments). |
+
+Assessment mode itself still needs `ASSESSMENT_MODE_ENABLED=true` (see
+[docs/gene-assessment-format.md](docs/gene-assessment-format.md#how-acgc-consumes-it-assessment-mode)).
+Today's export records no blinding mode, so its records have
+`blinding_mode: "unknown"`, and the default
+`ASSESSMENT_MODE_REQUIRE_FULL_BLINDING=true` ignores every one of them. Set it to
+`false` only on purpose.
+
+### Local usage
+
+```bash
+# Convert to JSONL (usable as ASSESSMENT_MODE_FILE)
+python -m src.pipeline.oncotagger_import \
+  --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz \
+  --out oncotagger-assessments-20261101-gene-assessment-1.jsonl
+
+# Load into MySQL gene_assessments (staging table + atomic swap)
+python -m src.pipeline.oncotagger_import \
+  --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz --load-mysql
+
+# Both in one pass
+python -m src.pipeline.oncotagger_import \
+  --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz --load-mysql \
+  --out oncotagger-assessments-20261101-gene-assessment-1.jsonl
+```
+
+`--export-date YYYYMMDD` is needed only if the file was renamed. Each run prints a
+summary: records written, genes skipped and why, retracted PMIDs dropped, and
+records whose class disagreed with the headline.
+
+### Sync job
+
+```bash
+ONCOTAGGER_SYNC_ENABLED=true DATABRICKS_HOST=... DATABRICKS_CLIENT_ID=... \
+DATABRICKS_CLIENT_SECRET=... python -m src.pipeline.oncotagger_sync
+```
+
+It exits 0 when it loaded an export or when nothing is new, and exits 1 on
+failure (also recorded in `assessment_imports.error`). A draft Kubernetes
+CronJob is in
+[docs/k8s/oncotagger-sync-cronjob.yaml](docs/k8s/oncotagger-sync-cronjob.yaml).
+All of its values are placeholders.
+
+### Admin prerequisites (to be done by an admin; documented only)
+
+1. A Databricks **service principal** in workspace **mode-prod** with
+   `USE CATALOG` on `cdsi_prod`, `USE SCHEMA` on `cdsi_prod.oncotagger`, and
+   `READ VOLUME` on `cdsi_prod.oncotagger.files`. It needs no SQL warehouse or
+   cluster access, because only the Files API is used.
+2. The **oncokb-research EKS cluster's NAT egress IPs** added to the Databricks
+   workspace **IP access list**.
+3. The service principal's **client ID and secret stored in AWS Secrets
+   Manager** and exposed to the pod, for example synced into the Kubernetes
+   Secret that the CronJob reads as `DATABRICKS_CLIENT_ID` /
+   `DATABRICKS_CLIENT_SECRET`.
+
 ## Benchmark
 
 Run the benchmark with API credits:
