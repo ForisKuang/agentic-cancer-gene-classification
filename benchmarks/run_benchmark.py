@@ -22,6 +22,11 @@ Usage:
 
   # Save full results to file
   python -m benchmarks.run_benchmark --output report.json
+
+  # Assessment mode side by side: (a) normal, (b) assessment + Haiku rationale,
+  # (c) assessment + Opus rationale (see benchmarks/assessment_arms.py)
+  python -m benchmarks.run_benchmark --assessment-file path/to/assessments.jsonl --no-judge \
+      --output assessment_arms.json
 """
 
 from __future__ import annotations
@@ -233,6 +238,33 @@ def print_per_gene_debug(per_gene_report: List[Dict]) -> None:
     print()
 
 
+def score_pipeline_result(
+    holdout: List[Dict],
+    pipeline_result: Dict,
+    *,
+    no_judge: bool,
+) -> tuple[Dict, List[Dict], Optional[Dict]]:
+    """(categorical metrics, per-gene report, judge results or None) for one pipeline result."""
+    # --- Align ---
+    aligned_pred, aligned_gold = _align_predictions(holdout, pipeline_result)
+
+    # --- Categorical metrics ---
+    from benchmarks.metrics import compute_categorical_metrics
+    metrics = compute_categorical_metrics(aligned_pred, aligned_gold)
+    per_gene_report = build_per_gene_report(aligned_pred, aligned_gold)
+
+    # --- LLM judge ---
+    judge_results = None
+    if not no_judge:
+        from benchmarks.judge import run_judge
+        genes = [g["gene"] for g in aligned_gold]
+        pred_summaries = [p.get("gene_summary") for p in aligned_pred]
+        gold_summaries = [g.get("gene_summary") for g in aligned_gold]
+        logger.info("Running LLM-as-a-judge on %d gene summaries...", len(genes))
+        judge_results = run_judge(genes, pred_summaries, gold_summaries)
+    return metrics, per_gene_report, judge_results
+
+
 async def run_benchmark(
     *,
     holdout_path: Path = DEFAULT_HOLDOUT,
@@ -272,23 +304,9 @@ async def run_benchmark(
                 mode=mode,
             )
 
-    # --- Align ---
-    aligned_pred, aligned_gold = _align_predictions(holdout, pipeline_result)
-
-    # --- Categorical metrics ---
-    from benchmarks.metrics import compute_categorical_metrics
-    metrics = compute_categorical_metrics(aligned_pred, aligned_gold)
-    per_gene_report = build_per_gene_report(aligned_pred, aligned_gold)
-
-    # --- LLM judge ---
-    judge_results = None
-    if not no_judge:
-        from benchmarks.judge import run_judge
-        genes = [g["gene"] for g in aligned_gold]
-        pred_summaries = [p.get("gene_summary") for p in aligned_pred]
-        gold_summaries = [g.get("gene_summary") for g in aligned_gold]
-        logger.info("Running LLM-as-a-judge on %d gene summaries...", len(genes))
-        judge_results = run_judge(genes, pred_summaries, gold_summaries)
+    metrics, per_gene_report, judge_results = score_pipeline_result(
+        holdout, pipeline_result, no_judge=no_judge
+    )
 
     return {
         "holdout_path": str(holdout_path),
@@ -366,7 +384,44 @@ def main() -> None:
             "benchmark judge API calls."
         ),
     )
+    parser.add_argument(
+        "--assessment-file",
+        type=Path,
+        default=None,
+        help=(
+            "Gene assessment file (docs/gene-assessment-format.md). Runs the holdout in three arms "
+            "side by side: normal, assessment mode + Haiku rationale, assessment mode + Opus rationale."
+        ),
+    )
+    parser.add_argument(
+        "--assessment-arms",
+        default=None,
+        help="Comma-separated subset of arms to run with --assessment-file "
+        "(normal,assessment-haiku,assessment-opus).",
+    )
     args = parser.parse_args()
+
+    if args.assessment_file is not None:
+        from benchmarks.assessment_arms import ARMS, print_arms_report, run_assessment_arms
+
+        arms = tuple(args.assessment_arms.split(",")) if args.assessment_arms else tuple(ARMS)
+        arms_report = asyncio.run(
+            run_assessment_arms(
+                holdout_path=args.holdout,
+                assessment_file=args.assessment_file,
+                arms=arms,
+                no_judge=args.no_judge,
+                local_backend=args.local,
+                max_genes=args.max_genes,
+                mode=args.mode,
+            )
+        )
+        print_arms_report(arms_report)
+        if args.output:
+            with open(args.output, "w") as f:
+                json.dump(arms_report, f, indent=2)
+            logger.info("Assessment arms report written to %s", args.output)
+        return
 
     full_report = asyncio.run(
         run_benchmark(
