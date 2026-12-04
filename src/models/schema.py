@@ -4,6 +4,7 @@ import re
 from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional, Set
 
+from pydantic.json_schema import SkipJsonSchema
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -457,69 +458,6 @@ class DistilledOpenEvidence(BaseModel):
     redundant_citation_count: int = 0
 
 
-class ExternalAssessmentEvidence(BaseModel):
-    type: str
-    id: str
-
-
-class ExternalAssessmentLevel(BaseModel):
-    cancer_type: str
-    category: str
-    level: str
-    supporting_ids: List[ExternalAssessmentEvidence] = Field(default_factory=list)
-
-
-class ExternalAssessmentDroppedPMID(BaseModel):
-    pmid: str
-    reason: Literal["not_found_or_no_abstract", "retracted"]
-
-
-class ExternalAssessment(BaseModel):
-    """Provenance-tagged verdict from an external rule-based assessor (assessment mode).
-
-    Carried as-is, never mapped onto ACGC's own categories: only
-    cancer_relevant feeds GeneAnnotation.cancer_associated. See
-    docs/gene-assessment-format.md.
-    """
-
-    source: Literal["external_assessment"] = "external_assessment"
-    producer: str
-    assessment_id: str
-    schema_version: str
-    run_id: str
-    produced_at: str
-    code_version: str
-    model: str
-    config_version: str
-    blinding_mode: str
-    literature_cutoff_date: str
-    bucket: str
-    bucket_rule: str
-    cancer_relevant: bool
-    actionable: Optional[bool] = None
-    actionable_rule: str = ""
-    cancer_type_vocabulary: str = "oncotree_level1"
-    levels: List[ExternalAssessmentLevel] = Field(default_factory=list)
-    supplied_pmids: List[str] = Field(
-        default_factory=list, description="Assessment PMIDs ACGC tried to fetch, in decision order."
-    )
-    fetched_pmids: List[str] = Field(
-        default_factory=list, description="Supplied PMIDs fetched from PubMed: the citation checker's retrieved set."
-    )
-    dropped_pmids: List[ExternalAssessmentDroppedPMID] = Field(default_factory=list)
-    unused_pmids: List[str] = Field(
-        default_factory=list, description="Assessment PMIDs beyond ASSESSMENT_MODE_MAX_PAPERS, not read."
-    )
-    rationale_model: Optional[str] = None
-    rationale_prompt_version: str
-    acgc_cancer_associated: Optional[bool] = Field(
-        default=None, description="ACGC's own reading of the fetched abstracts (None: not read)."
-    )
-    acgc_insufficient_evidence: Optional[bool] = None
-    disagreement: bool = False
-    disagreement_reasons: List[str] = Field(default_factory=list)
-
-
 class ResolvedInput(BaseModel):
     """A submitted input that was rewritten before annotation, e.g. an Ensembl
     transcript ID resolved to its gene symbol."""
@@ -597,9 +535,13 @@ class GeneAnnotation(BaseModel):
     curated_at: Optional[str] = None
     curation_version: Optional[int] = None
     curated_fields: List[str] = Field(default_factory=list)
-    # Assessment mode only (src/pipeline/assessment_mode.py). Omitted from the
-    # serialized payload when None so normal-mode output is byte-identical.
-    external_assessment: Optional[ExternalAssessment] = None
+    # Assessment mode only (src/pipeline/assessment_mode.py): a dumped
+    # src.models.external_assessment.ExternalAssessment. Kept out of the JSON
+    # Schema / OpenAPI (SkipJsonSchema) and omitted from the serialized payload
+    # when None, so with assessment mode off the API contract and output are
+    # identical to the pre-assessment-mode code. Its shape is published in
+    # docs/schemas/external-assessment.schema.json.
+    external_assessment: SkipJsonSchema[Optional[Dict[str, Any]]] = None
     # In-process only (not in any schema, never serialized or persisted): the
     # tumor type the pipeline actually annotated this gene with, and whether
     # symbol resolution failed because the lookup service was unavailable.

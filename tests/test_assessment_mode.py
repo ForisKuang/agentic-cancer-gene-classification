@@ -15,9 +15,10 @@ from pathlib import Path
 import httpx
 import pytest
 
+from src.models.external_assessment import ExternalAssessment
 from src.models.gene_assessment import GeneAssessment
-from src.models.schema import GeneAnnotation, LiteratureRecord, ResolvedGene
-from src.pipeline import assessment_mode, assessments, literature, orchestrator, synthesis
+from src.models.schema import FusionInput, GeneAnnotation, LiteratureRecord, ResolvedGene
+from src.pipeline import assessment_mode, assessments, literature, llm_client, orchestrator, synthesis
 from src.pipeline.assessments import AssessmentFileError, build_index, read_assessments
 
 FIXTURE = Path(__file__).parent / "fixtures" / "assessment_mode" / "synthetic_assessments.jsonl"
@@ -37,6 +38,18 @@ def _record(pmid: str, **extra) -> LiteratureRecord:
         "publication_types": ["Journal Article"],
     }
     return LiteratureRecord(**{**values, **extra})
+
+
+def _ext(annotation: GeneAnnotation) -> ExternalAssessment:
+    return ExternalAssessment.model_validate(annotation.external_assessment)
+
+
+_GOOD = {
+    "abstracts_support_cancer_association": True,
+    "insufficient_evidence": False,
+    "cancer_association_rationale": "r",
+    "gene_summary": "s",
+}
 
 
 def _records_by_id(pmids):
@@ -97,9 +110,9 @@ def efetch_calls(monkeypatch):
     calls = []
     known = _records_by_id(_KNOWN_PMIDS)
 
-    async def fake_efetch(pmids, client, *, filter_retracted=True, use_cache=True):
+    async def fake_efetch(pmids, client, *, filter_retracted=True, use_cache=True, fail_closed=False):
         calls.append({"pmids": list(pmids), "filter_retracted": filter_retracted,
-                      "use_cache": use_cache})
+                      "use_cache": use_cache, "fail_closed": fail_closed})
         return [known[p] for p in pmids if p in known]
 
     monkeypatch.setattr(literature, "_efetch", fake_efetch)
@@ -122,7 +135,9 @@ def llm(monkeypatch):
         fake.calls.append(kwargs)
         return dict(fake.response)
 
-    monkeypatch.setattr(assessment_mode, "complete_with_tool", fake_complete_with_tool)
+    monkeypatch.setattr(llm_client, "complete_with_tool", fake_complete_with_tool)
+    # Direct Anthropic transport: the requested model is the effective model.
+    monkeypatch.setattr(llm_client.settings, "anthropic_sdk_provider", "anthropic")
     return fake
 
 
@@ -284,8 +299,14 @@ async def test_external_pmids_pass_citation_checker_and_unknown_pmid_is_dropped(
     llm.response = {
         "abstracts_support_cancer_association": True,
         "insufficient_evidence": False,
-        "cancer_association_rationale": "Clinical evidence in lung cancer.",
-        "gene_summary": "SYNTHGENE2 ... (PMID 90000011) (PMID 90000012).",
+        # The unfetchable assessment PMID and an invented one also appear in prose.
+        "cancer_association_rationale": (
+            f"Clinical evidence in lung cancer (PMID {_UNKNOWN_PMID}; PMID 90000011)."
+        ),
+        "gene_summary": (
+            f"SYNTHGENE2 is a target (PMIDs 90000011, {_UNKNOWN_PMID} and 12345678) "
+            f"with resistance (PMID 90000012), see also {_UNKNOWN_PMID}."
+        ),
         # The model also emits the unfetchable assessment PMID and an invented one.
         "citations": ["90000011", _UNKNOWN_PMID, "90000012", "12345678"],
         "supporting_quotes": [{"pmid": _UNKNOWN_PMID, "quote": "not traceable"}],
@@ -298,13 +319,13 @@ async def test_external_pmids_pass_citation_checker_and_unknown_pmid_is_dropped(
 
     # Fetched through the normal (cached) efetch, never with a cache bypass.
     assert efetch_calls[0]["pmids"][:3] == ["90000011", _UNKNOWN_PMID, "90000012"]
-    assert efetch_calls[0]["use_cache"] is True
+    assert efetch_calls[0]["use_cache"] is True and efetch_calls[0]["fail_closed"] is True
     # External PMIDs that were fetched pass the checker; the unknown one is
     # dropped even though the assessment lists it (no trusted bypass).
     assert annotation.citations == ["90000011", "90000012"]
     assert _UNKNOWN_PMID not in annotation.retrieved_pmids
     assert all(q.pmid != _UNKNOWN_PMID for q in annotation.supporting_quotes)
-    ext = annotation.external_assessment
+    ext = _ext(annotation)
     assert ext.fetched_pmids == ["90000011", "90000012"]
     assert [(d.pmid, d.reason) for d in ext.dropped_pmids] == [(_UNKNOWN_PMID, "not_found_or_no_abstract")]
     assert "assessment_pmids_dropped" in {f.code for f in annotation.quality_flags}
@@ -312,12 +333,21 @@ async def test_external_pmids_pass_citation_checker_and_unknown_pmid_is_dropped(
     assert _UNKNOWN_PMID not in llm.calls[0]["user"].split("Supplied abstracts")[1]
     assert llm.calls[0]["model"] == assessment_mode.rationale_model()
     assert ext.disagreement is False
+    # Unverified PMIDs are removed from the prose too, verified ones stay.
+    for text in (annotation.cancer_association_rationale, annotation.gene_summary):
+        assert _UNKNOWN_PMID not in text and "12345678" not in text
+    assert annotation.cancer_association_rationale == "Clinical evidence in lung cancer (PMID 90000011)."
+    assert annotation.gene_summary == (
+        "SYNTHGENE2 is a target (PMID 90000011) with resistance (PMID 90000012), see also."
+    )
+    assert ext.removed_inline_pmids == [_UNKNOWN_PMID, "12345678"]
+    assert "unverified_inline_pmids_removed" in {f.code for f in annotation.quality_flags}
 
 
 async def test_retracted_external_pmid_is_dropped(monkeypatch, llm):
     retracted = _record("90000001", publication_types=["Retracted Publication"])
 
-    async def fake_efetch(pmids, client, *, filter_retracted=True, use_cache=True):
+    async def fake_efetch(pmids, client, *, filter_retracted=True, use_cache=True, fail_closed=False):
         return [retracted if p == "90000001" else _record(p) for p in pmids]
 
     monkeypatch.setattr(literature, "_efetch", fake_efetch)
@@ -330,7 +360,7 @@ async def test_retracted_external_pmid_is_dropped(monkeypatch, llm):
         cancer_type_prevalence=None, gene_identity=None,
     )
     assert annotation.citations == ["90000002"]
-    assert ("90000001", "retracted") in {(d.pmid, d.reason) for d in annotation.external_assessment.dropped_pmids}
+    assert ("90000001", "retracted") in {(d.pmid, d.reason) for d in _ext(annotation).dropped_pmids}
 
 
 async def test_paper_cap_keeps_strongest_decision_pmids(efetch_calls, llm, monkeypatch):
@@ -341,7 +371,7 @@ async def test_paper_cap_keeps_strongest_decision_pmids(efetch_calls, llm, monke
         gene="SYNTHGENE2", fusions=[], assessment=_assessment("SYNTHGENE2"), in_oncokb=False,
         cancer_type_prevalence=None, gene_identity=None,
     )
-    ext = annotation.external_assessment
+    ext = _ext(annotation)
     assert ext.fetched_pmids == ["90000011"]
     assert ext.unused_pmids == [_UNKNOWN_PMID, "90000012"]
 
@@ -356,8 +386,12 @@ async def test_ncbi_failure_is_an_error_annotation_not_a_verdict(monkeypatch, ll
         gene="SYNTHGENE1", fusions=[], assessment=_assessment("SYNTHGENE1"), in_oncokb=False,
         cancer_type_prevalence=None, gene_identity=None,
     )
+    # Incomplete and uncached, but the external verdict and provenance survive.
     assert annotation.error and annotation.cache_status == "bypassed"
-    assert annotation.cancer_associated is None
+    assert annotation.cancer_associated is True
+    assert _ext(annotation).rationale_status == "pmid_fetch_failed"
+    assert _ext(annotation).bucket == "II" and _ext(annotation).run_id == "SYNTHETIC-RUN-0001"
+    assert "assessment_rationale_incomplete" in {f.code for f in annotation.quality_flags}
     assert llm.calls == []
 
 
@@ -374,7 +408,7 @@ async def test_cancer_relevant_maps_to_cancer_associated_and_levels_stay_separat
         cancer_type_prevalence=None, gene_identity=None,
     )
     assert annotation.cancer_associated is True
-    ext = annotation.external_assessment
+    ext = _ext(annotation)
     assert ext.source == "external_assessment" and ext.producer == "synthetic-fixture"
     assert (ext.bucket, ext.cancer_relevant, ext.actionable) == ("II", True, None)
     assert [(lv.cancer_type, lv.category, lv.level) for lv in ext.levels] == [
@@ -396,7 +430,7 @@ async def test_disagreement_flagged_not_overridden(efetch_calls, llm):
         cancer_type_prevalence=None, gene_identity=None,
     )
     assert annotation.cancer_associated is True  # external verdict kept
-    ext = annotation.external_assessment
+    ext = _ext(annotation)
     assert ext.disagreement is True
     assert ext.acgc_cancer_associated is False
     assert ext.disagreement_reasons == [
@@ -412,7 +446,7 @@ async def test_bucket_iv_with_acgc_finding_cancer_link_is_a_disagreement(efetch_
         cancer_type_prevalence=None, gene_identity=None,
     )
     assert annotation.cancer_associated is False
-    assert annotation.external_assessment.disagreement_reasons == ["acgc_reading_finds_cancer_association"]
+    assert _ext(annotation).disagreement_reasons == ["acgc_reading_finds_cancer_association"]
 
 
 async def test_no_fetchable_pmid_skips_llm_and_flags_disagreement(monkeypatch, llm):
@@ -427,8 +461,8 @@ async def test_no_fetchable_pmid_skips_llm_and_flags_disagreement(monkeypatch, l
     )
     assert llm.calls == []
     assert annotation.cancer_associated is True and annotation.citations == []
-    assert annotation.external_assessment.disagreement_reasons == ["no_supplied_pmid_could_be_fetched"]
-    assert annotation.external_assessment.rationale_model is None
+    assert _ext(annotation).disagreement_reasons == ["no_supplied_pmid_could_be_fetched"]
+    assert _ext(annotation).rationale_model is None
 
 
 def test_flagged_background_knowledge_calls_are_never_consumed():
@@ -436,7 +470,7 @@ def test_flagged_background_knowledge_calls_are_never_consumed():
     assert assessment.flagged_calls and assessment.flagged_calls[0].name == "tag:oncogene"
     prompt = assessment_mode.build_assessment_user_prompt("SYNTHGENE3", assessment, [], None, None)
     assert "oncogene" not in prompt.lower()
-    assert "flagged" not in json.dumps(assessment_mode.ASSESSMENT_TOOL)
+    assert "flagged" not in json.dumps(assessment_mode.assessment_tool())
 
 
 # --- orchestrator ---------------------------------------------------------------
@@ -461,7 +495,7 @@ async def test_assessed_gene_skips_retrieval_selection_verdict_and_escalation(
     assert pipeline_fakes["retrieved"] == []
     assert len(llm.calls) == 1  # one rationale call, no escalation
     assert annotation.cancer_associated is True
-    assert annotation.external_assessment.assessment_id == "synthetic:SYNTHGENE1:0001"
+    assert _ext(annotation).assessment_id == "synthetic:SYNTHGENE1:0001"
     assert "deep_model_escalated" not in {f.code for f in annotation.quality_flags}
     assert result.warnings == []
 
@@ -484,36 +518,79 @@ async def test_gene_without_assessment_runs_normal_pipeline(
     assert "SYNTHGENE1" not in store.normal_reads
 
 
-async def test_assessment_cache_is_keyed_by_assessment_model_and_prompt(
+async def test_assessment_cache_key_holds_every_result_input(
     assessment_settings, pipeline_fakes, efetch_calls, llm, monkeypatch
 ):
-    llm.response = {"abstracts_support_cancer_association": True, "insufficient_evidence": False,
-                    "cancer_association_rationale": "r", "gene_summary": "s", "citations": ["90000001"]}
+    llm.response = {**_GOOD, "citations": ["90000001"]}
     store = FakeStore()
-    await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store)
+
+    async def run(value="SYNTHGENE1", **kwargs):
+        result = await orchestrator.run_pipeline([value], run_store=store, **kwargs)
+        return _annotation(result, "SYNTHGENE1")
+
+    await run()
     assert store.assessment_saved[0][1] == {
         "assessment_id": "synthetic:SYNTHGENE1:0001",
         "rationale_model": orchestrator.settings.assessment_mode_rationale_model,
         "prompt_version": assessment_mode.ASSESSMENT_PROMPT_VERSION,
+        "tumor_type": "",
+        "max_papers": orchestrator.settings.assessment_mode_max_papers,
     }
-
-    second = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store)
-    reused = _annotation(second, "SYNTHGENE1")
-    assert reused.cache_status == "reused"
-    assert reused.cache_reason == "cached_external_assessment_annotation"
+    reused = await run()
+    assert (reused.cache_status, reused.cache_reason) == ("reused", "cached_external_assessment_annotation")
     assert len(llm.calls) == 1
 
-    # A different rationale model is a different cache entry.
+    # Tumor type: different -> miss; same after normalization -> hit.
+    luad = await run(FusionInput(fusion="SYNTHGENE1", tumor_type="LUAD"))
+    assert luad.cache_status == "refreshed" and len(llm.calls) == 2
+    assert "external_assessment_pan_cancer" in {f.code for f in luad.quality_flags}
+    again = await run(FusionInput(fusion="SYNTHGENE1", tumor_type="  luad "))
+    assert again.cache_status == "reused" and len(llm.calls) == 2
+
+    # Paper cap -> miss.
+    monkeypatch.setattr(orchestrator.settings, "assessment_mode_max_papers", 1)
+    assert (await run()).cache_status == "refreshed" and len(llm.calls) == 3
+    monkeypatch.setattr(orchestrator.settings, "assessment_mode_max_papers", 15)
+
+    # Requested model -> miss, and the Opus call routes as "synthesis".
     monkeypatch.setattr(orchestrator.settings, "assessment_mode_rationale_model", "claude-opus-4-7")
-    third = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store)
-    assert _annotation(third, "SYNTHGENE1").cache_status == "refreshed"
-    assert len(llm.calls) == 2
-    assert llm.calls[1]["model"] == "claude-opus-4-7"
-    assert llm.calls[1]["model_purpose"] == "synthesis"
+    assert (await run()).cache_status == "refreshed" and len(llm.calls) == 4
+    assert (llm.calls[-1]["model"], llm.calls[-1]["model_purpose"]) == ("claude-opus-4-7", "synthesis")
 
     # force_refresh bypasses the assessment cache too.
-    await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store, force_refresh=True)
-    assert len(llm.calls) == 3
+    await run(force_refresh=True)
+    assert len(llm.calls) == 5
+
+
+async def test_assessment_cache_keys_on_the_effective_not_the_requested_model(
+    assessment_settings, pipeline_fakes, efetch_calls, llm, monkeypatch
+):
+    """Bedrock purpose mappings can serve a different model than the one requested."""
+    served = {"value": "bedrock-haiku-A"}
+    monkeypatch.setattr(llm_client, "resolve_sdk_model", lambda model, purpose="": served["value"])
+    llm.response = {**_GOOD, "citations": ["90000001"]}
+    store = FakeStore()
+
+    first = _annotation(await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store), "SYNTHGENE1")
+    assert store.assessment_saved[0][1]["rationale_model"] == "bedrock-haiku-A"
+    assert _ext(first).rationale_model == "bedrock-haiku-A"
+
+    # Requested name changes, served model does not -> same result, reused.
+    monkeypatch.setattr(orchestrator.settings, "assessment_mode_rationale_model", "another-alias")
+    second = _annotation(await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store), "SYNTHGENE1")
+    assert second.cache_status == "reused" and len(llm.calls) == 1
+
+    # Same requested name, mapping now serves another model -> miss.
+    served["value"] = "bedrock-haiku-B"
+    third = _annotation(await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store), "SYNTHGENE1")
+    assert third.cache_status == "refreshed" and len(llm.calls) == 2
+
+
+def test_cache_key_keeps_assessment_id_case():
+    lower = _assessment("SYNTHGENE1")
+    upper = lower.model_copy(update={"assessment_id": "SYNTHETIC:SYNTHGENE1:0001"})
+    assert (assessment_mode.assessment_cache_key(lower, None)["assessment_id"]
+            != assessment_mode.assessment_cache_key(upper, None)["assessment_id"])
 
 
 async def test_stale_assessment_cache_row_is_recomputed(
@@ -543,6 +620,260 @@ async def test_failed_assessment_fetch_is_not_cached(
     assert store.assessment_saved == [] and store.normal_saved == []
 
 
+# --- rationale failures keep the verdict, are incomplete and uncached ----------
+
+
+@pytest.mark.parametrize(
+    ("response", "status"),
+    [
+        ({}, "rationale_invalid"),
+        ({**_GOOD, "citations": None}, "rationale_invalid"),
+        ({**_GOOD, "citations": ["90000001", 90000002]}, "rationale_invalid"),
+        ({**_GOOD, "citations": ["90000001"], "abstracts_support_cancer_association": "yes"},
+         "rationale_invalid"),
+        ({**_GOOD, "citations": ["90000001"], "gene_summary": "   "}, "rationale_invalid"),
+        ({**_GOOD, "citations": ["90000001"], "supporting_quotes": "x"}, "rationale_invalid"),
+        ({**_GOOD, "citations": ["90000001"], "gene_class": 7}, "rationale_invalid"),
+        (RuntimeError("model down"), "rationale_failed"),
+    ],
+)
+async def test_rationale_failure_keeps_verdict_and_is_never_cached(
+    assessment_settings, pipeline_fakes, efetch_calls, llm, monkeypatch, response, status
+):
+    if isinstance(response, Exception):
+        async def raising(**kwargs):
+            raise response
+
+        monkeypatch.setattr(llm_client, "complete_with_tool", raising)
+    else:
+        llm.response = response
+    store = FakeStore()
+    result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store)
+
+    annotation = _annotation(result, "SYNTHGENE1")
+    ext = _ext(annotation)
+    assert annotation.cancer_associated is True  # external verdict preserved
+    assert annotation.error and annotation.cache_status == "bypassed"
+    assert annotation.citations == []
+    assert ext.rationale_status == status and ext.bucket == "II"
+    assert ext.fetched_pmids == ["90000001", "90000002", "90000003"]
+    assert "assessment_rationale_incomplete" in {f.code for f in annotation.quality_flags}
+    assert store.assessment_saved == [] and store.normal_saved == []
+    assert pipeline_fakes["retrieved"] == []  # no silent fallback to a normal-mode verdict
+
+
+async def test_incomplete_result_is_not_saved_even_if_flagged_cacheable(llm):
+    """save_assessment_annotation refuses anything but complete / no_fetchable_pmids."""
+    store = FakeStore()
+    annotation = GeneAnnotation(gene="SYNTHGENE1", external_assessment={"rationale_status": "rationale_failed"})
+    await assessment_mode.save_assessment_annotation(
+        store, annotation, _assessment("SYNTHGENE1"), None, datetime.now(timezone.utc)
+    )
+    assert store.assessment_saved == []
+
+
+# --- strict PubMed fetch -----------------------------------------------------
+
+
+def _pubmed(monkeypatch, body: str):
+    posts = []
+
+    async def fake_post(url, params, client, timeout):
+        posts.append(params)
+        return httpx.Response(200, text=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(literature, "_ncbi_post", fake_post)
+    monkeypatch.setattr(literature, "_get_ncbi_client", lambda: None)
+    return posts
+
+
+async def test_malformed_pubmed_response_is_a_fetch_failure_not_missing_pmids(
+    assessment_settings, pipeline_fakes, llm, monkeypatch
+):
+    _pubmed(monkeypatch, "<PubmedArticleSet><PubmedArticle><MedlineCitation>")  # truncated XML
+    store = FakeStore()
+    result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store)
+    annotation = _annotation(result, "SYNTHGENE1")
+    assert _ext(annotation).rationale_status == "pmid_fetch_failed"
+    assert annotation.error and annotation.cancer_associated is True
+    assert store.assessment_saved == [] and llm.calls == []
+
+
+async def test_wellformed_pubmed_response_without_the_pmids_drops_them(
+    assessment_settings, pipeline_fakes, llm, monkeypatch
+):
+    _pubmed(monkeypatch, "<?xml version='1.0'?><PubmedArticleSet></PubmedArticleSet>")
+    store = FakeStore()
+    result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store)
+    annotation = _annotation(result, "SYNTHGENE1")
+    ext = _ext(annotation)
+    assert annotation.error is None
+    assert ext.rationale_status == "no_fetchable_pmids"
+    assert {d.reason for d in ext.dropped_pmids} == {"not_found_or_no_abstract"}
+    assert ext.disagreement_reasons == ["no_supplied_pmid_could_be_fetched"]
+    assert [gene for gene, _ in store.assessment_saved] == ["SYNTHGENE1"]  # a real answer: cacheable
+    assert llm.calls == []
+
+
+async def test_strict_fetch_does_not_trust_a_cached_empty_chunk(monkeypatch):
+    """A lenient caller may have cached [] for a malformed response under the shared key."""
+    async def poisoned_cache(key, compute, **kwargs):
+        return []
+
+    monkeypatch.setattr(literature, "cached_call", poisoned_cache)
+    posts = _pubmed(monkeypatch, "<PubmedArticleSet><PubmedArticle>")
+    with pytest.raises(literature.NCBIResponseError):
+        await literature._efetch(["90000001"], None, fail_closed=True)
+    assert len(posts) == 1  # re-verified live
+    # The lenient default path is unchanged: cached [] is returned as-is.
+    assert await literature._efetch(["90000001"], None) == []
+    assert len(posts) == 1
+
+
+async def test_strict_fetch_uses_the_shared_cache_for_wellformed_hits(monkeypatch):
+    cached = [{"pmid": "90000001", "title": "t", "abstract": "a"}]
+
+    async def warm_cache(key, compute, **kwargs):
+        assert key == "pubmed:efetch:v2:90000001"  # same key as normal mode
+        return cached
+
+    monkeypatch.setattr(literature, "cached_call", warm_cache)
+    posts = _pubmed(monkeypatch, "unused")
+    records = await literature._efetch(["90000001"], None, fail_closed=True)
+    assert [r.pmid for r in records] == ["90000001"] and posts == []
+
+
+# --- malformed export files --------------------------------------------------
+
+
+def test_truncated_gzip_is_an_assessment_file_error(tmp_path):
+    full = gzip.compress(FIXTURE.read_bytes())
+    path = tmp_path / "a.jsonl.gz"
+    path.write_bytes(full[: len(full) // 2])
+    with pytest.raises(AssessmentFileError, match="EOFError|Could not read"):
+        read_assessments(path)
+
+
+def test_not_gzip_is_an_assessment_file_error(tmp_path):
+    path = tmp_path / "a.jsonl.gz"
+    path.write_bytes(b"definitely not gzip")
+    with pytest.raises(AssessmentFileError):
+        read_assessments(path)
+
+
+def test_non_utf8_jsonl_is_an_assessment_file_error(tmp_path):
+    path = tmp_path / "a.jsonl"
+    path.write_bytes(b"\xff\xfe\x00garbage\n")
+    with pytest.raises(AssessmentFileError):
+        read_assessments(path)
+
+
+def _fake_pyarrow(monkeypatch, read_table):
+    import sys
+    import types
+
+    pyarrow = types.ModuleType("pyarrow")
+    parquet = types.ModuleType("pyarrow.parquet")
+    parquet.read_table = read_table
+    pyarrow.parquet = parquet
+    monkeypatch.setitem(sys.modules, "pyarrow", pyarrow)
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", parquet)
+
+
+@pytest.mark.parametrize("error", [KeyError("record_json"), ValueError("ArrowInvalid: bad magic")])
+def test_parquet_read_errors_are_assessment_file_errors(monkeypatch, tmp_path, error):
+    def read_table(path, columns=None):
+        raise error
+
+    _fake_pyarrow(monkeypatch, read_table)
+    path = tmp_path / "a.parquet"
+    path.write_bytes(b"PAR1")
+    with pytest.raises(AssessmentFileError, match="record_json column"):
+        read_assessments(path)
+
+
+def test_parquet_null_record_json_is_an_assessment_file_error(monkeypatch, tmp_path):
+    class Table:
+        def column(self, name):
+            return types_ns(to_pylist=lambda: [None])
+
+    import types as _types
+
+    def types_ns(**kw):
+        return _types.SimpleNamespace(**kw)
+
+    _fake_pyarrow(monkeypatch, lambda path, columns=None: Table())
+    path = tmp_path / "a.parquet"
+    path.write_bytes(b"PAR1")
+    with pytest.raises(AssessmentFileError, match="row 1"):
+        read_assessments(path)
+
+
+async def test_corrupt_file_falls_back_to_normal_pipeline(assessment_settings, pipeline_fakes, monkeypatch, tmp_path):
+    full = gzip.compress(FIXTURE.read_bytes())
+    path = tmp_path / "a.jsonl.gz"
+    path.write_bytes(full[:20])
+    monkeypatch.setattr(orchestrator.settings, "assessment_mode_file", str(path))
+    result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=FakeStore())
+    assert pipeline_fakes["retrieved"] == ["SYNTHGENE1"]
+    assert any("normal pipeline" in w for w in result.warnings)
+
+
+# --- core mode, gene ambiguity, inline PMIDs -----------------------------------
+
+
+async def test_core_mode_requests_keep_the_normal_pipeline(
+    assessment_settings, pipeline_fakes, efetch_calls, llm
+):
+    result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=FakeStore(), mode="core")
+    annotation = _annotation(result, "SYNTHGENE1")
+    assert pipeline_fakes["retrieved"] == ["SYNTHGENE1"]
+    assert annotation.external_assessment is None and llm.calls == []
+
+
+async def test_fetched_pmid_rejected_for_gene_ambiguity_is_not_cited(monkeypatch, llm):
+    """The full checker still runs on fetched external PMIDs (guards a pinned bypass)."""
+    ambiguous = _record(
+        "90000012",
+        title="Long noncoding RNA SYNTHGENE2 sponges a microRNA in lung cancer",
+        abstract="lncRNA SYNTHGENE2 promotes proliferation of lung cancer cells.",
+    )
+
+    async def fake_efetch(pmids, client, **kwargs):
+        return [ambiguous if p == "90000012" else _record(p) for p in pmids if p != _UNKNOWN_PMID]
+
+    monkeypatch.setattr(literature, "_efetch", fake_efetch)
+    monkeypatch.setattr(literature, "_get_ncbi_client", lambda: None)
+    llm.response = {**_GOOD, "citations": ["90000011", "90000012"],
+                    "gene_summary": "Target (PMID 90000011) and lncRNA biology (PMID 90000012)."}
+    annotation = await assessment_mode.annotate_gene_from_assessment(
+        gene="SYNTHGENE2", fusions=[], assessment=_assessment("SYNTHGENE2"), in_oncokb=False,
+        cancer_type_prevalence=None,
+        gene_identity="HGNC ID: HGNC:999002; Locus type: gene with protein product",
+    )
+    assert "90000012" in _ext(annotation).fetched_pmids
+    assert annotation.citations == ["90000011"]
+    assert "90000012" not in annotation.gene_summary
+    assert _ext(annotation).removed_inline_pmids == ["90000012"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "removed"),
+    [
+        ("A (PMID 1111111).", "A.", ["1111111"]),
+        ("A (PMID: 2222222).", "A (PMID: 2222222).", []),
+        ("A (PMIDs 1111111, 2222222 and 3333333).", "A (PMID 2222222).", ["1111111", "3333333"]),
+        ("A (PMID 1111111; PMID 2222222).", "A (PMID 2222222).", ["1111111"]),
+        ("Cohort of 1111111 patients", "Cohort of patients", ["1111111"]),
+        ("Cohort of 4444444 patients", "Cohort of 4444444 patients", []),
+        ("Hazard ratio 0.1111111", "Hazard ratio 0.1111111", []),
+    ],
+)
+def test_scrub_inline_pmids(text, expected, removed):
+    out, gone = assessment_mode.scrub_inline_pmids(text, {"2222222"}, {"1111111", "3333333"})
+    assert (out, gone) == (expected, removed)
+
+
 # --- MySQL store (runs in CI; skips without a disposable test database) --------
 
 
@@ -566,11 +897,23 @@ async def test_mysql_assessment_cache_round_trip_is_isolated_from_gene_cache(mys
     annotation = GeneAnnotation(gene="SYNTHGENE1", cancer_associated=True, citations=["90000001"])
     updated_at = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
     key = {"assessment_id": "synthetic:SYNTHGENE1:0001", "rationale_model": "m",
-           "prompt_version": assessment_mode.ASSESSMENT_PROMPT_VERSION}
+           "prompt_version": assessment_mode.ASSESSMENT_PROMPT_VERSION, "tumor_type": "luad",
+           "max_papers": 15}
     await mysql_store.save_assessment_annotation(annotation, updated_at, **key)
 
     stored = await mysql_store.get_assessment_annotation("SYNTHGENE1", **key)
     assert stored["annotation"]["citations"] == ["90000001"]
     assert stored["updated_at"] == updated_at
-    assert await mysql_store.get_assessment_annotation("SYNTHGENE1", **{**key, "rationale_model": "x"}) is None
+    assert (await mysql_store.get_assessment_annotation("SYNTHGENE1", **{**key, "tumor_type": " LUAD "}))
+    for field, other in [("rationale_model", "x"), ("tumor_type", "brca"), ("max_papers", 3),
+                         ("prompt_version", "v0"),
+                         ("assessment_id", "SYNTHETIC:SYNTHGENE1:0001")]:  # case-distinct ID
+        assert await mysql_store.get_assessment_annotation("SYNTHGENE1", **{**key, field: other}) is None
+    # Case-distinct IDs are separate rows, not an upsert of one.
+    await mysql_store.save_assessment_annotation(
+        GeneAnnotation(gene="SYNTHGENE1", citations=["90000002"]), updated_at,
+        **{**key, "assessment_id": "SYNTHETIC:SYNTHGENE1:0001"},
+    )
+    stored = await mysql_store.get_assessment_annotation("SYNTHGENE1", **key)
+    assert stored["annotation"]["citations"] == ["90000001"]
     assert await mysql_store.get_gene_annotation("SYNTHGENE1") is None

@@ -12,12 +12,15 @@ All network and LLM boundaries are faked; nothing here calls NCBI or Claude.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from src.models.schema import LiteratureRecord, ResolvedGene
 from src.pipeline import orchestrator, synthesis
 
 GOLDEN = Path(__file__).parent / "fixtures" / "assessment_mode" / "flag_off_golden.json"
+# Raw serialized bytes (key order, separators, number formatting), also from 0d84fbf.
+GOLDEN_BYTES = Path(__file__).parent / "fixtures" / "assessment_mode" / "flag_off_golden_bytes.txt"
 SYNTHETIC_ASSESSMENTS = (
     Path(__file__).parent / "fixtures" / "assessment_mode" / "synthetic_assessments.jsonl"
 )
@@ -136,6 +139,42 @@ async def run_snapshot(monkeypatch) -> dict:
     result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store)
     return _normalise({"result": result.model_dump(), "result_json": json.loads(
         result.model_dump_json()), "saved": store.saved})
+
+
+_VOLATILE_RAW = [
+    (re.compile(r'("(?:run_id|timestamp|cached_at|last_pubmed_checked_at|date_annotated)":\s*)'
+                r'(?:"[^"]*"|null)'), r'\1"<volatile>"'),
+    (re.compile(r'("timings_ms":\s*)\{[^{}]*\}'), r'\1{"<volatile>": 0}'),
+]
+
+
+def _normalise_raw(text: str) -> str:
+    for pattern, replacement in _VOLATILE_RAW:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+async def run_snapshot_bytes(monkeypatch) -> str:
+    """Byte-level form: AnnotationResult.model_dump_json() and each gene-cache
+    payload exactly as RunStore.save_gene_annotation serializes it."""
+    captured = {}
+    real_run_pipeline = orchestrator.run_pipeline
+
+    async def capture(*args, **kwargs):
+        result = await real_run_pipeline(*args, **kwargs)
+        captured["result"] = result
+        captured["store"] = kwargs["run_store"]
+        return result
+
+    monkeypatch.setattr(orchestrator, "run_pipeline", capture)
+    await run_snapshot(monkeypatch)
+    lines = [captured["result"].model_dump_json()]
+    lines += [json.dumps(saved["payload"]) for saved in captured["store"].saved]
+    return _normalise_raw("\n".join(lines)) + "\n"
+
+
+async def test_flag_off_matches_pre_assessment_golden_bytes(monkeypatch):
+    assert await run_snapshot_bytes(monkeypatch) == GOLDEN_BYTES.read_text()
 
 
 async def test_flag_off_matches_pre_assessment_golden(monkeypatch):

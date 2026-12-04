@@ -12,7 +12,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Union
 
 import httpx
 
@@ -27,10 +27,7 @@ from src.models.schema import (
     ResolvedGene,
     ResolvedInput,
 )
-from src.models.gene_assessment import GeneAssessment
 from src.observability import distribution, gene_latency_tag, increment, trace
-from src.pipeline import assessment_mode
-from src.pipeline.assessments import AssessmentIndex, load_assessment_index_for_run
 from src.pipeline.curation import apply_current_gene_overrides, has_curation_unavailable
 from src.pipeline.db_lookups import OncoKBGeneLookup, check_oncokb_membership, get_msk_genie_prevalence
 from src.pipeline.literature import (
@@ -51,6 +48,10 @@ from src.pipeline.pmid_distillation import distill_and_save_pmid_evidence
 from src.pipeline.result_sanitizer import find_retracted_annotation_pmids
 from src.pipeline.selection import select_papers_for_synthesis
 from src.pipeline.synthesis import build_gene_annotation, synthesize_gene_annotation
+
+if TYPE_CHECKING:  # assessment mode is imported lazily, only when enabled
+    from src.models.gene_assessment import GeneAssessment
+    from src.pipeline.assessments import AssessmentIndex
 
 logger = logging.getLogger(__name__)
 AnnotationProgressCallback = Callable[[GeneAnnotation], Union[Awaitable[None], None]]
@@ -623,7 +624,7 @@ async def _annotate_gene_from_assessment(
     gene: str,
     fusions: List[str],
     resolved_gene: ResolvedGene,
-    assessment: GeneAssessment,
+    assessment: "GeneAssessment",
     tumor_type: Optional[str] = None,
     local_mode: bool = False,
     local_backend: Optional[str] = None,
@@ -631,6 +632,8 @@ async def _annotate_gene_from_assessment(
     oncokb_lookup: Optional[OncoKBGeneLookup] = None,
 ) -> GeneAnnotation:
     """Assessment mode for one gene: the external verdict plus an ACGC-written rationale."""
+    from src.pipeline import assessment_mode
+
     total_start = perf_counter()
     metric_tags = [
         f"mode:{mode}",
@@ -663,9 +666,13 @@ async def _annotate_gene_from_assessment(
 
 
 def _lookup_assessment(
-    index: Optional[AssessmentIndex], resolved_gene: ResolvedGene
-) -> Optional[GeneAssessment]:
-    return index.lookup(resolved_gene) if index is not None else None
+    index: Optional["AssessmentIndex"], resolved_gene: ResolvedGene, mode: AnnotationMode
+) -> Optional["GeneAssessment"]:
+    """Assessment for this gene, or None. Assessment mode serves full-mode requests only;
+    core-mode requests keep the normal (latency-tuned core) pipeline."""
+    if index is None or mode != "full":
+        return None
+    return index.lookup(resolved_gene)
 
 
 def _normalize_fusion_inputs(
@@ -759,10 +766,14 @@ async def run_pipeline(
     for reading in input_readings.values():
         warnings.extend(reading.warnings)
         warnings.extend(reading.errors)
-    # Assessment mode (default off: returns (None, None) without reading anything).
-    assessment_index, assessment_warning = load_assessment_index_for_run()
-    if assessment_warning:
-        warnings.append(assessment_warning)
+    # Assessment mode (default off): nothing is imported or read unless enabled.
+    assessment_index = None
+    if settings.assessment_mode_enabled:
+        from src.pipeline.assessments import load_assessment_index_for_run
+
+        assessment_index, assessment_warning = load_assessment_index_for_run()
+        if assessment_warning:
+            warnings.append(assessment_warning)
 
     # Annotate genes with bounded fan-out. PubMed, Redis, and LLM paths still
     # enforce their own lower-level limits/caches.
@@ -780,13 +791,16 @@ async def run_pipeline(
         associated_fusions = [value for value in gene_inputs if is_fusion_input(value)]
         tumor_type = gene_tumor_type.get(canonical)
         annotation = None
-        assessment = _lookup_assessment(assessment_index, resolved_gene)
+        assessment = _lookup_assessment(assessment_index, resolved_gene, mode)
         if assessment is not None:
             if not (force_refresh or local_mode or run_store is None or not settings.gene_cache_enabled):
+                from src.pipeline import assessment_mode
+
                 annotation = await assessment_mode.reuse_cached_assessment_annotation(
                     gene=canonical,
                     fusions=associated_fusions,
                     assessment=assessment,
+                    tumor_type=tumor_type,
                     now=started_at,
                     run_store=run_store,
                     find_retracted=find_retracted_annotation_pmids,
@@ -850,9 +864,11 @@ async def run_pipeline(
             ):
                 annotation.cached_at = timestamp
                 if assessment is not None:
+                    from src.pipeline import assessment_mode
+
                     # Separate table/key: never collides with normal-mode rows.
                     await assessment_mode.save_assessment_annotation(
-                        run_store, annotation, assessment, started_at
+                        run_store, annotation, assessment, tumor_type, started_at
                     )
                 else:
                     annotation.last_pubmed_checked_at = timestamp

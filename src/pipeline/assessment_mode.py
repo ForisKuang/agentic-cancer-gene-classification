@@ -1,44 +1,53 @@
 """Assessment mode: reuse an external rule-based gene verdict, write only the rationale.
 
+Imported lazily, only when settings.assessment_mode_enabled is on (see
+orchestrator.run_pipeline); nothing here runs or is constructed on the
+normal path.
+
 For a gene with a usable assessment (src/pipeline/assessments.py) this
 replaces Tier 1/Tier 2 retrieval, ranking, LLM paper selection, ACGC's own
 verdict and Opus escalation with:
 
-1. fetch the assessment's PMIDs with the normal NCBI batch efetch + cache;
-   unknown/unfetchable/retracted PMIDs are dropped and reported, never trusted;
-2. hand the fetched records to the normal citation checker as the retrieved
-   set (no pinned/trusted bypass);
-3. one rationale/summary call (Haiku by default) over those records;
-4. cancer_associated := assessment.cancer_relevant; the bucket, levels and
+1. fetch the assessment's PMIDs with the shared NCBI efetch cache in fail-closed
+   mode (a malformed PubMed response is an error, not "no articles");
+   unknown/retracted PMIDs are dropped and reported, never trusted;
+2. one rationale/summary call (Haiku by default) over the fetched records;
+   its output is validated, its structured citations go through the normal
+   citation checker with the fetched records as the retrieved set (no
+   pinned/trusted bypass), and PMIDs written in prose that did not survive
+   the checker are removed;
+3. cancer_associated := assessment.cancer_relevant; the bucket, levels and
    provenance ride along unchanged in GeneAnnotation.external_assessment;
-5. if ACGC's own reading of the abstracts does not back the verdict, set
-   external_assessment.disagreement (+ a quality flag) instead of overriding.
+4. if ACGC's own reading of the abstracts does not back the verdict, set
+   external_assessment.disagreement (+ a quality flag) instead of overriding;
+5. if the fetch or rationale fails, return the verdict + provenance as an
+   explicitly incomplete, uncached result.
 
 Nothing here writes back to the producer. See docs/gene-assessment-format.md.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 
 from src.config import settings
-from src.models.gene_assessment import GeneAssessment
-from src.models.schema import (
+from src.models.external_assessment import (
     ExternalAssessment,
     ExternalAssessmentDroppedPMID,
     ExternalAssessmentEvidence,
     ExternalAssessmentLevel,
-    GeneAnnotation,
-    LiteratureRecord,
-    QualityFlag,
+    RationaleStatus,
 )
-from src.pipeline import literature
-from src.pipeline.llm_client import complete_with_tool
+from src.models.gene_assessment import GeneAssessment
+from src.models.schema import GeneAnnotation, LiteratureRecord, QualityFlag
+from src.pipeline import literature, llm_client
 from src.pipeline.synthesis import (
     ANNOTATE_TOOL,
     _postprocess_synthesis_output,
@@ -47,8 +56,8 @@ from src.pipeline.synthesis import (
 
 logger = logging.getLogger(__name__)
 
-# Bump when the prompt or tool changes: it is part of the cache key.
-ASSESSMENT_PROMPT_VERSION = "assessment-rationale-v1"
+# Bump when the prompt, tool or post-processing changes: it is part of the cache key.
+ASSESSMENT_PROMPT_VERSION = "assessment-rationale-v2"
 
 ASSESSMENT_SYSTEM_PROMPT = """\
 You write the curator-facing rationale for one row of the OncoKB MSK TARGET Gene Triaging database.
@@ -81,8 +90,14 @@ End the `gene_summary` with: "(Verdict from an external rule-based assessment; A
 from the assessment's supporting abstracts.)"
 """
 
+_REQUIRED_TEXT = ("cancer_association_rationale", "gene_summary")
+_OPTIONAL_TEXT = ("cancer_type_prevalence", "gene_class", "signaling_pathways")
+_PROSE_FIELDS = _REQUIRED_TEXT + _OPTIONAL_TEXT
 
-def _assessment_tool() -> dict:
+
+@functools.cache
+def assessment_tool() -> dict:
+    """The rationale tool definition (built on first use, never at import)."""
     properties = dict(ANNOTATE_TOOL["input_schema"]["properties"])
     properties.pop("cancer_associated", None)
     properties["abstracts_support_cancer_association"] = {
@@ -112,9 +127,6 @@ def _assessment_tool() -> dict:
     }
 
 
-ASSESSMENT_TOOL = _assessment_tool()
-
-
 def rationale_model() -> str:
     return settings.assessment_mode_rationale_model
 
@@ -124,12 +136,40 @@ def _model_purpose(model: str) -> str:
     return "synthesis" if model == settings.synthesis_model else "synthesis_fast"
 
 
-def assessment_cache_key(assessment: GeneAssessment, model: str) -> Dict[str, str]:
-    """Cache identity: never shared with normal-mode rows (separate table, these columns)."""
+def effective_rationale_model(local_backend: Optional[str] = None) -> str:
+    """The model that will actually serve the rationale call.
+
+    SDK: the configured model after Bedrock resolution (a purpose mapping can
+    replace it). Local CLI backends ignore the requested model, so the
+    backend itself is what ran. Raises RuntimeError like the call would.
+    """
+    if local_backend:
+        return f"local:{local_backend}"
+    model = rationale_model()
+    return llm_client.resolve_sdk_model(model, _model_purpose(model))
+
+
+def normalize_tumor_type(tumor_type: Optional[str]) -> str:
+    """Same normalization as the gene-annotation cache (run_store)."""
+    return " ".join((tumor_type or "").strip().lower().split())
+
+
+def assessment_cache_key(assessment: GeneAssessment, tumor_type: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Every input that changes an assessment-mode result. None: do not cache.
+
+    Kept in a separate table from normal-mode rows; assessment_id is compared
+    exactly (binary collation) by the store.
+    """
+    try:
+        model = effective_rationale_model()
+    except RuntimeError:
+        return None
     return {
         "assessment_id": assessment.assessment_id,
         "rationale_model": model,
         "prompt_version": ASSESSMENT_PROMPT_VERSION,
+        "tumor_type": normalize_tumor_type(tumor_type),
+        "max_papers": settings.assessment_mode_max_papers,
     }
 
 
@@ -147,13 +187,14 @@ async def fetch_assessment_records(
 ) -> Tuple[List[LiteratureRecord], List[str], List[ExternalAssessmentDroppedPMID], List[str]]:
     """(records, tried, dropped, unused) for the first ``max_papers`` fetchable PMIDs.
 
-    Over-fetches one window of 2 x max_papers in a single cached efetch so a
-    few dropped PMIDs are replaced by the next ones in decision order.
-    Raises httpx.HTTPError / literature.NCBIResponseError when NCBI fails.
+    Over-fetches one window of 2 x max_papers in a single fail-closed, cached
+    efetch so a few dropped PMIDs are replaced by the next ones in decision
+    order. Raises httpx.HTTPError / literature.NCBIResponseError when NCBI
+    fails or answers with a malformed response.
     """
     window = pmids[: max_papers * 2]
     fetched = await literature._efetch(
-        window, literature._get_ncbi_client(), filter_retracted=False
+        window, literature._get_ncbi_client(), filter_retracted=False, fail_closed=True
     )
     by_pmid = {record.pmid: record for record in fetched}
     records: List[LiteratureRecord] = []
@@ -225,6 +266,87 @@ def build_assessment_user_prompt(
     return "\n".join(lines)
 
 
+def validate_tool_output(raw: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """(clean tool input, None) or (None, problem). Run before the citation checker."""
+    if not isinstance(raw, dict) or not raw:
+        return None, "empty response"
+    clean: Dict[str, Any] = {}
+    for key in ("abstracts_support_cancer_association", "insufficient_evidence"):
+        if not isinstance(raw.get(key), bool):
+            return None, f"{key} is not a boolean"
+        clean[key] = raw[key]
+    for key in _REQUIRED_TEXT:
+        value = raw.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return None, f"{key} is missing or empty"
+        clean[key] = value
+    for key in _OPTIONAL_TEXT:
+        value = raw.get(key)
+        if value is not None and not isinstance(value, str):
+            return None, f"{key} is not a string"
+        if value is not None:
+            clean[key] = value
+    citations = raw.get("citations")
+    if not isinstance(citations, list) or not all(isinstance(c, str) for c in citations):
+        return None, "citations is not a list of strings"
+    clean["citations"] = [c.strip() for c in citations]
+    quotes = raw.get("supporting_quotes", [])
+    if quotes is None:
+        quotes = []
+    if not isinstance(quotes, list):
+        return None, "supporting_quotes is not a list"
+    clean["supporting_quotes"] = [
+        q for q in quotes
+        if isinstance(q, dict) and isinstance(q.get("pmid"), str) and isinstance(q.get("quote"), str)
+    ]
+    return clean, None
+
+
+# "PMID 123", "PMID: 123", "PMIDs 1, 2 and 3", "PMID 1; PMID 2"
+_PMID_MENTION = re.compile(
+    r"\bPMIDs?\s*:?\s*(\d{1,10}(?:\s*(?:,|;|and|&)\s*(?:PMIDs?\s*:?\s*)?\d{1,10})*)",
+    re.IGNORECASE,
+)
+_DIGITS = re.compile(r"(?<!\d)(?<!\d\.)\d{6,10}(?!\d)(?!\.\d)")
+
+
+def scrub_inline_pmids(text: str, verified: Set[str], suspect: Set[str]) -> Tuple[str, List[str]]:
+    """Remove PMIDs from prose unless they survived the citation checker.
+
+    Labelled mentions ("PMID 123") keep only verified IDs. Bare numbers are
+    removed only when they are known unverified PMIDs (``suspect``: supplied,
+    dropped or model-emitted IDs that did not verify) so ordinary numbers in
+    prose are left alone.
+    """
+    removed: List[str] = []
+
+    def labelled(match: re.Match) -> str:
+        ids = re.findall(r"\d{1,10}", match.group(1))
+        keep = [i for i in ids if i in verified]
+        if len(keep) == len(ids):
+            return match.group(0)  # all verified: leave the text exactly as written
+        removed.extend(i for i in ids if i not in verified)
+        if not keep:
+            return ""
+        return ("PMID " if len(keep) == 1 else "PMIDs ") + ", ".join(keep)
+
+    def bare(match: re.Match) -> str:
+        if match.group(0) in suspect and match.group(0) not in verified:
+            removed.append(match.group(0))
+            return ""
+        return match.group(0)
+
+    out = _PMID_MENTION.sub(labelled, text)
+    out = _DIGITS.sub(bare, out)
+    if removed:
+        out = re.sub(r"\(\s*[,;]?\s*\)", "", out)
+        out = re.sub(r"\(\s*[,;]\s*", "(", out)
+        out = re.sub(r"\s*[,;]\s*\)", ")", out)
+        out = re.sub(r"[ \t]{2,}", " ", out)
+        out = re.sub(r"[ \t]+([.,;:])", r"\1", out).strip()
+    return out, list(dict.fromkeys(removed))
+
+
 def disagreement_reasons(
     assessment: GeneAssessment,
     *,
@@ -252,15 +374,17 @@ def disagreement_reasons(
 def _external_assessment(
     assessment: GeneAssessment,
     *,
-    tried: List[str],
-    records: List[LiteratureRecord],
-    dropped: List[ExternalAssessmentDroppedPMID],
-    unused: List[str],
-    model: Optional[str],
-    acgc_cancer_associated: Optional[bool],
-    acgc_insufficient: Optional[bool],
-    reasons: List[str],
-) -> ExternalAssessment:
+    status: RationaleStatus,
+    tried: List[str] = (),
+    records: List[LiteratureRecord] = (),
+    dropped: List[ExternalAssessmentDroppedPMID] = (),
+    unused: List[str] = (),
+    removed_inline: List[str] = (),
+    model: Optional[str] = None,
+    acgc_cancer_associated: Optional[bool] = None,
+    acgc_insufficient: Optional[bool] = None,
+    reasons: List[str] = (),
+) -> Dict[str, Any]:
     provenance = assessment.provenance
     decisions = assessment.decisions
     return ExternalAssessment(
@@ -291,38 +415,43 @@ def _external_assessment(
             )
             for level in decisions.levels
         ],
-        supplied_pmids=tried,
+        supplied_pmids=list(tried),
         fetched_pmids=[record.pmid for record in records],
-        dropped_pmids=dropped,
-        unused_pmids=unused,
+        dropped_pmids=list(dropped),
+        unused_pmids=list(unused),
+        removed_inline_pmids=list(removed_inline),
+        rationale_status=status,
         rationale_model=model,
         rationale_prompt_version=ASSESSMENT_PROMPT_VERSION,
         acgc_cancer_associated=acgc_cancer_associated,
         acgc_insufficient_evidence=acgc_insufficient,
         disagreement=bool(reasons),
-        disagreement_reasons=reasons,
+        disagreement_reasons=list(reasons),
+    ).model_dump()
+
+
+def _used_flag(assessment: GeneAssessment) -> QualityFlag:
+    decisions = assessment.decisions
+    return QualityFlag(
+        code="external_assessment_used",
+        label="External assessment verdict",
+        severity="info",
+        detail=(
+            f"Verdict from {assessment.provenance.producer} assessment {assessment.assessment_id} "
+            f"(bucket {decisions.bucket.value}: {decisions.bucket.rule}). ACGC did not run its own "
+            "retrieval or verdict; it wrote the rationale from the assessment's PMIDs."
+        ),
     )
 
 
 def _assessment_flags(
     assessment: GeneAssessment,
     dropped: List[ExternalAssessmentDroppedPMID],
+    removed_inline: List[str],
     reasons: List[str],
     tumor_type: Optional[str],
 ) -> List[QualityFlag]:
-    decisions = assessment.decisions
-    flags = [
-        QualityFlag(
-            code="external_assessment_used",
-            label="External assessment verdict",
-            severity="info",
-            detail=(
-                f"Verdict from {assessment.provenance.producer} assessment {assessment.assessment_id} "
-                f"(bucket {decisions.bucket.value}: {decisions.bucket.rule}). ACGC did not run its own "
-                "retrieval or verdict; it wrote the rationale from the assessment's PMIDs."
-            ),
-        )
-    ]
+    flags = [_used_flag(assessment)]
     if dropped:
         flags.append(QualityFlag(
             code="assessment_pmids_dropped",
@@ -330,6 +459,14 @@ def _assessment_flags(
             severity="warning",
             detail="Not fetchable or retracted, so not used: "
             + ", ".join(f"{d.pmid} ({d.reason})" for d in dropped),
+        ))
+    if removed_inline:
+        flags.append(QualityFlag(
+            code="unverified_inline_pmids_removed",
+            label="Unverified PMIDs removed from text",
+            severity="warning",
+            detail="Removed from the rationale/summary because they failed citation verification: "
+            + ", ".join(removed_inline),
         ))
     if reasons:
         flags.append(QualityFlag(
@@ -369,20 +506,39 @@ async def annotate_gene_from_assessment(
     total_start = perf_counter()
     timings: Dict[str, float] = {}
     model = rationale_model()
+    backend = llm_client.resolve_local_backend(local_mode=local_mode, local_backend=local_backend)
+    decisions = assessment.decisions
 
-    def failed(message: str, reason: str) -> GeneAnnotation:
+    def incomplete(status: RationaleStatus, message: str, **external: Any) -> GeneAnnotation:
+        """Verdict + provenance kept; explicitly incomplete; never cached (error + bypassed)."""
         annotation = GeneAnnotation(
             gene=gene,
             fusions=list(dict.fromkeys(fusions)),
             in_oncokb=in_oncokb,
+            cancer_associated=decisions.cancer_relevant,
+            cancer_association_rationale=(
+                f"External rule-based assessment: bucket {decisions.bucket.value} "
+                f"({decisions.bucket.rule}). ACGC's rationale is incomplete: {message}."
+            ),
             insufficient_evidence=True,
             evidence_support_score=0.0,
             evidence_support_explanation=(
-                f"Evidence support score 0.00: {message.lower()}, so no rationale was generated."
+                "Evidence support score 0.00: the assessment-mode rationale is incomplete "
+                f"({message}), so no PMID was verified."
             ),
+            quality_flags=[
+                _used_flag(assessment),
+                QualityFlag(
+                    code="assessment_rationale_incomplete",
+                    label="Rationale incomplete",
+                    severity="critical",
+                    detail=f"The external verdict is shown without a verified ACGC rationale: {message}.",
+                ),
+            ],
             cache_status="bypassed",
-            cache_reason=reason,
-            error=f"{message}; please retry.",
+            cache_reason=f"assessment_{status}",
+            error=f"Assessment-mode rationale incomplete ({message}); please retry.",
+            external_assessment=_external_assessment(assessment, status=status, **external),
         )
         timings["total"] = _elapsed_ms(total_start)
         annotation.timings_ms = timings
@@ -395,43 +551,95 @@ async def annotate_gene_from_assessment(
         )
     except (httpx.HTTPError, literature.NCBIResponseError) as exc:
         logger.error("Assessment PMID fetch failed for %s: %s", gene, exc)
-        return failed("Assessment PMID fetch failed", "assessment_pmid_fetch_failed")
+        return incomplete("pmid_fetch_failed", "PubMed fetch of the assessment PMIDs failed")
     timings["assessment_pmid_fetch"] = _elapsed_ms(fetch_start)
+    fetch_state = {"tried": tried, "records": records, "dropped": dropped, "unused": unused}
 
-    tool_input: Dict[str, Any] = {}
-    used_model: Optional[str] = None
-    if records:
-        rationale_start = perf_counter()
-        try:
-            tool_input = await complete_with_tool(
-                model=model,
-                system=ASSESSMENT_SYSTEM_PROMPT,
-                user=build_assessment_user_prompt(
-                    gene, assessment, records, gene_identity, cancer_type_prevalence
+    if not records:
+        reasons = disagreement_reasons(
+            assessment, records=records, citations=[], acgc_cancer_associated=None, acgc_insufficient=None
+        )
+        annotation = build_gene_annotation(
+            gene=gene,
+            fusions=fusions,
+            in_oncokb=in_oncokb,
+            cancer_type_prevalence=cancer_type_prevalence,
+            records=[],
+            synthesis_result={
+                "cancer_associated": decisions.cancer_relevant,
+                "insufficient_evidence": True,
+                "citations": [],
+                "cancer_association_rationale": (
+                    f"External rule-based assessment: bucket {decisions.bucket.value} "
+                    f"({decisions.bucket.rule}). PubMed returned none of the supplied PMIDs, so ACGC "
+                    "could not check this verdict against literature."
                 ),
-                tool=ASSESSMENT_TOOL,
-                max_tokens=2048,
-                local_mode=local_mode,
-                local_backend=local_backend,
-                model_purpose=_model_purpose(model),
-            ) or {}
-        except Exception as exc:
-            logger.error("Assessment rationale failed for %s: %s", gene, exc)
-            return failed("Assessment rationale generation failed", "assessment_rationale_error")
-        timings["assessment_rationale"] = _elapsed_ms(rationale_start)
-        used_model = model
+            },
+            retrieval_tier=0,
+            mode="full",
+            tumor_type=tumor_type,
+        )
+        annotation.quality_flags.extend(_assessment_flags(assessment, dropped, [], reasons, tumor_type))
+        annotation.external_assessment = _external_assessment(
+            assessment, status="no_fetchable_pmids", reasons=reasons, **fetch_state
+        )
+        annotation.cache_reason = "computed_from_external_assessment"
+        timings["total"] = _elapsed_ms(total_start)
+        annotation.timings_ms = timings
+        return annotation
+
+    try:
+        used_model = effective_rationale_model(backend)
+    except RuntimeError as exc:
+        logger.error("Assessment rationale model unavailable for %s: %s", gene, exc)
+        return incomplete("rationale_failed", "the rationale model is not available", **fetch_state)
+
+    rationale_start = perf_counter()
+    try:
+        raw = await llm_client.complete_with_tool(
+            model=model,
+            system=ASSESSMENT_SYSTEM_PROMPT,
+            user=build_assessment_user_prompt(gene, assessment, records, gene_identity, cancer_type_prevalence),
+            tool=assessment_tool(),
+            max_tokens=2048,
+            local_mode=local_mode,
+            local_backend=local_backend,
+            model_purpose=_model_purpose(model),
+        )
+    except Exception as exc:
+        logger.error("Assessment rationale failed for %s: %s", gene, exc)
+        return incomplete("rationale_failed", "the rationale model call failed", model=used_model, **fetch_state)
+    timings["assessment_rationale"] = _elapsed_ms(rationale_start)
+
+    tool_input, problem = validate_tool_output(raw)
+    if tool_input is None:
+        logger.error("Assessment rationale for %s is unusable: %s", gene, problem)
+        return incomplete(
+            "rationale_invalid", f"the rationale model returned unusable output ({problem})",
+            model=used_model, **fetch_state,
+        )
+    emitted = list(tool_input["citations"])
+    try:
         # The normal citation checker, with the fetched records as the retrieved set.
         tool_input = _postprocess_synthesis_output(
             gene=gene, tool_input=tool_input, records=records, gene_identity=gene_identity
         )
+    except Exception as exc:
+        logger.error("Citation check failed for assessment rationale of %s: %s", gene, exc)
+        return incomplete("rationale_invalid", "citation checking failed", model=used_model, **fetch_state)
+    citations = list(tool_input["citations"])
 
-    citations = list(tool_input.get("citations", []) or [])
-    acgc_cancer_associated = (
-        tool_input.get("abstracts_support_cancer_association") if records else None
-    )
-    if not isinstance(acgc_cancer_associated, bool):
-        acgc_cancer_associated = None
-    acgc_insufficient = bool(tool_input.get("insufficient_evidence")) if records else None
+    verified = set(citations)
+    suspect = set(tried) | set(unused) | set(emitted) | {d.pmid for d in dropped}
+    removed_inline: List[str] = []
+    for key in _PROSE_FIELDS:
+        if isinstance(tool_input.get(key), str):
+            tool_input[key], removed = scrub_inline_pmids(tool_input[key], verified, suspect)
+            removed_inline.extend(removed)
+    removed_inline = list(dict.fromkeys(removed_inline))
+
+    acgc_cancer_associated = tool_input["abstracts_support_cancer_association"]
+    acgc_insufficient = tool_input["insufficient_evidence"]
     reasons = disagreement_reasons(
         assessment,
         records=records,
@@ -439,42 +647,29 @@ async def annotate_gene_from_assessment(
         acgc_cancer_associated=acgc_cancer_associated,
         acgc_insufficient=acgc_insufficient,
     )
-
-    decisions = assessment.decisions
-    synthesis_result = {
-        **tool_input,
-        "cancer_associated": decisions.cancer_relevant,
-        "citations": citations,
-        "insufficient_evidence": True if not records else bool(tool_input.get("insufficient_evidence")),
-    }
-    if not records:
-        synthesis_result["cancer_association_rationale"] = (
-            f"External rule-based assessment: bucket {decisions.bucket.value} ({decisions.bucket.rule}). "
-            "No supplied PMID could be fetched, so ACGC could not check this verdict against literature."
-        )
-        synthesis_result["gene_summary"] = None
     annotation = build_gene_annotation(
         gene=gene,
         fusions=fusions,
         in_oncokb=in_oncokb,
         cancer_type_prevalence=cancer_type_prevalence,
         records=records,
-        synthesis_result=synthesis_result,
+        synthesis_result={**tool_input, "cancer_associated": decisions.cancer_relevant},
         retrieval_tier=0,
         mode="full",
         tumor_type=tumor_type,
     )
-    annotation.quality_flags.extend(_assessment_flags(assessment, dropped, reasons, tumor_type))
+    annotation.quality_flags.extend(
+        _assessment_flags(assessment, dropped, removed_inline, reasons, tumor_type)
+    )
     annotation.external_assessment = _external_assessment(
         assessment,
-        tried=tried,
-        records=records,
-        dropped=dropped,
-        unused=unused,
+        status="complete",
+        removed_inline=removed_inline,
         model=used_model,
         acgc_cancer_associated=acgc_cancer_associated,
         acgc_insufficient=acgc_insufficient,
         reasons=reasons,
+        **fetch_state,
     )
     annotation.cache_reason = "computed_from_external_assessment"
     timings["total"] = _elapsed_ms(total_start)
@@ -490,20 +685,22 @@ async def reuse_cached_assessment_annotation(
     gene: str,
     fusions: List[str],
     assessment: GeneAssessment,
+    tumor_type: Optional[str],
     now: datetime,
     run_store: Any,
     find_retracted,
 ) -> Optional[GeneAnnotation]:
-    """A cached assessment-mode annotation for exactly this assessment/model/prompt, if usable.
+    """A cached annotation for exactly this assessment/model/prompt/tumor/cap, if usable.
 
     Assessments are immutable, so the only staleness checks are the final
     cache window and retraction of a referenced PMID. Fails open (None).
     """
     getter = getattr(run_store, "get_assessment_annotation", None)
-    if getter is None:
+    key = assessment_cache_key(assessment, tumor_type)
+    if getter is None or key is None:
         return None
     try:
-        cached = await getter(gene, **assessment_cache_key(assessment, rationale_model()))
+        cached = await getter(gene, **key)
     except Exception:
         logger.exception("Assessment cache lookup failed for %s", gene)
         return None
@@ -527,12 +724,24 @@ async def reuse_cached_assessment_annotation(
 
 
 async def save_assessment_annotation(
-    run_store: Any, annotation: GeneAnnotation, assessment: GeneAssessment, updated_at: datetime
+    run_store: Any,
+    annotation: GeneAnnotation,
+    assessment: GeneAssessment,
+    tumor_type: Optional[str],
+    updated_at: datetime,
 ) -> None:
+    """Persist a complete assessment-mode annotation; incomplete ones are never saved."""
     saver = getattr(run_store, "save_assessment_annotation", None)
-    if saver is None:
+    key = assessment_cache_key(assessment, tumor_type)
+    external = annotation.external_assessment or {}
+    if (
+        saver is None
+        or key is None
+        or annotation.error
+        or external.get("rationale_status") not in ("complete", "no_fetchable_pmids")
+    ):
         return
     try:
-        await saver(annotation, updated_at, **assessment_cache_key(assessment, rationale_model()))
+        await saver(annotation, updated_at, **key)
     except Exception:
         logger.exception("Failed to persist assessment-mode annotation for %s", annotation.gene)

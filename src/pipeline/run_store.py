@@ -101,16 +101,21 @@ CREATE TABLE IF NOT EXISTS gene_annotations (
 """
 
 # Assessment-mode annotations (src/pipeline/assessment_mode.py), kept apart
-# from gene_annotations so the two modes never serve each other's rows.
+# from gene_annotations so the two modes never serve each other's rows. The
+# key is every input that changes the result (assessment_mode.assessment_cache_key).
+# IDs, model and prompt version are ASCII compared exactly (ascii_bin): two
+# assessment IDs differing only in case are different assessments.
 _CREATE_ASSESSMENT_GENE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS assessment_gene_annotations (
     gene VARCHAR(64) NOT NULL,
-    assessment_id VARCHAR(128) NOT NULL,
-    rationale_model VARCHAR(128) NOT NULL,
-    prompt_version VARCHAR(64) NOT NULL,
+    assessment_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    rationale_model VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    prompt_version VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    tumor_type VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+    max_papers INT NOT NULL,
     updated_at DATETIME NOT NULL,
     annotation_json JSON NOT NULL,
-    PRIMARY KEY (gene, assessment_id, rationale_model, prompt_version),
+    PRIMARY KEY (gene, assessment_id, rationale_model, prompt_version, tumor_type, max_papers),
     INDEX idx_assessment_gene_annotations_assessment_id (assessment_id)
 )
 """
@@ -754,16 +759,19 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
         assessment_id: str,
         rationale_model: str,
         prompt_version: str,
+        tumor_type: str,
+        max_papers: int,
     ) -> None:
-        """Upsert an assessment-mode annotation under its assessment/model/prompt key."""
+        """Upsert an assessment-mode annotation under its full result key."""
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute(
                     """
                     INSERT INTO assessment_gene_annotations (
-                        gene, assessment_id, rationale_model, prompt_version, updated_at, annotation_json
+                        gene, assessment_id, rationale_model, prompt_version, tumor_type,
+                        max_papers, updated_at, annotation_json
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     ON DUPLICATE KEY UPDATE
                         updated_at = VALUES(updated_at),
                         annotation_json = VALUES(annotation_json)
@@ -773,6 +781,8 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
                         assessment_id,
                         rationale_model,
                         prompt_version,
+                        _normalize_cache_tumor_type(tumor_type),
+                        max_papers,
                         _to_utc_datetime(updated_at),
                         json.dumps(annotation.model_dump()),
                     ),
@@ -785,6 +795,8 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
         assessment_id: str,
         rationale_model: str,
         prompt_version: str,
+        tumor_type: str,
+        max_papers: int,
     ) -> Optional[Dict[str, Any]]:
         """Cached assessment-mode annotation for exactly this key, or None."""
         async with self._pool.acquire() as conn:
@@ -794,9 +806,16 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
                     SELECT annotation_json, updated_at
                     FROM assessment_gene_annotations
                     WHERE gene = %s AND assessment_id = %s AND rationale_model = %s
-                      AND prompt_version = %s
+                      AND prompt_version = %s AND tumor_type = %s AND max_papers = %s
                     """,
-                    (gene, assessment_id, rationale_model, prompt_version),
+                    (
+                        gene,
+                        assessment_id,
+                        rationale_model,
+                        prompt_version,
+                        _normalize_cache_tumor_type(tumor_type),
+                        max_papers,
+                    ),
                 )
                 row = await cursor.fetchone()
         if row is None:
