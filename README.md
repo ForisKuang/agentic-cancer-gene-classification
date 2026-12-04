@@ -1149,6 +1149,10 @@ Pieces:
   upgraded in place (columns added, and the index added or rebuilt if its
   columns differ) the first time the importer or sync job runs, while holding
   the same MySQL named lock as a load, so the upgrade never overlaps a load.
+  `ALTER TABLE` and the publishing `RENAME TABLE` also need MySQL metadata
+  locks on the table: a long-running reader transaction on `gene_assessments`
+  delays a migration or a swap, and new readers then queue behind the waiting
+  ALTER/RENAME until it gets through. Keep reader transactions short.
 - An export is **all-or-nothing**: if any gene cannot be converted (bad JSON,
   missing or unknown headline, a record the format rejects, a gene missing on
   either side of triage.tsv, two different records for one gene), nothing is

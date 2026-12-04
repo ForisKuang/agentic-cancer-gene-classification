@@ -1120,3 +1120,50 @@ def test_store_is_closed_and_temp_removed_even_if_closing_the_file_fails(
     with pytest.raises(OSError, match="synthetic close failure"):
         oi.main(["--tarball", str(tarball), "--load-mysql", "--out", str(out_dir / "r.jsonl")])
     assert closed == [True] and list(out_dir.iterdir()) == []
+
+
+def test_staging_failure_then_close_failure_still_cleans_up(tarball, tmp_path, monkeypatch):
+    """Staging fails while the temp file is still open; the cleanup close then
+    fails too. The staging error wins, the temp file is removed and the store
+    is closed."""
+    from src.pipeline import assessment_store
+
+    closed, handles = [], []
+
+    class StagingFails(_FakeLoadStore):
+        async def load_export(self, info, records):
+            next(iter(records))  # one record staged, the file still open
+            raise RuntimeError("synthetic staging failure")
+
+        async def close(self):
+            closed.append(True)
+
+    real_temp = oi._temp_beside
+
+    def temp_with_bad_close(out):
+        handle, tmp = real_temp(out)
+        real_close = handle.close
+
+        def bad_close():
+            real_close()
+            raise OSError("synthetic close failure")
+
+        handle.close = bad_close
+        handles.append(handle)
+        return handle, tmp
+
+    monkeypatch.setattr(assessment_store, "AssessmentStore", StagingFails)
+    monkeypatch.setattr(oi, "_temp_beside", temp_with_bad_close)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with pytest.raises(RuntimeError, match="synthetic staging failure"):
+        oi.main(["--tarball", str(tarball), "--load-mysql", "--out", str(out_dir / "r.jsonl")])
+    assert handles and handles[0].closed  # the finally block tried (and failed) to close it
+    assert closed == [True] and list(out_dir.iterdir()) == []
+
+
+def test_extreme_exponent_is_an_invalid_score_not_a_crash():
+    with pytest.raises(oi.GeneReconcileError) as excinfo:
+        oi.gene_scores("SYNTHOT2", {"c": "1e999999999999999999999"}, {"central_score": "c"})
+    error = excinfo.value
+    assert error.reason == "invalid_score" and error.gene == "SYNTHOT2" and "c=" in str(error)

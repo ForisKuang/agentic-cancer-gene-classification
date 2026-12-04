@@ -921,7 +921,12 @@ def _parse_score(gene: str, column: str, raw: str) -> Optional[float]:
         return None
     if not _SCORE_LITERAL_RE.fullmatch(text):
         raise GeneReconcileError(gene, "invalid_score", f"{column}={raw!r} is not a number")
-    value = decimal.Decimal(text)
+    try:
+        value = decimal.Decimal(text)
+    except decimal.InvalidOperation:  # e.g. an exponent beyond Decimal's limits
+        raise GeneReconcileError(
+            gene, "invalid_score", f"{column}={raw!r} is not a representable number"
+        ) from None
     if not (value.is_finite() and 0 <= value <= 1):
         raise GeneReconcileError(gene, "invalid_score", f"{column}={raw!r} is outside [0, 1]")
     return float(value) + 0.0  # + 0.0 turns -0 into 0.0
@@ -1166,9 +1171,12 @@ async def _load_mysql(path: Path, info: ExportInfo, out: Optional[Path], stats: 
             for record, scores in iter_scored_assessments(path, info, stats):
                 handle.write(record.model_dump_json() + "\n")
                 yield record, scores
-            # Make the file durable BEFORE the last record is handed over: a
-            # write / flush / fsync / close error raises inside load_export's
-            # staging, so nothing is published.
+            # Runs when the store drains the iterator, i.e. on the next() call
+            # after the final yield. Invariant: load_export's staging always
+            # drains the iterator completely BEFORE it publishes (it must count
+            # every record and refuse an empty export), so a write / flush /
+            # fsync / close error here raises inside staging and nothing is
+            # published.
             handle.flush()
             os.fsync(handle.fileno())
             handle.close()
