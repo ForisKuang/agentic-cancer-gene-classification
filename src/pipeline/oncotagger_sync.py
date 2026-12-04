@@ -5,11 +5,17 @@
 Does nothing unless ONCOTAGGER_SYNC_ENABLED=true. Meant to run as a scheduled
 job (docs/k8s/oncotagger-sync-cronjob.yaml).
 
-1. List ONCOTAGGER_EXPORT_DIR (Files API) for ``oncotagger_outputs_<YYYYMMDD>.tar.gz``.
-2. Pick the newest export that is not already ``done`` in assessment_imports,
-   and only if it is newer than every export already loaded: exports are never
-   overwritten, so an older, never-loaded export must not replace a newer one
-   that is live. Nothing newer -> exit 0, nothing changed.
+What "newest not yet loaded" means: the live snapshot only moves forward.
+
+1. Reconcile the ledger (a load that died after publishing is recorded ``done``).
+2. List ONCOTAGGER_EXPORT_DIR (Files API) for ``oncotagger_outputs_<YYYYMMDD>.tar.gz``
+   and take the NEWEST one. If it is already ``done`` in assessment_imports, do
+   nothing (exit 0). Otherwise load it. Older exports in the directory are
+   never loaded, even if they never were.
+   The newer-than-live rule is enforced again at publish time, under the load's
+   MySQL named lock (AssessmentStore.load_export): a slow sync of an older
+   export that finishes after a faster sync of a newer one is refused and
+   recorded as ``superseded``, so it can never replace the newer snapshot.
 3. Stream the download into a temp file (ONCOTAGGER_SPOOL_DIR), computing its
    SHA-256 on the way. Spooling is required because the converter reads the
    archive twice (the class TSVs may come after the 43k gene records; see
@@ -28,7 +34,6 @@ import argparse
 import asyncio
 import json
 import logging
-import re
 import sys
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional
@@ -44,8 +49,6 @@ from src.pipeline.oncotagger_import import (
 )
 
 logger = logging.getLogger(__name__)
-
-_EXPORT_ID_RE = re.compile(r"^oncotagger_outputs_(?P<date>[0-9]{8})$")
 
 
 @dataclass(frozen=True)
@@ -72,18 +75,18 @@ def list_exports(client: Any, directory: str) -> List[RemoteExport]:
 def choose_export(
     exports: Iterable[RemoteExport], done_ids: Iterable[str]
 ) -> Optional[RemoteExport]:
-    """The newest export not yet loaded that is newer than every loaded one."""
-    done = set(done_ids)
-    done_dates = [m.group("date") for m in map(_EXPORT_ID_RE.match, done) if m]
-    newest_done = max(done_dates, default="")
-    candidates = [e for e in exports if e.export_id not in done and e.date > newest_done]
-    return max(candidates, key=lambda e: e.date, default=None)
+    """The newest export in the directory, unless it is already loaded (then None)."""
+    newest = max(exports, key=lambda e: e.date, default=None)
+    if newest is None or newest.export_id in set(done_ids):
+        return None
+    return newest
 
 
 async def sync_once(
     client: Any, store: Any, *, directory: str, spool_dir: str = ""
 ) -> Dict[str, Any]:
     exports = list_exports(client, directory)
+    await store.reconcile()
     done = await store.done_export_ids()
     chosen = choose_export(exports, done)
     summary: Dict[str, Any] = {

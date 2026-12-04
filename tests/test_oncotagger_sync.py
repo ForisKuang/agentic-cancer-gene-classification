@@ -16,7 +16,7 @@ from databricks.sdk.service.files import DirectoryEntry, DownloadResponse
 
 from src.config import settings
 from src.pipeline import databricks_files, oncotagger_sync
-from src.pipeline.assessment_store import LoadResult
+from src.pipeline.assessment_store import AssessmentStore, LoadResult, StaleExportError
 from src.pipeline.oncotagger_sync import RemoteExport, choose_export, sync_once
 from tests.oncotagger_fixture import build_tarball
 from tests.test_assessment_store import store  # noqa: F401  (real-MySQL fixture)
@@ -55,6 +55,10 @@ class FakeStore:
     async def done_export_ids(self):
         return dict(self.done)
 
+    async def reconcile(self):
+        self.reconciled = getattr(self, "reconciled", 0) + 1
+        return []
+
     async def load_export(self, info, records):
         if self.done.get(info.export_id) == info.sha256:
             return LoadResult(info.export_id, "already_loaded", 0)
@@ -79,17 +83,17 @@ def _exports(*dates: str) -> list[RemoteExport]:
     return [RemoteExport(f"oncotagger_outputs_{d}.tar.gz", f"/x/{d}", d) for d in dates]
 
 
-def test_choose_export_picks_newest_unloaded():
+def test_choose_export_takes_the_newest_in_the_directory():
     assert choose_export(_exports("20261001", "20261101", "20261201"), []).date == "20261201"
     loaded = ["oncotagger_outputs_20261101"]
     assert choose_export(_exports("20261001", "20261101", "20261201"), loaded).date == "20261201"
 
 
-def test_choose_export_never_goes_back_to_an_older_export():
+def test_choose_export_does_nothing_when_the_newest_is_loaded():
     loaded = ["oncotagger_outputs_20261201"]
+    # 20261001 and 20261101 were never loaded, but they are older: never loaded now.
     assert choose_export(_exports("20261001", "20261101", "20261201"), loaded) is None
-    # Even if the newest loaded one has since been removed from the volume.
-    assert choose_export(_exports("20261001", "20261101"), loaded) is None
+    assert choose_export([], loaded) is None
 
 
 async def test_sync_downloads_and_loads_the_newest_unloaded_export(tmp_path):
@@ -103,6 +107,7 @@ async def test_sync_downloads_and_loads_the_newest_unloaded_export(tmp_path):
     fake = FakeStore(done={"oncotagger_outputs_20261001": "x" * 64})
     summary = await sync_once(client, fake, directory=EXPORT_DIR, spool_dir=str(tmp_path))
     assert summary["status"] == "loaded"
+    assert fake.reconciled == 1  # the ledger is reconciled before choosing
     assert client.files.downloads == [f"{EXPORT_DIR}/oncotagger_outputs_20261101.tar.gz"]
     ((info, records),) = fake.loaded
     assert info.export_id == "oncotagger_outputs_20261101"
@@ -179,26 +184,80 @@ def test_main_fails_cleanly_without_credentials(monkeypatch, caplog):
     assert "synthetic-secret-value" not in caplog.text
 
 
-def test_workspace_client_uses_oauth_m2m(monkeypatch):
+def test_workspace_client_uses_oauth_m2m_and_direct_files_api(monkeypatch):
     import databricks.sdk
+    import databricks.sdk.config
 
     captured = {}
-    monkeypatch.setattr(
-        databricks.sdk, "WorkspaceClient", lambda **kw: captured.update(kw) or "client"
-    )
+
+    def fake_config(**kwargs):
+        captured.update(kwargs)
+        return "config"
+
+    monkeypatch.setattr(databricks.sdk.config, "Config", fake_config)
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda *, config: ("client", config))
     monkeypatch.setattr(settings, "databricks_host", "https://synthetic.cloud.databricks.com")
     monkeypatch.setattr(settings, "databricks_client_id", "synthetic-id")
     monkeypatch.setattr(settings, "databricks_client_secret", "synthetic-secret")
-    assert databricks_files.workspace_client() == "client"
+    assert databricks_files.workspace_client() == ("client", "config")
     assert captured == {
         "host": "https://synthetic.cloud.databricks.com",
         "client_id": "synthetic-id",
         "client_secret": "synthetic-secret",
         "auth_type": "oauth-m2m",
+        # No presigned cloud-storage URLs: download via the workspace host only.
+        "disable_experimental_files_api_client": True,
     }
+
+
+def test_direct_download_flag_is_a_real_sdk_setting():
+    from databricks.sdk.config import Config
+    from databricks.sdk.mixins.files import FilesExt
+
+    names = {attr.name: attr for attr in Config.attributes()}
+    assert names["disable_experimental_files_api_client"].env == (
+        "DATABRICKS_DISABLE_EXPERIMENTAL_FILES_API_CLIENT"
+    )
+    import inspect
+
+    assert "disable_experimental_files_api_client" in inspect.getsource(FilesExt.download)
 
 
 def test_list_files_skips_directories():
     client = _client({"oncotagger_outputs_20261101.tar.gz": b"x"})
     files = databricks_files.list_files(client, EXPORT_DIR)
     assert [(f.name, f.size) for f in files] == [("oncotagger_outputs_20261101.tar.gz", 1)]
+
+
+async def test_slower_older_sync_cannot_publish_after_a_newer_one(store, tmp_path):  # noqa: F811
+    """Sync A picks 20261101 (then the newest); while it downloads, sync B
+    publishes 20261201. A's publish is refused under the lock and recorded."""
+    old = {"oncotagger_outputs_20261101.tar.gz": _tarball_bytes(tmp_path, "20261101")}
+    new = {"oncotagger_outputs_20261201.tar.gz": _tarball_bytes(tmp_path, "20261201")}
+    newer_sync_done = []
+
+    class SlowFiles(FakeFiles):
+        def download(self, file_path):
+            # The faster, newer sync runs to completion before A's download returns.
+            # (A separate thread and event loop, like a separate pod.)
+            import asyncio as _asyncio
+            import concurrent.futures
+
+            async def newer_sync():
+                other = await AssessmentStore.create(store.table[: -len("gene_assessments")])
+                try:
+                    return await sync_once(_client(new), other, directory=EXPORT_DIR)
+                finally:
+                    await other.close()
+
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                newer_sync_done.append(pool.submit(_asyncio.run, newer_sync()).result())
+            return super().download(file_path)
+
+    with pytest.raises(StaleExportError):
+        await sync_once(SimpleNamespace(files=SlowFiles(old)), store, directory=EXPORT_DIR)
+    assert newer_sync_done[0]["status"] == "loaded"
+    assert await store.live_export_ids("oncotagger") == ["oncotagger_outputs_20261201"]
+    stale = await store.get_import("oncotagger_outputs_20261101")
+    assert stale.status == "superseded"
+    assert set(await store.done_export_ids()) == {"oncotagger_outputs_20261201"}
