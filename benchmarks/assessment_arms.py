@@ -28,7 +28,7 @@ from separate runs with --assessment-arms.
 use assessment mode's core prompt, tool and output shape.
 
 Rejected before any pipeline call (validate_arms_request, then
-resolved_coverage), so no arm can be a mislabelled normal run or the wrong
+assessment_coverage), so no arm can be a mislabelled normal run or the wrong
 model family:
 - an export that does not load and validate (missing, corrupt, invalid
   records, mixed versions, duplicates) or has no usable record (with the
@@ -48,8 +48,13 @@ model family:
 run_benchmark.main also rejects --results, --results-csv and --route local
 with --assessment-file.
 
+Every arm is scored with the holdout-symbol -> resolved-symbol map from the
+same resolution, so a renamed gene is matched rather than scored as missing.
+
 After the run, every assessment arm must have used at least one assessment
-(assessed_genes > 0). Otherwise the report is marked invalid
+(assessed_genes > 0) and completed at least one model-written rationale
+(completed_rationales > 0; incomplete ones are counted per status, e.g.
+pmid_fetch_failed). Otherwise the report is marked invalid
 (report["valid"] is False, with report["invalid_reasons"]), the remaining
 arms are not run, and run_benchmark.main writes the report but prints no
 comparison and exits 1.
@@ -108,37 +113,57 @@ def load_export(assessment_file: Path):
     return index
 
 
-async def resolved_coverage(
-    assessment_file: Path, fusions: Sequence[str], holdout_genes: Sequence[str]
-) -> Dict[str, Any]:
-    """Which holdout genes the pipeline will actually assess, using its own resolver and lookup.
-
-    Raises ArmsPreflightError when resolution fails or no holdout gene would
-    be assessed.
-    """
+async def resolve_with_pipeline(fusions: Sequence[str]):
+    """The holdout fusions through the pipeline's own resolver (orchestrator.normalize_fusions)."""
     from src.pipeline import orchestrator
 
-    index = load_export(assessment_file)
     try:
-        gene_map = await orchestrator.normalize_fusions(list(fusions))
+        return await orchestrator.normalize_fusions(list(fusions))
     except Exception as exc:
         raise ArmsPreflightError(
-            "cannot resolve the holdout genes with the pipeline's resolver for the coverage check "
+            "cannot resolve the holdout genes with the pipeline's resolver "
             f"(needs HGNC/Ensembl/NCBI network access): {exc}"
         ) from exc
+
+
+def holdout_symbol_map(gene_map, holdout_genes: Sequence[str]) -> Dict[str, str]:
+    """Holdout symbol -> the symbol the pipeline annotates it under (only where they differ).
+
+    Scoring uses it in every arm, so a renamed gene is matched, not scored as missing.
+    """
+    by_name: Dict[str, str] = {}
+    for canonical, (resolved, _inputs) in gene_map.items():
+        for name in (resolved.input_symbol, canonical):
+            if name:
+                by_name.setdefault(name.upper(), canonical)
+    return {
+        gene: by_name[gene.upper()]
+        for gene in holdout_genes
+        if gene.upper() in by_name and by_name[gene.upper()] != gene
+    }
+
+
+def assessment_coverage(index, gene_map, holdout_genes: Sequence[str]) -> Dict[str, Any]:
+    """Which holdout genes the pipeline will actually assess, using its runtime lookup.
+
+    AssessmentIndex.lookup is what run_pipeline calls: HGNC ID first, then
+    canonical symbol, refusing an HGNC conflict. Raises ArmsPreflightError
+    when no holdout gene would be assessed.
+    """
     holdout = {gene.upper() for gene in holdout_genes}
     assessed, unresolved = [], []
     for canonical, (resolved, _inputs) in gene_map.items():
         if not resolved.resolved or resolved.unresolvable:
             unresolved.append(canonical)
             continue
-        if index.lookup(resolved) is None:
+        record = index.lookup(resolved)
+        if record is None:
             continue
         names = {canonical.upper(), resolved.input_symbol.upper(), (resolved.canonical_symbol or "").upper()}
         assessed.append({
             "gene": canonical,
             "hgnc_id": resolved.hgnc_id,
-            "assessment_id": index.lookup(resolved).assessment_id,
+            "assessment_id": record.assessment_id,
             "holdout_gene": bool(names & holdout),
         })
     coverage = {
@@ -272,10 +297,19 @@ def latency_summary(pipeline_result: Dict, wall_clock_ms: float) -> Dict[str, An
 
 
 def assessment_summary(pipeline_result: Dict) -> Dict[str, Any]:
+    """assessed_genes: annotations carrying an external verdict. completed_rationales: those whose
+    rationale the model actually wrote (rationale_status "complete"); the rest by status."""
     annotations = pipeline_result.get("annotations", [])
     assessed = [a for a in annotations if a.get("external_assessment")]
+    statuses = [a["external_assessment"].get("rationale_status") or "unknown" for a in assessed]
+    incomplete: Dict[str, int] = {}
+    for status in statuses:
+        if status != "complete":
+            incomplete[status] = incomplete.get(status, 0) + 1
     return {
         "assessed_genes": len(assessed),
+        "completed_rationales": statuses.count("complete"),
+        "incomplete_rationales": dict(sorted(incomplete.items())),
         "disagreements": sorted(
             a["gene"] for a in assessed if a["external_assessment"].get("disagreement")
         ),
@@ -286,6 +320,24 @@ def assessment_summary(pipeline_result: Dict) -> Dict[str, Any]:
             else None
         ),
     }
+
+
+def _invalid_arm_reason(arm: str, summary: Dict[str, Any]) -> Optional[str]:
+    """Why an assessment arm cannot stand for its model in the comparison (None: it can)."""
+    if arm == "normal":
+        return None
+    if summary["assessed_genes"] == 0:
+        return (
+            f"arm {arm} used no assessment (assessed_genes = 0): it was a normal-pipeline run, so "
+            "the comparison is not valid"
+        )
+    if summary["completed_rationales"] == 0:
+        return (
+            f"arm {arm} completed no rationale ({summary['assessed_genes']} assessed, incomplete: "
+            f"{summary['incomplete_rationales']}): its model never wrote a used rationale, so the "
+            "model comparison is not valid"
+        )
+    return None
 
 
 async def run_assessment_arms(
@@ -314,15 +366,19 @@ async def run_assessment_arms(
     )
     effective = preflight.effective
     fusions = _get_fusions_from_holdout(holdout)
+    # One resolution, shared by the coverage check and by scoring in every arm.
+    gene_map = await resolve_with_pipeline(fusions)
+    symbol_map = holdout_symbol_map(gene_map, holdout_gene_symbols(holdout))
     coverage = None
     if preflight.export is not None:
-        coverage = await resolved_coverage(assessment_file, fusions, holdout_gene_symbols(holdout))
+        coverage = assessment_coverage(load_export(assessment_file), gene_map, holdout_gene_symbols(holdout))
     report: Dict[str, Any] = {
         "holdout_path": str(holdout_path),
         "assessment_file": str(assessment_file),
         "n_genes": len(holdout),
         "mode": mode,
         "assessment_coverage": coverage,
+        "holdout_symbol_map": symbol_map,
         "valid": True,
         "invalid_reasons": [],
         "arms": {},
@@ -337,7 +393,9 @@ async def run_assessment_arms(
             start = perf_counter()
             pipeline_result = await _run_pipeline(fusions, local_backend=local_backend, mode=mode)
             wall_clock_ms = (perf_counter() - start) * 1000
-            metrics, per_gene, judge = score_pipeline_result(holdout, pipeline_result, no_judge=no_judge)
+            metrics, per_gene, judge = score_pipeline_result(
+                holdout, pipeline_result, no_judge=no_judge, symbol_map=symbol_map
+            )
         report["arms"][arm] = {
             "settings": {k: v for k, v in values.items() if k != "assessment_mode_file"},
             "effective_rationale_model": effective[arm],
@@ -349,13 +407,11 @@ async def run_assessment_arms(
             "warnings": pipeline_result.get("warnings", []),
             "pipeline_result": pipeline_result,
         }
-        if arm != "normal" and report["arms"][arm]["assessment"]["assessed_genes"] == 0:
+        reason = _invalid_arm_reason(arm, report["arms"][arm]["assessment"])
+        if reason:
             report["valid"] = False
-            report["invalid_reasons"].append(
-                f"arm {arm} used no assessment (assessed_genes = 0): it was a normal-pipeline run, so "
-                "the comparison is not valid"
-            )
-            logger.error("Assessment benchmark invalid: %s", report["invalid_reasons"][-1])
+            report["invalid_reasons"].append(reason)
+            logger.error("Assessment benchmark invalid: %s", reason)
     return report
 
 
@@ -378,11 +434,13 @@ def print_arms_report(report: Dict[str, Any]) -> None:
         ("citation F1", lambda a: _fmt(a["categorical_metrics"]["citations"]["f1"])),
         ("judge mean (0-4)", lambda a: _fmt((a["judge_aggregate"] or {}).get("mean_score"), ".2f")),
         ("assessed genes", lambda a: str(a["assessment"]["assessed_genes"])),
+        ("completed rationales", lambda a: str(a["assessment"]["completed_rationales"])),
+        ("incomplete rationales", lambda a: str(sum(a["assessment"]["incomplete_rationales"].values()))),
         ("disagreements", lambda a: str(len(a["assessment"]["disagreements"]))),
     ]
     width = max(18, *(len(n) for n in names))
     print(f"\n{'=' * 70}\n  Assessment-mode benchmark ({report['n_genes']} holdout genes)\n{'=' * 70}")
-    print(f"  {'':<20}" + "".join(f"{n:>{width}}" for n in names))
+    print(f"  {'':<22}" + "".join(f"{n:>{width}}" for n in names))
     for label, getter in rows:
-        print(f"  {label:<20}" + "".join(f"{getter(arms[n]):>{width}}" for n in names))
+        print(f"  {label:<22}" + "".join(f"{getter(arms[n]):>{width}}" for n in names))
     print()

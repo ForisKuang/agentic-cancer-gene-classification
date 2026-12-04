@@ -72,14 +72,17 @@ def resolver(monkeypatch):
     return table
 
 
-def _assessed_pipeline(seen=None):
-    """Fake pipeline: assessment arms return one assessed gene."""
+def _assessed_pipeline(seen=None, gene="SYNTHGENE1", status="complete"):
+    """Fake pipeline: one annotation under ``gene``; assessment arms attach an external verdict
+    whose rationale ended with ``status``."""
     async def fake_run_pipeline(fusions, local_backend=None, mode="full"):
         if seen is not None:
             seen.append((settings.assessment_mode_enabled, mode))
-        annotation = {"gene": "SYNTHGENE1", "cancer_associated": True, "citations": []}
+        annotation = {"gene": gene, "cancer_associated": True, "citations": ["90000001"]}
         if settings.assessment_mode_enabled:
-            annotation["external_assessment"] = {"disagreement": False, "dropped_pmids": []}
+            annotation["external_assessment"] = {
+                "disagreement": False, "dropped_pmids": [], "rationale_status": status,
+            }
         return {"annotations": [annotation], "warnings": []}
 
     return fake_run_pipeline
@@ -96,7 +99,8 @@ async def test_runs_three_arms_with_their_settings_and_restores_them(monkeypatch
     async def fake_run_pipeline(fusions, local_backend=None, mode="full"):
         seen.append((settings.assessment_mode_enabled, settings.assessment_mode_rationale_model,
                      settings.assessment_mode_file))
-        external = {"disagreement": True, "dropped_pmids": [{"pmid": "1", "reason": "retracted"}]}
+        external = {"disagreement": True, "dropped_pmids": [{"pmid": "1", "reason": "retracted"}],
+                    "rationale_status": "complete"}
         annotation = {"gene": "SYNTHGENE1", "cancer_associated": True, "citations": ["90000001"],
                       "timings_ms": {"total": 1500.0, "assessment_rationale": 900.0}}
         if settings.assessment_mode_enabled:
@@ -123,7 +127,8 @@ async def test_runs_three_arms_with_their_settings_and_restores_them(monkeypatch
     assert report["valid"] is True and report["invalid_reasons"] == []
     normal, haiku = report["arms"]["normal"], report["arms"]["assessment-haiku"]
     assert normal["assessment"]["assessed_genes"] == 0
-    assert haiku["assessment"] == {"assessed_genes": 1, "disagreements": ["SYNTHGENE1"],
+    assert haiku["assessment"] == {"assessed_genes": 1, "completed_rationales": 1,
+                                   "incomplete_rationales": {}, "disagreements": ["SYNTHGENE1"],
                                    "dropped_pmids": 1, "mean_verified_citations": 1.0}
     assert haiku["latency"]["per_gene_total_ms"]["mean"] == 1500.0
     assert haiku["latency"]["per_gene_llm_ms_mean"] == 900.0
@@ -365,10 +370,20 @@ async def test_alias_only_overlap_is_rejected(monkeypatch, tmp_path, resolver):
 async def test_renamed_gene_matching_by_hgnc_id_is_covered(monkeypatch, tmp_path, resolver):
     """Holdout uses an old symbol; the resolver maps it to the export's HGNC ID under a new symbol."""
     resolver["OLDNAME"] = ("NEWNAME", "HGNC:999001")  # the fixture's SYNTHGENE1 ID
-    monkeypatch.setattr(run_benchmark, "_run_pipeline", _assessed_pipeline())
-    report = await assessment_arms.run_assessment_arms(
-        holdout_path=_holdout(tmp_path, "OLDNAME"), assessment_file=FIXTURE
-    )
+    # The pipeline annotates the gene under its resolved symbol in every arm.
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _assessed_pipeline(gene="NEWNAME"))
+    holdout = tmp_path / "holdout.jsonl"
+    holdout.write_text('{"gene": "OLDNAME", "fusions": ["OLDNAME"], "cancer_associated": true, '
+                       '"citations": ["90000001"]}\n')
+    report = await assessment_arms.run_assessment_arms(holdout_path=holdout, assessment_file=FIXTURE)
+    assert report["holdout_symbol_map"] == {"OLDNAME": "NEWNAME"}
+    for arm in assessment_arms.ARMS:  # scored as found, not missing, in all three arms
+        row = report["arms"][arm]["per_gene_report"][0]
+        assert row["gene"] == "OLDNAME"
+        assert row["pred_cancer_associated"] is True and row["citation_tp"] == ["90000001"]
+        metrics = report["arms"][arm]["categorical_metrics"]
+        assert metrics["cancer_associated"]["accuracy"] == 1.0
+        assert metrics["citations"]["f1"] == 1.0
     coverage = report["assessment_coverage"]
     assert coverage["assessed_holdout_genes"] == 1
     assert coverage["assessed_genes"] == [{"gene": "NEWNAME", "hgnc_id": "HGNC:999001",
@@ -461,3 +476,53 @@ def test_cli_turns_a_coverage_failure_into_a_usage_error(monkeypatch, capsys, tm
         run_benchmark.main()
     assert exc.value.code == 2
     assert "would assess none of the 1 holdout genes" in capsys.readouterr().err
+
+
+async def test_arm_with_only_incomplete_rationales_invalidates_the_model_comparison(monkeypatch, tmp_path):
+    """Every gene keeps the external verdict, but no rationale was written (all fetches failed)."""
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _assessed_pipeline(status="pmid_fetch_failed"))
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, "SYNTHGENE1"), assessment_file=FIXTURE
+    )
+    haiku = report["arms"]["assessment-haiku"]["assessment"]
+    assert (haiku["assessed_genes"], haiku["completed_rationales"]) == (1, 0)
+    assert haiku["incomplete_rationales"] == {"pmid_fetch_failed": 1}
+    assert report["valid"] is False
+    assert report["invalid_reasons"] == [
+        "arm assessment-haiku completed no rationale (1 assessed, incomplete: {'pmid_fetch_failed': 1}): "
+        "its model never wrote a used rationale, so the model comparison is not valid"
+    ]
+    assert report["arms"]["assessment-opus"] == {"skipped": "comparison already invalid"}
+
+
+def test_cli_exits_nonzero_when_an_arm_completed_no_rationale(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _assessed_pipeline(status="rationale_failed"))
+    monkeypatch.setattr(sys, "argv", [
+        "run_benchmark", "--assessment-file", str(FIXTURE), "--holdout", str(_holdout(tmp_path, "SYNTHGENE1")),
+        "--no-judge",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        run_benchmark.main()
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "completed no rationale" in captured.err
+    assert "Assessment-mode benchmark" not in captured.out
+
+
+async def test_partly_incomplete_arm_stays_valid_and_reports_counts(monkeypatch, tmp_path):
+    async def pipeline(fusions, local_backend=None, mode="full"):
+        annotations = [{"gene": g, "cancer_associated": True, "citations": []} for g in ("SYNTHGENE1", "SYNTHGENE2")]
+        if settings.assessment_mode_enabled:
+            annotations[0]["external_assessment"] = {"rationale_status": "complete"}
+            annotations[1]["external_assessment"] = {"rationale_status": "rationale_invalid"}
+        return {"annotations": annotations, "warnings": []}
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, "SYNTHGENE1", "SYNTHGENE2"), assessment_file=FIXTURE
+    )
+    assert report["valid"] is True
+    summary = report["arms"]["assessment-opus"]["assessment"]
+    assert (summary["assessed_genes"], summary["completed_rationales"]) == (2, 1)
+    assert summary["incomplete_rationales"] == {"rationale_invalid": 1}
+    assessment_arms.print_arms_report(report)

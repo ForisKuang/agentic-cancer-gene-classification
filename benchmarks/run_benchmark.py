@@ -123,11 +123,14 @@ async def _run_pipeline_via_local_route(
 def _align_predictions(
     holdout: List[Dict],
     pipeline_result: Dict,
+    symbol_map: Optional[Dict[str, str]] = None,
 ) -> tuple[List[Dict], List[Dict]]:
     """
     Align pipeline output to holdout by gene symbol.
     Returns (aligned_predictions, aligned_ground_truth).
     Genes in the holdout but missing from pipeline output get an empty prediction.
+    symbol_map (holdout symbol -> symbol the pipeline resolved it to) lets a
+    renamed gene, annotated under its current symbol, match its holdout row.
     """
     pred_by_gene: Dict[str, Dict] = {
         a["gene"]: a for a in pipeline_result.get("annotations", [])
@@ -137,7 +140,8 @@ def _align_predictions(
     aligned_gold = []
     for gt in holdout:
         gene = gt["gene"]
-        pred = pred_by_gene.get(gene, {"gene": gene, "citations": []})
+        resolved = (symbol_map or {}).get(gene, gene)
+        pred = pred_by_gene.get(resolved) or pred_by_gene.get(gene) or {"gene": gene, "citations": []}
         aligned_pred.append(pred)
         aligned_gold.append(gt)
 
@@ -244,10 +248,11 @@ def score_pipeline_result(
     pipeline_result: Dict,
     *,
     no_judge: bool,
+    symbol_map: Optional[Dict[str, str]] = None,
 ) -> tuple[Dict, List[Dict], Optional[Dict]]:
     """(categorical metrics, per-gene report, judge results or None) for one pipeline result."""
     # --- Align ---
-    aligned_pred, aligned_gold = _align_predictions(holdout, pipeline_result)
+    aligned_pred, aligned_gold = _align_predictions(holdout, pipeline_result, symbol_map)
 
     # --- Categorical metrics ---
     from benchmarks.metrics import compute_categorical_metrics
