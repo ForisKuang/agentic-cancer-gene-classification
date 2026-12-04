@@ -245,7 +245,8 @@ For a gene that has a usable record, in either annotation mode:
      - A **plural** list in free prose (`PMIDs` followed by every number joined by separators) is
        **never edited**, because where it ends is ambiguous ("Across PMIDs 1234567 and 2222222, 30
        patients responded."). If any number in it is a *known-unverified* PMID (a supplied PMID that
-       was dropped, or one the model cited that the checker rejected), the output is a
+       was dropped, or one the model cited, in this or the earlier attempt, that the checker
+       rejected, unless the current attempt's checker verifies it), the output is a
        citation-format violation: the model is retried **once** with a short correction asking for
        `[PMID:n]`. If the retry still violates, the result is incomplete with `rationale_status`
        `citation_format_violation` (see 6). A list of only verified or unknown numbers is left as
