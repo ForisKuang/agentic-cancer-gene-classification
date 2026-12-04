@@ -1111,14 +1111,23 @@ Pieces:
   versions, blinding mode, literature cutoff, produced-at) is written as
   `"unknown"`, never guessed.
 - `src/pipeline/assessment_store.py`: MySQL tables `gene_assessments` and
-  `assessment_imports`. An export loads into a staging table and is swapped in
-  with one atomic `RENAME TABLE`, so readers never see a partial export.
-  Re-loading an export that is already loaded (same export ID and SHA-256) does
-  nothing. A failed load leaves the previous data in place and records the error.
-  Only the importer and the sync job create these tables.
+  `assessment_imports` (the ledger). An export loads into a staging table and
+  is swapped in with one atomic `RENAME TABLE`, so readers never see a partial
+  export. `gene_assessments.final_class` holds the exact triage.tsv headline
+  (`Ia` … `IV`); each row's `export_id` is the publication marker. Every load
+  first reconciles the ledger against that marker, so a load that died after
+  the swap is recorded `done`, never `failed`. Re-loading an export that is
+  already loaded (same export ID and SHA-256) does nothing. A failed load leaves
+  the previous data in place and records the error. Only the importer and the
+  sync job create these tables.
+- An export is **all-or-nothing**: if any gene cannot be converted (bad JSON,
+  missing or unknown headline, a record the format rejects, a gene missing on
+  either side of triage.tsv, two different records for one gene), nothing is
+  written or loaded and the error names the gene. Only byte-identical duplicate
+  records are tolerated.
 - `src/pipeline/oncotagger_sync.py`: the scheduled job. It lists the exports in
-  the Databricks volume, picks the newest one that is newer than every loaded
-  export, streams it in through the Databricks Files API and loads it.
+  the Databricks volume and streams in the newest one through the Databricks
+  Files API, unless it is already loaded.
 
 ### Setup
 
@@ -1166,8 +1175,9 @@ python -m src.pipeline.oncotagger_import \
 ```
 
 `--export-date YYYYMMDD` is needed only if the file was renamed. Each run prints a
-summary: records written, genes skipped and why, retracted PMIDs dropped, and
-records whose class disagreed with the headline.
+summary: records written, exact duplicates skipped, retracted PMIDs dropped, and
+records whose class disagreed with the headline. A manual `--load-mysql` of an
+export older than the live one is refused (see below).
 
 ### Sync job
 
@@ -1176,8 +1186,21 @@ ONCOTAGGER_SYNC_ENABLED=true DATABRICKS_HOST=... DATABRICKS_CLIENT_ID=... \
 DATABRICKS_CLIENT_SECRET=... python -m src.pipeline.oncotagger_sync
 ```
 
+**"Newest not yet loaded"** means: the live snapshot only moves forward. The job
+takes the newest `oncotagger_outputs_<YYYYMMDD>.tar.gz` in the directory; if it is
+already `done` in `assessment_imports`, it does nothing; otherwise it loads it.
+Older exports are never loaded, even ones that never were. The rule is checked
+again at publish time, under the load's MySQL named lock: if a newer export
+became live in the meantime (a faster run of the job), the older one is refused
+and recorded as `superseded`.
+
+Downloads go straight to the workspace Files API on `DATABRICKS_HOST`
+(`disable_experimental_files_api_client`), not through presigned cloud-storage
+URLs, so the workspace IP access list is the only egress rule the job needs.
+
 It exits 0 when it loaded an export or when nothing is new, and exits 1 on
-failure (also recorded in `assessment_imports.error`). A draft Kubernetes
+failure (also recorded in `assessment_imports.error`). Ledger statuses:
+`running`, `done`, `failed`, `superseded`. A draft Kubernetes
 CronJob is in
 [docs/k8s/oncotagger-sync-cronjob.yaml](docs/k8s/oncotagger-sync-cronjob.yaml).
 All of its values are placeholders.
@@ -1189,11 +1212,21 @@ All of its values are placeholders.
    `READ VOLUME` on `cdsi_prod.oncotagger.files`. It needs no SQL warehouse or
    cluster access, because only the Files API is used.
 2. The **oncokb-research EKS cluster's NAT egress IPs** added to the Databricks
-   workspace **IP access list**.
+   workspace **IP access list**. Egress to the workspace host is enough: the
+   job does not use presigned cloud-storage URLs.
 3. The service principal's **client ID and secret stored in AWS Secrets
    Manager** and exposed to the pod, for example synced into the Kubernetes
    Secret that the CronJob reads as `DATABRICKS_CLIENT_ID` /
    `DATABRICKS_CLIENT_SECRET`.
+4. A **MySQL account** for the job on the ACGC database with `SELECT`, `INSERT`,
+   `UPDATE`, `CREATE`, `DROP` and `ALTER` on `gene_assessments`,
+   `gene_assessments_staging`, `gene_assessments_old` and `assessment_imports`
+   (with `ASSESSMENT_DB_TABLE_PREFIX`, the prefixed names). `RENAME TABLE` has no
+   privilege of its own: it needs `ALTER` and `DROP` on the table being renamed
+   and `CREATE` and `INSERT` on the new name. `CREATE TABLE … LIKE` and the copy
+   of other producers' rows need `SELECT` on `gene_assessments`. `GET_LOCK` needs
+   no privilege. The annotation service only needs `SELECT` on
+   `gene_assessments` (with `ASSESSMENT_MODE_SOURCE=mysql`).
 
 ## Benchmark
 
