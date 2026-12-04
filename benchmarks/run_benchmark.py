@@ -337,12 +337,22 @@ def assessment_cli_errors(args: argparse.Namespace) -> List[str]:
                       "is in the --output report)")
     if args.route != "direct":
         errors.append("--route local is not supported with --assessment-file")
-    from benchmarks.assessment_arms import ARMS, validate_arms_request
+    from benchmarks.assessment_arms import ARMS, holdout_gene_symbols, validate_arms_request
 
     arms = tuple(args.assessment_arms.split(",")) if args.assessment_arms else tuple(ARMS)
     try:
+        holdout = load_holdout(args.holdout)
+    except (OSError, ValueError) as exc:
+        return errors + [f"cannot read holdout {args.holdout}: {exc}"]
+    if args.max_genes is not None:
+        holdout = holdout[: args.max_genes]
+    try:
         validate_arms_request(
-            arms=arms, assessment_file=args.assessment_file, local_backend=args.local, mode=args.mode
+            arms=arms,
+            assessment_file=args.assessment_file,
+            local_backend=args.local,
+            mode=args.mode,
+            holdout_genes=holdout_gene_symbols(holdout),
         )
     except ValueError as exc:
         errors.append(str(exc))
