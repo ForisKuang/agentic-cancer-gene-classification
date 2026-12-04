@@ -1321,3 +1321,87 @@ async def test_citation_format_retry_that_succeeds_is_complete(efetch_calls, llm
     assert annotation.cancer_association_rationale == "It recurs [PMID:90000011]."
     assert annotation.error is None and annotation.citations == ["90000011"]
     assert len(llm.calls) == 2
+
+
+# --- the retry remembers PMIDs earlier attempts had rejected (review round 6) ---
+
+_INVENTED = "77777777"  # never supplied, so never fetched: the checker rejects it
+
+
+async def test_retry_that_only_drops_a_rejected_pmid_from_citations_is_still_a_violation(efetch_calls, llm):
+    prose = f"Across PMIDs 90000011 and {_INVENTED}, 30 patients responded."
+    llm.responses = [
+        {**_GOOD, "citations": ["90000011", _INVENTED], "cancer_association_rationale": prose},
+    ]
+    # The retry stops citing it in structured citations but keeps it in the prose list.
+    llm.response = {**_GOOD, "citations": ["90000011"], "cancer_association_rationale": prose}
+    store = FakeStore()
+    annotation = await _annotate_synthgene2()
+    ext = _ext(annotation)
+    assert (ext.rationale_status, ext.rationale_attempts) == ("citation_format_violation", 2)
+    assert _INVENTED in annotation.error or _INVENTED in annotation.cancer_association_rationale
+    assert annotation.cache_status == "bypassed" and annotation.error
+    await assessment_mode.save_assessment_annotation(
+        store, annotation, _assessment("SYNTHGENE2"), None, datetime.now(timezone.utc)
+    )
+    assert store.assessment_saved == []  # no cache write
+
+
+async def test_final_attempt_scrubs_groups_and_singular_mentions_of_earlier_rejections(efetch_calls, llm):
+    llm.responses = [
+        {**_GOOD, "citations": ["90000011", _INVENTED],
+         "cancer_association_rationale": f"Across PMIDs 90000011 and {_INVENTED}, it recurs."},
+    ]
+    llm.response = {**_GOOD, "citations": ["90000011"],
+                    "cancer_association_rationale": f"It recurs [PMID:90000011, PMID:{_INVENTED}] "
+                                                    f"and again (see PMID {_INVENTED})."}
+    annotation = await _annotate_synthgene2()
+    ext = _ext(annotation)
+    assert (ext.rationale_status, ext.rationale_attempts) == ("complete", 2)
+    assert annotation.cancer_association_rationale == "It recurs [PMID:90000011] and again (see)."
+    assert ext.removed_inline_pmids == [_INVENTED] and _INVENTED not in annotation.citations
+
+
+async def test_pmid_rejected_earlier_but_verified_by_the_current_attempt_is_allowed(
+    efetch_calls, llm, monkeypatch
+):
+    """Accumulated rejections never override what the current checker run verifies."""
+    real_check = assessment_mode._postprocess_synthesis_output
+    runs = []
+
+    def flaky_check(**kwargs):
+        runs.append(1)
+        out = real_check(**kwargs)
+        if len(runs) == 1:  # the first run rejects 90000012
+            out["citations"] = [c for c in out["citations"] if c != "90000012"]
+        return out
+
+    monkeypatch.setattr(assessment_mode, "_postprocess_synthesis_output", flaky_check)
+    prose = "Across PMIDs 90000011 and 90000012, 30 patients responded."
+    llm.response = {**_GOOD, "citations": ["90000011", "90000012"], "cancer_association_rationale": prose}
+    annotation = await _annotate_synthgene2()
+    ext = _ext(annotation)
+    assert (ext.rationale_status, ext.rationale_attempts) == ("complete", 2)
+    assert annotation.citations == ["90000011", "90000012"]
+    assert annotation.cancer_association_rationale == prose
+
+
+async def test_failed_second_call_still_counts_both_calls_llm_time(efetch_calls, monkeypatch):
+    import asyncio
+
+    calls = []
+
+    async def first_violates_then_raises(**kwargs):
+        calls.append(kwargs)
+        await asyncio.sleep(0.03)
+        if len(calls) == 1:
+            return {**_GOOD, "citations": ["90000011", _INVENTED],
+                    "cancer_association_rationale": f"Across PMIDs 90000011 and {_INVENTED}, it recurs."}
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(llm_client, "complete_with_tool", first_violates_then_raises)
+    monkeypatch.setattr(llm_client.settings, "anthropic_sdk_provider", "anthropic")
+    annotation = await _annotate_synthgene2()
+    ext = _ext(annotation)
+    assert (ext.rationale_status, ext.rationale_attempts) == ("rationale_failed", 2)
+    assert annotation.timings_ms["assessment_rationale"] >= 55  # both ~30 ms calls, incl. the failed one

@@ -536,7 +536,7 @@ def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
             out = re.sub(rf"{o}\s*[,;]\s*", open_, out)
             out = re.sub(rf"\s*[,;]\s*{c}", close, out)
         out = re.sub(r"[ \t]{2,}", " ", out)
-        out = re.sub(r"[ \t]+([.,;:])", r"\1", out).strip()
+        out = re.sub(r"[ \t]+([.,;:)\]])", r"\1", out).strip()
         out = re.sub(r"(^|[.!?]\s+)[,;:]\s*", r"\1", out)  # separator left at a sentence start
     return out, list(dict.fromkeys(removed))
 
@@ -853,13 +853,18 @@ async def annotate_gene_from_assessment(
     user_prompt = build_assessment_user_prompt(
         gene, assessment, records, gene_identity, cancer_type_prevalence, mode=mode
     )
-    dropped_pmids = {d.pmid for d in dropped}
+    # PMIDs known to be unverified, accumulated across attempts: supplied PMIDs
+    # that were dropped, plus every PMID any attempt cited that the checker
+    # rejected. A retry that merely stops listing a rejected PMID in its
+    # structured citations does not make it verified.
+    rejected_so_far = {d.pmid for d in dropped}
     correction = ""
     attempts = 0
     rationale_ms = 0.0
     while True:  # at most two model calls: one retry after a citation-format violation
         attempts += 1
         rationale_start = perf_counter()
+        call_error: Optional[Exception] = None
         try:
             raw = await llm_client.complete_with_tool(
                 model=model,
@@ -872,14 +877,18 @@ async def annotate_gene_from_assessment(
                 model_purpose=_model_purpose(model),
             )
         except Exception as exc:
-            logger.error("Assessment rationale failed for %s: %s", gene, exc)
+            call_error = exc
+        finally:
+            # Accumulated LLM time is published before any return below, so a
+            # failed (possibly second) call is still counted.
+            rationale_ms += _elapsed_ms(rationale_start)
+            timings["assessment_rationale"] = round(rationale_ms, 2)
+        if call_error is not None:
+            logger.error("Assessment rationale failed for %s: %s", gene, call_error)
             return incomplete(
                 "rationale_failed", "the rationale model call failed",
                 model=used_model, attempts=attempts, **fetch_state,
             )
-        finally:
-            rationale_ms += _elapsed_ms(rationale_start)
-        timings["assessment_rationale"] = round(rationale_ms, 2)
 
         tool_input, problem = validate_tool_output(raw, mode)
         dropped_fields = dropped_output_fields(raw, mode)
@@ -909,7 +918,10 @@ async def annotate_gene_from_assessment(
         citations = list(tool_input["citations"])
 
         verified = set(citations)
-        known_unverified = dropped_pmids | (set(emitted) - verified)
+        rejected_so_far |= set(emitted) - verified
+        # ...but a PMID that THIS attempt's checker run verifies is allowed. Groups and
+        # singular "PMID n" are scrubbed of every unverified ID (a superset of these).
+        known_unverified = rejected_so_far - verified
         removed_inline: List[str] = []
         violations: List[str] = []
         for key in _PROSE_FIELDS:
