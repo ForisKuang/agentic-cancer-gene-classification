@@ -35,6 +35,7 @@ import argparse
 import asyncio
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
@@ -337,22 +338,18 @@ def assessment_cli_errors(args: argparse.Namespace) -> List[str]:
                       "is in the --output report)")
     if args.route != "direct":
         errors.append("--route local is not supported with --assessment-file")
-    from benchmarks.assessment_arms import ARMS, holdout_gene_symbols, validate_arms_request
+    from benchmarks.assessment_arms import ARMS, validate_arms_request
 
     arms = tuple(args.assessment_arms.split(",")) if args.assessment_arms else tuple(ARMS)
     try:
-        holdout = load_holdout(args.holdout)
+        load_holdout(args.holdout)
     except (OSError, ValueError) as exc:
-        return errors + [f"cannot read holdout {args.holdout}: {exc}"]
-    if args.max_genes is not None:
-        holdout = holdout[: args.max_genes]
+        errors.append(f"cannot read holdout {args.holdout}: {exc}")
     try:
+        # Holdout coverage needs gene resolution (network); run_assessment_arms
+        # checks it before any pipeline call.
         validate_arms_request(
-            arms=arms,
-            assessment_file=args.assessment_file,
-            local_backend=args.local,
-            mode=args.mode,
-            holdout_genes=holdout_gene_symbols(holdout),
+            arms=arms, assessment_file=args.assessment_file, local_backend=args.local, mode=args.mode
         )
     except ValueError as exc:
         errors.append(str(exc))
@@ -444,25 +441,40 @@ def main() -> None:
         parser.error("; ".join(errors))
 
     if args.assessment_file is not None:
-        from benchmarks.assessment_arms import ARMS, print_arms_report, run_assessment_arms
+        from benchmarks.assessment_arms import (
+            ARMS,
+            ArmsPreflightError,
+            print_arms_report,
+            run_assessment_arms,
+        )
 
         arms = tuple(args.assessment_arms.split(",")) if args.assessment_arms else tuple(ARMS)
-        arms_report = asyncio.run(
-            run_assessment_arms(
-                holdout_path=args.holdout,
-                assessment_file=args.assessment_file,
-                arms=arms,
-                no_judge=args.no_judge,
-                local_backend=args.local,
-                max_genes=args.max_genes,
-                mode=args.mode,
+        try:
+            arms_report = asyncio.run(
+                run_assessment_arms(
+                    holdout_path=args.holdout,
+                    assessment_file=args.assessment_file,
+                    arms=arms,
+                    no_judge=args.no_judge,
+                    local_backend=args.local,
+                    max_genes=args.max_genes,
+                    mode=args.mode,
+                )
             )
-        )
-        print_arms_report(arms_report)
+        except ArmsPreflightError as exc:  # raised before any pipeline call
+            parser.error(str(exc))
         if args.output:
             with open(args.output, "w") as f:
                 json.dump(arms_report, f, indent=2)
             logger.info("Assessment arms report written to %s", args.output)
+        if not arms_report["valid"]:
+            print(
+                "Assessment benchmark INVALID, no comparison shown:\n  "
+                + "\n  ".join(arms_report["invalid_reasons"]),
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print_arms_report(arms_report)
         return
 
     full_report = asyncio.run(

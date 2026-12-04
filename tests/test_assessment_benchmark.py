@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 
-import sys
-
+import httpx
 import pytest
 
 from benchmarks import assessment_arms, run_benchmark
 from src.config import settings
-from src.pipeline import assessments, llm_client
+from src.models.schema import ResolvedGene
+from src.pipeline import assessments, llm_client, orchestrator
 
 FIXTURE = Path(__file__).parent / "fixtures" / "assessment_mode" / "synthetic_assessments.jsonl"
 
@@ -37,6 +39,50 @@ def _holdout(tmp_path, *genes):
 
 async def _must_not_run(*args, **kwargs):
     raise AssertionError("pipeline ran despite a failed preflight")
+
+
+# Fake for the pipeline's own resolver (orchestrator.normalize_fusions), so the
+# coverage preflight never needs HGNC. symbol -> (canonical symbol, HGNC ID);
+# SYNTHGENEn resolve to the fixture's HGNC:99900n by default.
+RESOLUTIONS = {f"SYNTHGENE{n}": (f"SYNTHGENE{n}", f"HGNC:99900{n}") for n in range(1, 6)}
+
+
+class _GeneMap(dict):
+    inputs: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def resolver(monkeypatch):
+    table = dict(RESOLUTIONS)
+    calls = []
+
+    async def fake_normalize_fusions(inputs, **_kwargs):
+        calls.append(list(inputs))
+        gene_map = _GeneMap()
+        for value in inputs:
+            canonical, hgnc_id = table.get(value, (value, None))
+            gene_map[canonical] = (
+                ResolvedGene(input_symbol=value, canonical_symbol=canonical, hgnc_id=hgnc_id,
+                             resolved=hgnc_id is not None),
+                [value],
+            )
+        return gene_map
+
+    monkeypatch.setattr(orchestrator, "normalize_fusions", fake_normalize_fusions)
+    return table
+
+
+def _assessed_pipeline(seen=None):
+    """Fake pipeline: assessment arms return one assessed gene."""
+    async def fake_run_pipeline(fusions, local_backend=None, mode="full"):
+        if seen is not None:
+            seen.append((settings.assessment_mode_enabled, mode))
+        annotation = {"gene": "SYNTHGENE1", "cancer_associated": True, "citations": []}
+        if settings.assessment_mode_enabled:
+            annotation["external_assessment"] = {"disagreement": False, "dropped_pmids": []}
+        return {"annotations": [annotation], "warnings": []}
+
+    return fake_run_pipeline
 
 
 async def test_runs_three_arms_with_their_settings_and_restores_them(monkeypatch, tmp_path):
@@ -73,8 +119,8 @@ async def test_runs_three_arms_with_their_settings_and_restores_them(monkeypatch
     assert (settings.assessment_mode_enabled, settings.assessment_mode_rationale_model,
             settings.assessment_mode_file) == before
     assert list(report["arms"]) == list(assessment_arms.ARMS)
-    assert report["assessment_coverage"]["covered_genes"] == 1
-    assert report["assessment_coverage"]["holdout_genes"] == 1
+    assert report["assessment_coverage"]["assessed_holdout_genes"] == 1
+    assert report["valid"] is True and report["invalid_reasons"] == []
     normal, haiku = report["arms"]["normal"], report["arms"]["assessment-haiku"]
     assert normal["assessment"]["assessed_genes"] == 0
     assert haiku["assessment"] == {"assessed_genes": 1, "disagreements": ["SYNTHGENE1"],
@@ -139,15 +185,13 @@ def test_matching_families_pass_including_through_bedrock(monkeypatch):
     monkeypatch.setattr(settings, "anthropic_sdk_provider", "bedrock")
     monkeypatch.setattr(settings, "bedrock_synthesis_fast_model", "us.anthropic.claude-haiku-4-5-20251001-v1:0")
     monkeypatch.setattr(settings, "bedrock_synthesis_model", "us.anthropic.claude-opus-4-7-v1:0")
-    preflight = assessment_arms.validate_arms_request(
-        arms=assessment_arms.ARMS, assessment_file=FIXTURE, holdout_genes=["SYNTHGENE1", "OTHER"]
-    )
+    preflight = assessment_arms.validate_arms_request(arms=assessment_arms.ARMS, assessment_file=FIXTURE)
     assert preflight.effective == {
         "normal": None,
         "assessment-haiku": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
         "assessment-opus": "us.anthropic.claude-opus-4-7-v1:0",
     }
-    assert preflight.coverage["covered_genes"] == 1 and preflight.coverage["uncovered"] == ["OTHER"]
+    assert preflight.export["usable_records"] >= 1
 
 
 def _write(tmp_path, name, data: bytes):
@@ -162,7 +206,7 @@ def _write(tmp_path, name, data: bytes):
         ("corrupt_gzip", "assessment file is unusable"),
         ("invalid_record", "assessment file is unusable"),
         ("only_synthetic", "no usable record"),
-        ("no_holdout_gene", "covers none of the 1 holdout genes"),
+        ("no_holdout_gene", "would assess none of the 1 holdout genes"),
     ],
 )
 async def test_unusable_export_is_rejected_before_any_pipeline_call(monkeypatch, tmp_path, export, message):
@@ -231,11 +275,7 @@ async def test_core_mode_is_honoured_in_every_arm(monkeypatch, tmp_path):
     holdout.write_text('{"gene": "SYNTHGENE1", "fusions": ["SYNTHGENE1"], "cancer_associated": true}\n')
     modes = []
 
-    async def fake_run_pipeline(fusions, local_backend=None, mode="full"):
-        modes.append((settings.assessment_mode_enabled, mode))
-        return {"annotations": [], "warnings": []}
-
-    monkeypatch.setattr(run_benchmark, "_run_pipeline", fake_run_pipeline)
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _assessed_pipeline(modes))
     report = await assessment_arms.run_assessment_arms(
         holdout_path=holdout, assessment_file=FIXTURE, mode="core"
     )
@@ -293,3 +333,131 @@ async def test_standalone_benchmark_forces_assessment_mode_off(monkeypatch, tmp_
     await run_benchmark.run_benchmark(holdout_path=holdout, no_judge=True, route=route)
     assert seen == [False]
     assert settings.assessment_mode_enabled is True  # restored
+
+
+# --- coverage uses the pipeline's own resolver and lookup (review round 3) ----
+
+
+def _export(tmp_path, **changes):
+    """The fixture export with SYNTHGENE1's record changed."""
+    lines = []
+    for line in FIXTURE.read_text().splitlines():
+        record = json.loads(line)
+        if record["gene"]["symbol"] == "SYNTHGENE1":
+            for key, value in changes.items():
+                record["gene"][key] = value
+        lines.append(json.dumps(record))
+    path = tmp_path / "export.jsonl"
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+async def test_alias_only_overlap_is_rejected(monkeypatch, tmp_path, resolver):
+    """The export lists ALIASG as a searched alias, but the pipeline resolves ALIASG to another
+    HGNC ID, so the runtime lookup (HGNC ID, then canonical symbol) never matches it."""
+    resolver["ALIASG"] = ("ALIASG", "HGNC:999300")
+    export = _export(tmp_path, aliases_searched=["ALIASG"])
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _must_not_run)
+    with pytest.raises(assessment_arms.ArmsPreflightError, match="would assess none of the 1 holdout genes"):
+        await assessment_arms.run_assessment_arms(holdout_path=_holdout(tmp_path, "ALIASG"), assessment_file=export)
+
+
+async def test_renamed_gene_matching_by_hgnc_id_is_covered(monkeypatch, tmp_path, resolver):
+    """Holdout uses an old symbol; the resolver maps it to the export's HGNC ID under a new symbol."""
+    resolver["OLDNAME"] = ("NEWNAME", "HGNC:999001")  # the fixture's SYNTHGENE1 ID
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _assessed_pipeline())
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, "OLDNAME"), assessment_file=FIXTURE
+    )
+    coverage = report["assessment_coverage"]
+    assert coverage["assessed_holdout_genes"] == 1
+    assert coverage["assessed_genes"] == [{"gene": "NEWNAME", "hgnc_id": "HGNC:999001",
+                                           "assessment_id": "synthetic:SYNTHGENE1:0001",
+                                           "holdout_gene": True}]
+    assert report["valid"] is True
+
+
+async def test_symbol_match_with_conflicting_hgnc_id_is_rejected(monkeypatch, tmp_path, resolver):
+    resolver["SYNTHGENE1"] = ("SYNTHGENE1", "HGNC:999777")  # same symbol, different gene
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _must_not_run)
+    with pytest.raises(assessment_arms.ArmsPreflightError, match="would assess none"):
+        await assessment_arms.run_assessment_arms(
+            holdout_path=_holdout(tmp_path, "SYNTHGENE1"), assessment_file=FIXTURE
+        )
+
+
+async def test_resolver_failure_stops_the_run_with_a_clear_reason(monkeypatch, tmp_path):
+    async def offline(inputs, **_kwargs):
+        raise httpx.ConnectError("HGNC unreachable")
+
+    monkeypatch.setattr(orchestrator, "normalize_fusions", offline)
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _must_not_run)
+    with pytest.raises(assessment_arms.ArmsPreflightError, match="needs HGNC/Ensembl/NCBI network access"):
+        await assessment_arms.run_assessment_arms(
+            holdout_path=_holdout(tmp_path, "SYNTHGENE1"), assessment_file=FIXTURE
+        )
+
+
+async def test_unresolved_genes_are_named_in_the_coverage_failure(monkeypatch, tmp_path, resolver):
+    resolver["SYNTHGENE1"] = ("SYNTHGENE1", None)  # resolution failed
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _must_not_run)
+    with pytest.raises(assessment_arms.ArmsPreflightError, match="1 of 1 genes could not be resolved"):
+        await assessment_arms.run_assessment_arms(
+            holdout_path=_holdout(tmp_path, "SYNTHGENE1"), assessment_file=FIXTURE
+        )
+
+
+async def _unassessed_pipeline(fusions, local_backend=None, mode="full"):
+    """Assessment arms that silently ran the normal pipeline."""
+    return {"annotations": [{"gene": "SYNTHGENE1", "cancer_associated": True, "citations": []}],
+            "warnings": []}
+
+
+async def test_zero_assessed_arm_marks_the_comparison_invalid(monkeypatch, tmp_path):
+    calls = []
+
+    async def pipeline(fusions, local_backend=None, mode="full"):
+        calls.append(settings.assessment_mode_enabled)
+        return await _unassessed_pipeline(fusions)
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, "SYNTHGENE1"), assessment_file=FIXTURE
+    )
+    assert report["valid"] is False
+    assert report["invalid_reasons"] == [
+        "arm assessment-haiku used no assessment (assessed_genes = 0): it was a normal-pipeline run, "
+        "so the comparison is not valid"
+    ]
+    assert calls == [False, True]  # the Opus arm is not run
+    assert report["arms"]["assessment-opus"] == {"skipped": "comparison already invalid"}
+
+
+def test_cli_exits_nonzero_and_shows_no_comparison_when_an_arm_assessed_nothing(
+    monkeypatch, capsys, tmp_path
+):
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _unassessed_pipeline)
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(sys, "argv", [
+        "run_benchmark", "--assessment-file", str(FIXTURE), "--holdout", str(_holdout(tmp_path, "SYNTHGENE1")),
+        "--no-judge", "--output", str(output),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        run_benchmark.main()
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Assessment benchmark INVALID" in captured.err
+    assert "Assessment-mode benchmark" not in captured.out  # the comparison table is not printed
+    assert json.loads(output.read_text())["valid"] is False
+
+
+def test_cli_turns_a_coverage_failure_into_a_usage_error(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _must_not_run)
+    monkeypatch.setattr(sys, "argv", [
+        "run_benchmark", "--assessment-file", str(FIXTURE), "--holdout", str(_holdout(tmp_path, "NOTASSESSED")),
+        "--no-judge",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        run_benchmark.main()
+    assert exc.value.code == 2
+    assert "would assess none of the 1 holdout genes" in capsys.readouterr().err

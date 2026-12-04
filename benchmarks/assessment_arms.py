@@ -27,12 +27,18 @@ from separate runs with --assessment-arms.
 --mode core is honoured: every arm runs core mode, and the assessment arms
 use assessment mode's core prompt, tool and output shape.
 
-Rejected before any pipeline call (validate_arms_request), so no arm can be
-a mislabelled normal run or the wrong model family:
+Rejected before any pipeline call (validate_arms_request, then
+resolved_coverage), so no arm can be a mislabelled normal run or the wrong
+model family:
 - an export that does not load and validate (missing, corrupt, invalid
   records, mixed versions, duplicates) or has no usable record (with the
-  current blinding/synthetic settings), and one that covers none of the
-  holdout genes (coverage is reported in the output either way);
+  current blinding/synthetic settings);
+- an export that assesses none of the holdout genes as the PIPELINE matches
+  them: the holdout fusions go through the pipeline's own resolver
+  (orchestrator.normalize_fusions) and each resolved gene through the
+  runtime lookup (AssessmentIndex.lookup: HGNC ID first, then canonical
+  symbol, refusing an HGNC conflict). Resolution needs HGNC/Ensembl/NCBI;
+  if it fails, the run stops with that reason. Coverage is in the report;
 - an assessment-haiku arm whose served model is not a Haiku model, or an
   assessment-opus arm whose served model is not an Opus model (after any
   Bedrock mapping; so two IDs of one family, swapped models, or an ID
@@ -41,6 +47,12 @@ a mislabelled normal run or the wrong model family:
   model, so the Haiku and Opus arms would both be the same backend).
 run_benchmark.main also rejects --results, --results-csv and --route local
 with --assessment-file.
+
+After the run, every assessment arm must have used at least one assessment
+(assessed_genes > 0). Otherwise the report is marked invalid
+(report["valid"] is False, with report["invalid_reasons"]), the remaining
+arms are not run, and run_benchmark.main writes the report but prints no
+comparison and exits 1.
 """
 
 from __future__ import annotations
@@ -65,10 +77,14 @@ ARMS = ("normal", "assessment-haiku", "assessment-opus")
 ARM_FAMILY = {"assessment-haiku": "haiku", "assessment-opus": "opus"}
 
 
+class ArmsPreflightError(ValueError):
+    """The arms request cannot give a correctly labelled comparison; nothing was run."""
+
+
 @dataclass(frozen=True)
 class ArmsPreflight:
     effective: Dict[str, Optional[str]]  # arm -> effective (served) rationale model
-    coverage: Optional[Dict[str, Any]] = field(default=None)  # None: no assessment arm
+    export: Optional[Dict[str, Any]] = field(default=None)  # None: no assessment arm
 
 
 def _model_family(model: str) -> Optional[str]:
@@ -76,44 +92,74 @@ def _model_family(model: str) -> Optional[str]:
     return found.pop() if len(found) == 1 else None
 
 
-def export_coverage(assessment_file: Path, holdout_genes: Optional[Sequence[str]]) -> Dict[str, Any]:
-    """Load and fully validate the export; report how many holdout genes it covers.
-
-    Raises ValueError when the export is unusable, has no usable record, or
-    (given holdout genes) covers none of them. Coverage is by approved symbol
-    or a searched alias, case-insensitive: the pipeline matches on resolved
-    HGNC ID first, so this is a pre-run estimate, and the per-arm
-    ``assessed_genes`` is the exact count.
-    """
+def load_export(assessment_file: Path):
+    """Load and fully validate the export with the run's settings; return its index."""
     from src.pipeline.assessments import AssessmentFileError, get_assessment_index
 
     try:
         index = get_assessment_index(str(assessment_file))
     except AssessmentFileError as exc:
-        raise ValueError(f"assessment file is unusable: {exc}") from exc
+        raise ArmsPreflightError(f"assessment file is unusable: {exc}") from exc
     if len(index) == 0:
-        raise ValueError(
+        raise ArmsPreflightError(
             f"assessment file has no usable record (ignored: {index.ignored or 'none'}); the assessment "
             "arms would run the normal pipeline for every gene"
         )
-    names = {}
-    for record in index.by_symbol.values():
-        for name in (record.gene.symbol, *record.gene.aliases_searched):
-            names.setdefault(name.upper(), record.gene.symbol)
-    coverage: Dict[str, Any] = {"usable_records": len(index), "ignored": dict(index.ignored)}
-    if holdout_genes is not None:
-        genes = list(dict.fromkeys(holdout_genes))
-        covered = [gene for gene in genes if gene.upper() in names]
-        coverage.update(
-            holdout_genes=len(genes),
-            covered_genes=len(covered),
-            uncovered=[gene for gene in genes if gene.upper() not in names],
+    return index
+
+
+async def resolved_coverage(
+    assessment_file: Path, fusions: Sequence[str], holdout_genes: Sequence[str]
+) -> Dict[str, Any]:
+    """Which holdout genes the pipeline will actually assess, using its own resolver and lookup.
+
+    Raises ArmsPreflightError when resolution fails or no holdout gene would
+    be assessed.
+    """
+    from src.pipeline import orchestrator
+
+    index = load_export(assessment_file)
+    try:
+        gene_map = await orchestrator.normalize_fusions(list(fusions))
+    except Exception as exc:
+        raise ArmsPreflightError(
+            "cannot resolve the holdout genes with the pipeline's resolver for the coverage check "
+            f"(needs HGNC/Ensembl/NCBI network access): {exc}"
+        ) from exc
+    holdout = {gene.upper() for gene in holdout_genes}
+    assessed, unresolved = [], []
+    for canonical, (resolved, _inputs) in gene_map.items():
+        if not resolved.resolved or resolved.unresolvable:
+            unresolved.append(canonical)
+            continue
+        if index.lookup(resolved) is None:
+            continue
+        names = {canonical.upper(), resolved.input_symbol.upper(), (resolved.canonical_symbol or "").upper()}
+        assessed.append({
+            "gene": canonical,
+            "hgnc_id": resolved.hgnc_id,
+            "assessment_id": index.lookup(resolved).assessment_id,
+            "holdout_gene": bool(names & holdout),
+        })
+    coverage = {
+        "usable_records": len(index),
+        "ignored": dict(index.ignored),
+        "resolved_genes": len(gene_map) - len(unresolved),
+        "unresolved_genes": unresolved,
+        "assessed_genes": assessed,
+        "assessed_holdout_genes": sum(1 for gene in assessed if gene["holdout_gene"]),
+    }
+    if not coverage["assessed_holdout_genes"]:
+        hint = (
+            f"; {len(unresolved)} of {len(gene_map)} genes could not be resolved, so if HGNC is "
+            "unreachable retry with network access"
+            if unresolved
+            else ""
         )
-        if not covered:
-            raise ValueError(
-                f"assessment file covers none of the {len(genes)} holdout genes; the assessment arms "
-                "would run the normal pipeline for every gene"
-            )
+        raise ArmsPreflightError(
+            f"the pipeline would assess none of the {len(holdout)} holdout genes with this export "
+            f"(resolved HGNC ID / canonical symbol lookup){hint}; the assessment arms would be normal runs"
+        )
     return coverage
 
 
@@ -123,23 +169,22 @@ def validate_arms_request(
     assessment_file: Path,
     local_backend: Optional[str] = None,
     mode: str = "full",
-    holdout_genes: Optional[Sequence[str]] = None,
 ) -> ArmsPreflight:
-    """Reject requests whose arms would be mislabelled, before any pipeline call."""
+    """Reject requests whose arms would be mislabelled, before any pipeline call (no network)."""
     arms = list(arms)
     unknown = [arm for arm in arms if arm not in ARMS]
     if unknown or not arms or len(set(arms)) != len(arms):
-        raise ValueError(f"Arms must be distinct values from {', '.join(ARMS)}; got {arms}")
+        raise ArmsPreflightError(f"Arms must be distinct values from {', '.join(ARMS)}; got {arms}")
     assessed = [arm for arm in arms if arm != "normal"]
     if assessed and local_backend:
-        raise ValueError(
+        raise ArmsPreflightError(
             "--local cannot run assessment arms: local CLI backends ignore the requested model, so "
             "the Haiku and Opus arms would both be the same local backend"
         )
     if mode not in ("full", "core"):
-        raise ValueError(f"--mode must be full or core; got {mode!r}")
+        raise ArmsPreflightError(f"--mode must be full or core; got {mode!r}")
     if assessed and not Path(assessment_file).is_file():
-        raise ValueError(f"assessment file not found: {assessment_file}")
+        raise ArmsPreflightError(f"assessment file not found: {assessment_file}")
     effective: Dict[str, Optional[str]] = {}
     for arm in arms:
         if arm == "normal":
@@ -151,16 +196,19 @@ def validate_arms_request(
             try:
                 effective[arm] = effective_rationale_model()
             except RuntimeError as exc:
-                raise ValueError(f"arm {arm}: rationale model cannot be resolved: {exc}") from exc
+                raise ArmsPreflightError(f"arm {arm}: rationale model cannot be resolved: {exc}") from exc
         family = _model_family(effective[arm])
         if family != ARM_FAMILY[arm]:
-            raise ValueError(
+            raise ArmsPreflightError(
                 f"arm {arm} must be served by a {ARM_FAMILY[arm].title()} model, but it resolves to "
                 f"{effective[arm]!r} ({family or 'unknown'} family); check SYNTHESIS_FAST_MODEL / "
                 "SYNTHESIS_MODEL and BEDROCK_SYNTHESIS_FAST_MODEL / BEDROCK_SYNTHESIS_MODEL"
             )
-    coverage = export_coverage(assessment_file, holdout_genes) if assessed else None
-    return ArmsPreflight(effective=effective, coverage=coverage)
+    export = None
+    if assessed:
+        index = load_export(assessment_file)
+        export = {"usable_records": len(index), "ignored": dict(index.ignored)}
+    return ArmsPreflight(effective=effective, export=export)
 
 
 def holdout_gene_symbols(holdout: List[Dict]) -> List[str]:
@@ -262,23 +310,27 @@ async def run_assessment_arms(
     if max_genes is not None:
         holdout = holdout[:max_genes]
     preflight = validate_arms_request(
-        arms=arms,
-        assessment_file=assessment_file,
-        local_backend=local_backend,
-        mode=mode,
-        holdout_genes=holdout_gene_symbols(holdout),
+        arms=arms, assessment_file=assessment_file, local_backend=local_backend, mode=mode
     )
     effective = preflight.effective
     fusions = _get_fusions_from_holdout(holdout)
+    coverage = None
+    if preflight.export is not None:
+        coverage = await resolved_coverage(assessment_file, fusions, holdout_gene_symbols(holdout))
     report: Dict[str, Any] = {
         "holdout_path": str(holdout_path),
         "assessment_file": str(assessment_file),
         "n_genes": len(holdout),
         "mode": mode,
-        "assessment_coverage": preflight.coverage,
+        "assessment_coverage": coverage,
+        "valid": True,
+        "invalid_reasons": [],
         "arms": {},
     }
     for arm in arms:
+        if not report["valid"]:
+            report["arms"][arm] = {"skipped": "comparison already invalid"}
+            continue
         values = arm_settings(arm, assessment_file)
         logger.info("Benchmark arm %s: %s", arm, values)
         with temporary_settings(values):
@@ -297,6 +349,13 @@ async def run_assessment_arms(
             "warnings": pipeline_result.get("warnings", []),
             "pipeline_result": pipeline_result,
         }
+        if arm != "normal" and report["arms"][arm]["assessment"]["assessed_genes"] == 0:
+            report["valid"] = False
+            report["invalid_reasons"].append(
+                f"arm {arm} used no assessment (assessed_genes = 0): it was a normal-pipeline run, so "
+                "the comparison is not valid"
+            )
+            logger.error("Assessment benchmark invalid: %s", report["invalid_reasons"][-1])
     return report
 
 
