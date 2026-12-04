@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pymysql
 import pytest
+from pymysql.err import OperationalError
 
 from src.config import settings
 from src.models.gene_assessment import GeneAssessment
@@ -23,8 +24,12 @@ from src.pipeline import oncotagger_import as oi
 from src.pipeline.assessment_store import (
     STATUS_DONE,
     STATUS_FAILED,
+    STATUS_RUNNING,
+    STATUS_SUPERSEDED,
     AssessmentImportConflict,
     AssessmentStore,
+    StaleExportError,
+    batches,
     connection_kwargs,
 )
 from tests.oncotagger_fixture import build_tarball
@@ -38,14 +43,25 @@ SKIP_REASON = (
 )
 
 
+# Only "cannot connect / not allowed" skips: tests/conftest.py refuses with
+# ConnectionRefusedError, and an unreachable server or bad credentials raise
+# OperationalError (2003 / 1045) or OSError. Anything else, like a DDL error in
+# ensure_schema, fails the test.
+_CONNECT_ERRORS = (ConnectionRefusedError, OperationalError, OSError)
+
+
 @pytest.fixture
 async def store():
     prefix = f"ot_test_{uuid.uuid4().hex[:8]}_"
     try:
         store = await AssessmentStore.create(prefix)
-        await store.ensure_schema()
-    except Exception as exc:
+    except _CONNECT_ERRORS as exc:
         pytest.skip(f"{SKIP_REASON}: {exc}")
+    try:
+        await store.ensure_schema()
+    except BaseException:
+        await store.close()
+        raise
     yield store
     async with store._pool.acquire() as conn:
         async with conn.cursor() as cursor:
@@ -98,8 +114,10 @@ async def test_load_records_rows_and_import_status(store, tmp_path):
     rows = _sync_query(
         f"SELECT gene, hgnc_id, producer, final_class FROM {store.table} ORDER BY gene"
     )
-    assert rows[0] == ("SYNTHOT1", "HGNC:999101", "oncotagger", "I")
-    assert rows[3] == ("SYNTHOT4", None, "oncotagger", "II")
+    # final_class is the exact triage.tsv headline, not the bucket.
+    assert [row[3] for row in rows] == ["Ib", "IIIa", "IV", "IIa"]
+    assert rows[0] == ("SYNTHOT1", "HGNC:999101", "oncotagger", "Ib")
+    assert rows[3] == ("SYNTHOT4", None, "oncotagger", "IIa")
     fetched = await store.fetch_records("oncotagger")
     assert {r.gene.symbol for r in fetched} == {"SYNTHOT1", "SYNTHOT2", "SYNTHOT3", "SYNTHOT4"}
 
@@ -129,7 +147,7 @@ async def test_same_export_id_with_different_contents_is_refused(store, tmp_path
 
 
 async def test_readers_see_the_old_export_until_the_swap(store, tmp_path, monkeypatch):
-    monkeypatch.setattr("src.pipeline.assessment_store._INSERT_BATCH", 1)
+    monkeypatch.setattr("src.pipeline.assessment_store._INSERT_BATCH_ROWS", 1)
     old_path, old_info = _export(tmp_path, "20261101")
     await store.load_export(old_info, oi.iter_assessments(old_path, old_info))
     old_rows = await _live(store)
@@ -138,7 +156,9 @@ async def test_readers_see_the_old_export_until_the_swap(store, tmp_path, monkey
 
     def watched():
         for i, record in enumerate(oi.iter_assessments(new_path, new_info)):
-            if i == 2:  # two new rows already sit in staging
+            # Batches of one, pulled one row ahead: when record 3 is produced,
+            # records 0 and 1 are inserted into staging.
+            if i == 3:
                 staged = _sync_query(f"SELECT COUNT(*) FROM {store.staging_table}")[0][0]
                 live = set(_sync_query(f"SELECT assessment_id, export_id FROM {store.table}"))
                 seen_mid_load.append((staged, live))
@@ -243,3 +263,304 @@ async def test_cli_load_mysql_and_out(store, tmp_path, monkeypatch, capsys):
     )
     assert json.loads(capsys.readouterr().out)["load"]["status"] == "already_loaded"
     assert len(out.read_text().splitlines()) == 4  # JSONL still written on a no-op load
+
+
+# --- all-or-nothing exports (item: partial exports) --------------------------------
+
+
+def _bad_headline(relative, data):
+    if relative.endswith("triage.tsv"):
+        return data.replace(b"\tIIa\t", b"\tIIz\t")
+    return data
+
+
+async def test_one_bad_gene_keeps_the_snapshot_and_writes_no_jsonl(
+    store, tmp_path, monkeypatch, capsys
+):
+    old_path, old_info = _export(tmp_path, "20261101")
+    await store.load_export(old_info, oi.iter_assessments(old_path, old_info))
+    old_rows = await _live(store)
+    bad = build_tarball(tmp_path / "bad", "20261201", mutate=_bad_headline)
+    monkeypatch.setattr(
+        settings, "assessment_db_table_prefix", store.table[: -len("gene_assessments")]
+    )
+    out = tmp_path / "out" / "records.jsonl"
+    code = await asyncio.to_thread(
+        oi.main, ["--tarball", str(bad), "--load-mysql", "--out", str(out)]
+    )
+    assert code == 2
+    assert "unknown_headline" in capsys.readouterr().err
+    assert await _live(store) == old_rows
+    failed = await store.get_import("oncotagger_outputs_20261201")
+    assert failed.status == STATUS_FAILED and "unknown_headline" in failed.error
+    assert not out.exists() and not list(out.parent.glob("*"))  # no partial JSONL
+    assert not _sync_query("SHOW TABLES LIKE %s", (store.staging_table,))
+
+
+# --- publication / ledger consistency ------------------------------------------------
+
+
+class SimulatedCrash(BaseException):
+    """Stands in for the process dying: nothing after it runs in this load."""
+
+
+async def _two_exports(store, tmp_path):
+    old_path, old_info = _export(tmp_path, "20261101")
+    await store.load_export(old_info, oi.iter_assessments(old_path, old_info))
+    new_path, new_info = _export(tmp_path, "20261201")
+    return new_path, new_info
+
+
+async def test_crash_right_after_the_rename_is_reconciled_as_done(store, tmp_path, monkeypatch):
+    new_path, new_info = await _two_exports(store, tmp_path)
+    real_publish = AssessmentStore._publish
+
+    async def publish_then_die(self, cursor, export_id):
+        await real_publish(self, cursor, export_id)
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(AssessmentStore, "_publish", publish_then_die)
+    with pytest.raises(SimulatedCrash):
+        await store.load_export(new_info, oi.iter_assessments(new_path, new_info))
+    monkeypatch.undo()
+    # New rows are live; the ledger still says running, never failed.
+    assert {e for _, e in await _live(store)} == {new_info.export_id}
+    assert (await store.get_import(new_info.export_id)).status == STATUS_RUNNING
+
+    assert await store.reconcile() == [(new_info.export_id, STATUS_DONE)]
+    record = await store.get_import(new_info.export_id)
+    assert record.status == STATUS_DONE and record.n_records == 4 and record.error is None
+    assert not _sync_query("SHOW TABLES LIKE %s", (store.old_table,))
+
+    def must_not_convert():
+        raise AssertionError("a reconciled export must not be loaded again")
+        yield  # pragma: no cover
+
+    result = await store.load_export(new_info, must_not_convert())
+    assert result.status == "already_loaded"
+
+
+async def test_next_load_reconciles_a_crashed_publication_first(store, tmp_path, monkeypatch):
+    new_path, new_info = await _two_exports(store, tmp_path)
+    real_publish = AssessmentStore._publish
+
+    async def publish_then_die(self, cursor, export_id):
+        await real_publish(self, cursor, export_id)
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(AssessmentStore, "_publish", publish_then_die)
+    with pytest.raises(SimulatedCrash):
+        await store.load_export(new_info, oi.iter_assessments(new_path, new_info))
+    monkeypatch.undo()
+    result = await store.load_export(new_info, oi.iter_assessments(new_path, new_info))
+    assert result.status == "already_loaded"
+    assert (await store.get_import(new_info.export_id)).status == STATUS_DONE
+
+
+async def test_status_update_failure_after_publish_never_marks_failed(store, tmp_path, monkeypatch):
+    new_path, new_info = await _two_exports(store, tmp_path)
+
+    async def status_write_fails(self, cursor, export_id, count):
+        raise OperationalError(2013, "synthetic: lost connection during the status update")
+
+    monkeypatch.setattr(AssessmentStore, "_record_published", status_write_fails)
+    result = await store.load_export(new_info, oi.iter_assessments(new_path, new_info))
+    assert result.status == "loaded"
+    record = await store.get_import(new_info.export_id)
+    assert record.status == STATUS_DONE  # recovered from the publication marker
+    assert {e for _, e in await _live(store)} == {new_info.export_id}
+
+
+async def test_status_update_and_recovery_failing_leave_running_not_failed(
+    store, tmp_path, monkeypatch
+):
+    new_path, new_info = await _two_exports(store, tmp_path)
+    published = []
+    real_reconcile = AssessmentStore._reconcile_locked
+
+    async def status_write_fails(self, cursor, export_id, count):
+        published.append(export_id)
+        raise OperationalError(2013, "synthetic: lost connection")
+
+    async def reconcile_fails_after_publish(self, cursor):
+        if published:
+            raise OperationalError(2013, "synthetic: still no connection")
+        return await real_reconcile(self, cursor)
+
+    monkeypatch.setattr(AssessmentStore, "_record_published", status_write_fails)
+    monkeypatch.setattr(AssessmentStore, "_reconcile_locked", reconcile_fails_after_publish)
+    with pytest.raises(OperationalError):
+        await store.load_export(new_info, oi.iter_assessments(new_path, new_info))
+    monkeypatch.undo()
+    assert (await store.get_import(new_info.export_id)).status == STATUS_RUNNING
+    await store.reconcile()
+    assert (await store.get_import(new_info.export_id)).status == STATUS_DONE
+
+
+async def test_failed_cleanup_of_old_table_does_not_fail_the_export(store, tmp_path, monkeypatch):
+    new_path, new_info = await _two_exports(store, tmp_path)
+    real_drop = AssessmentStore._drop_quietly
+    state = {"published": False}
+    real_publish = AssessmentStore._publish
+
+    async def publish(self, cursor, export_id):
+        await real_publish(self, cursor, export_id)
+        state["published"] = True
+
+    class FailingCursor:
+        async def execute(self, *args):
+            raise OperationalError(1205, "synthetic: lock wait timeout on DROP")
+
+    async def drop(self, cursor, table):
+        if state["published"] and table == self.old_table:
+            return await real_drop(self, FailingCursor(), table)
+        return await real_drop(self, cursor, table)
+
+    monkeypatch.setattr(AssessmentStore, "_publish", publish)
+    monkeypatch.setattr(AssessmentStore, "_drop_quietly", drop)
+    result = await store.load_export(new_info, oi.iter_assessments(new_path, new_info))
+    monkeypatch.undo()
+    assert result.status == "loaded"
+    record = await store.get_import(new_info.export_id)
+    assert record.status == STATUS_DONE and record.error is None
+    assert _sync_query("SHOW TABLES LIKE %s", (store.old_table,))  # left over...
+    await store.reconcile()
+    assert not _sync_query("SHOW TABLES LIKE %s", (store.old_table,))  # ...and cleaned later
+
+
+async def test_rename_failure_is_recorded_and_keeps_the_old_snapshot(store, tmp_path, monkeypatch):
+    new_path, new_info = await _two_exports(store, tmp_path)
+    old_rows = await _live(store)
+    # An existing _old table makes the RENAME fail (it is never published).
+    real_stage = AssessmentStore._stage
+
+    async def stage_then_block(self, cursor, export_id, records, producer):
+        count = await real_stage(self, cursor, export_id, records, producer)
+        await cursor.execute(f"CREATE TABLE {self.old_table} (x INT)")
+        return count
+
+    monkeypatch.setattr(AssessmentStore, "_stage", stage_then_block)
+    with pytest.raises(OperationalError):
+        await store.load_export(new_info, oi.iter_assessments(new_path, new_info))
+    monkeypatch.undo()
+    assert await _live(store) == old_rows
+    record = await store.get_import(new_info.export_id)
+    assert record.status == STATUS_FAILED
+    assert not _sync_query("SHOW TABLES LIKE %s", (store.staging_table,))
+
+
+# --- monotonic snapshot ------------------------------------------------------------
+
+
+async def test_an_older_export_never_replaces_a_newer_live_one(store, tmp_path):
+    new_path, new_info = _export(tmp_path, "20261201")
+    await store.load_export(new_info, oi.iter_assessments(new_path, new_info))
+    live = await _live(store)
+    old_path, old_info = _export(tmp_path, "20261101")
+
+    def must_not_convert():
+        raise AssertionError("a stale export must be refused before converting")
+        yield  # pragma: no cover
+
+    with pytest.raises(StaleExportError):
+        await store.load_export(old_info, must_not_convert())
+    assert await _live(store) == live
+    record = await store.get_import(old_info.export_id)
+    assert record.status == STATUS_SUPERSEDED and "20261201" in record.error
+
+
+async def test_newer_export_published_during_a_load_wins(store, tmp_path):
+    """The check is repeated under the lock right before publishing."""
+    old_path, old_info = _export(tmp_path, "20261101")
+    new_path, new_info = _export(tmp_path, "20261201")
+
+    def old_records_while_newer_appears():
+        for i, record in enumerate(oi.iter_assessments(old_path, old_info)):
+            if i == 1:
+                # Simulates a newer export becoming live (rows written directly,
+                # since the lock is held by this very load).
+                for rec in oi.iter_assessments(new_path, new_info):
+                    _sync_query(
+                        f"INSERT INTO {store.table} (assessment_id, gene, hgnc_id, producer, "
+                        "export_id, final_class, record_json, created_at) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())",
+                        (
+                            rec.assessment_id,
+                            rec.gene.symbol,
+                            rec.gene.hgnc_id,
+                            "oncotagger",
+                            new_info.export_id,
+                            "Ib",
+                            rec.model_dump_json(),
+                        ),
+                    )
+            yield record
+
+    with pytest.raises(StaleExportError):
+        await store.load_export(old_info, old_records_while_newer_appears())
+    assert {e for _, e in await _live(store)} == {new_info.export_id}
+    assert (await store.get_import(old_info.export_id)).status == STATUS_SUPERSEDED
+
+
+# --- download failures, lock name -------------------------------------------------------
+
+
+async def test_record_failure_never_overwrites_running_or_done(store, tmp_path):
+    path, info = _export(tmp_path, "20261101")
+    await store.load_export(info, oi.iter_assessments(path, info))
+    await store.record_failure(info.export_id, info.file_name, "synthetic download failure")
+    assert (await store.get_import(info.export_id)).status == STATUS_DONE
+
+    _sync_query(
+        f"INSERT INTO {store.imports_table} (export_id, file_name, sha256, status, started_at) "
+        "VALUES ('oncotagger_outputs_20261201', 'x', '', 'running', NOW())"
+    )
+    await store.record_failure("oncotagger_outputs_20261201", "x", "synthetic download failure")
+    running = await store.get_import("oncotagger_outputs_20261201")
+    assert running.status == STATUS_RUNNING and running.error is None
+
+    await store.record_failure("oncotagger_outputs_20270101", "y", "first failure")
+    await store.record_failure("oncotagger_outputs_20270101", "y", "second failure")
+    failed = await store.get_import("oncotagger_outputs_20270101")
+    assert failed.status == STATUS_FAILED and failed.error == "second failure"
+
+
+async def test_lock_name_includes_the_database(store):
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            name = await store._lock_name(cursor)
+    assert settings.mysql_database in name and store.table in name and len(name) <= 64
+
+
+# --- no database needed ------------------------------------------------------------------
+
+
+def test_batches_are_capped_by_rows_and_bytes():
+    rows = [("id", 0, 0, 0, 0, 0, "x" * 1000, 0)] * 10
+    assert [len(b) for b in batches(rows, max_rows=4, max_bytes=10**9)] == [4, 4, 2]
+    assert [len(b) for b in batches(rows, max_rows=100, max_bytes=2600)] == [2] * 5
+    huge = [("id", 0, 0, 0, 0, 0, "x" * 5000, 0)]
+    assert [len(b) for b in batches(huge + rows[:1], max_rows=100, max_bytes=2000)] == [1, 1]
+
+
+@pytest.mark.parametrize("prefix", ["", "ot_test_1_", "A" * 32])
+def test_table_prefix_allowlist_accepts(prefix):
+    assert AssessmentStore(None, prefix).table == f"{prefix}gene_assessments"
+
+
+@pytest.mark.parametrize("prefix", ["a-b", "a b", "x;DROP", "é_", "a" * 33, "a`"])
+def test_table_prefix_allowlist_rejects(prefix):
+    with pytest.raises(ValueError):
+        AssessmentStore(None, prefix)
+
+
+async def test_cli_refuses_an_older_export_cleanly(store, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        settings, "assessment_db_table_prefix", store.table[: -len("gene_assessments")]
+    )
+    new_path, _ = _export(tmp_path, "20261201")
+    old_path, _ = _export(tmp_path, "20261101")
+    assert await asyncio.to_thread(oi.main, ["--tarball", str(new_path), "--load-mysql"]) == 0
+    capsys.readouterr()
+    assert await asyncio.to_thread(oi.main, ["--tarball", str(old_path), "--load-mysql"]) == 3
+    assert "older than the live" in capsys.readouterr().err

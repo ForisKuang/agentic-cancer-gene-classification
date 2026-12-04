@@ -2,41 +2,58 @@
 
 Two tables, created with CREATE TABLE IF NOT EXISTS like run_store.py:
 
-- ``gene_assessments``: one row per record, ``record_json`` authoritative.
-- ``assessment_imports``: one row per export (``export_id``), with its SHA-256,
-  status (running / done / failed) and the error of a failed load.
+- ``gene_assessments``: one row per record. ``record_json`` is authoritative;
+  ``final_class`` is the producer's exact final class (for OncoTagger the
+  triage.tsv headline, e.g. ``Ib``); ``export_id`` says which export a row
+  came from and is the durable PUBLICATION MARKER (see below).
+- ``assessment_imports``: the ledger, one row per export (``export_id``), with
+  its SHA-256, status and the error of a failed load. Statuses: ``running``,
+  ``done``, ``failed``, ``superseded`` (refused because a newer export is live).
 
 These tables are created only by the importer / sync job, or when assessment
-mode reads from MySQL; the API never creates them on startup, so with
-assessment mode off nothing changes.
+mode reads from MySQL; the API never creates them on startup.
 
 Loading an export (``load_export``)
 -----------------------------------
-1. Same export_id + sha256 already ``done`` -> no-op (``already_loaded``).
-   Same export_id with a DIFFERENT sha256 -> refused: exports are never
-   overwritten, so this is a different file under a reused name.
-2. The new rows go into ``gene_assessments_staging`` (created LIKE the live
-   table). Rows of OTHER producers are copied into staging first: the table is
-   shared by producers and an export replaces only its own producer's rows.
-3. ``RENAME TABLE live TO old, staging TO live`` swaps both names in one atomic
-   statement, so a reader sees the complete previous set or the complete new
-   set, never a partial export. ``old`` is then dropped.
-4. Any failure drops staging, leaves the live table untouched and records the
-   error in ``assessment_imports``.
+Everything below runs on one connection holding a MySQL named lock
+(``GET_LOCK``, named after the database and table), so loads never interleave.
 
-Loads are serialised with a MySQL named lock (GET_LOCK) so two loaders never
-interleave. Rows another producer writes into the live table during a load
-(between the copy and the swap) would be lost; today the importer is the only
-writer, and any future producer must load through this class.
+1. Reconcile the ledger (:meth:`reconcile`): a ``running`` row left by a load
+   that died is resolved from the publication marker. If the live table holds
+   rows with that ``export_id`` the swap happened, so the row becomes ``done``;
+   otherwise ``failed``. Leftover staging / old tables are dropped.
+2. Same export_id + sha256 already ``done`` -> no-op (``already_loaded``).
+   Same export_id with a DIFFERENT sha256 -> refused (exports are never
+   overwritten). An export older than the producer's live export -> refused
+   and recorded as ``superseded``, so the live snapshot only moves forward
+   (export IDs must sort chronologically; ``oncotagger_outputs_<YYYYMMDD>`` does).
+3. Rows go into ``gene_assessments_staging`` (created LIKE the live table),
+   after a copy of every OTHER producer's rows: an export replaces only its own
+   producer. Inserts are batched by row count and by bytes.
+4. Publish: ``RENAME TABLE live TO old, staging TO live`` swaps both names in
+   one atomic statement, so readers see the complete old or new set. The
+   newer-than-live check is repeated right before it.
+5. Mark the ledger ``done``. If that write fails, the rows are already live:
+   the export is NEVER marked failed; step 1 of the next load (or
+   :meth:`reconcile`) finds the marker and records ``done``.
+6. Drop ``old``. Cleanup only: a failure is logged, never recorded as a
+   failed export.
+
+A failure before step 4 drops staging, leaves the live table untouched and
+records the error. Rows another producer writes into the live table during a
+load would be lost; the importer is the only writer today, and any other
+producer must load through this class.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import aiomysql
 
@@ -48,9 +65,15 @@ logger = logging.getLogger(__name__)
 STATUS_RUNNING = "running"
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
-_INSERT_BATCH = 500
+STATUS_SUPERSEDED = "superseded"
+_INSERT_BATCH_ROWS = 500
+# Stay well under MySQL's default max_allowed_packet (64 MiB).
+_INSERT_BATCH_BYTES = 8 * 1024 * 1024
 _LOCK_TIMEOUT_SECONDS = 10
 _ERROR_MAX = 4000
+_PREFIX_RE = re.compile(r"[A-Za-z0-9_]{0,32}")
+_LOCK_NAME_MAX = 64  # MySQL's limit for GET_LOCK names
+_ONCOTAGGER_HEADLINES = ("Ia", "Ib", "IIa", "IIb", "IIIa", "IIIb", "IIIc", "IV")
 
 _CREATE_GENE_ASSESSMENTS_SQL = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -64,7 +87,8 @@ CREATE TABLE IF NOT EXISTS {table} (
     created_at DATETIME NOT NULL,
     INDEX idx_gene_assessments_gene (gene),
     INDEX idx_gene_assessments_hgnc_id (hgnc_id),
-    INDEX idx_gene_assessments_producer (producer)
+    INDEX idx_gene_assessments_producer (producer),
+    INDEX idx_gene_assessments_export_id (export_id)
 )
 """
 
@@ -84,6 +108,10 @@ CREATE TABLE IF NOT EXISTS {table} (
 
 class AssessmentImportConflict(RuntimeError):
     """An export_id that is already loaded arrived with different contents."""
+
+
+class StaleExportError(RuntimeError):
+    """The export is older than the producer's live export, so it is not published."""
 
 
 @dataclass(frozen=True)
@@ -118,6 +146,24 @@ def connection_kwargs() -> Dict[str, Any]:
     return _mysql_connection_kwargs()
 
 
+def final_class(record: GeneAssessment) -> str:
+    """The producer's exact final class for the ``final_class`` column.
+
+    OncoTagger records carry the triage.tsv headline as the only bucket
+    subtype (src/pipeline/oncotagger_import.py); other producers store the
+    bucket.
+    """
+    if record.provenance.producer != "oncotagger":
+        return record.decisions.bucket.value
+    subtypes = record.decisions.bucket.subtypes
+    if len(subtypes) != 1 or subtypes[0] not in _ONCOTAGGER_HEADLINES:
+        raise ValueError(
+            f"{record.assessment_id}: an OncoTagger record needs exactly one headline subtype, "
+            f"got {subtypes}"
+        )
+    return subtypes[0]
+
+
 def _row(record: GeneAssessment, export_id: str, created_at: datetime) -> Tuple[Any, ...]:
     return (
         record.assessment_id,
@@ -125,10 +171,36 @@ def _row(record: GeneAssessment, export_id: str, created_at: datetime) -> Tuple[
         record.gene.hgnc_id,
         record.provenance.producer,
         export_id,
-        record.decisions.bucket.value,
+        final_class(record),
         record.model_dump_json(),
         created_at,
     )
+
+
+def batches(
+    rows: Iterable[Tuple[Any, ...]],
+    *,
+    max_rows: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+    json_index: int = 6,
+) -> Iterator[List[Tuple[Any, ...]]]:
+    """Group rows into batches capped by count and by the size of their JSON column.
+
+    A single row larger than ``max_bytes`` goes alone in its batch.
+    """
+    max_rows = _INSERT_BATCH_ROWS if max_rows is None else max_rows
+    max_bytes = _INSERT_BATCH_BYTES if max_bytes is None else max_bytes
+    batch: List[Tuple[Any, ...]] = []
+    size = 0
+    for row in rows:
+        row_bytes = len(row[json_index].encode("utf-8")) + 256
+        if batch and (len(batch) >= max_rows or size + row_bytes > max_bytes):
+            yield batch
+            batch, size = [], 0
+        batch.append(row)
+        size += row_bytes
+    if batch:
+        yield batch
 
 
 class AssessmentStore:
@@ -137,20 +209,26 @@ class AssessmentStore:
     def __init__(self, pool: aiomysql.Pool, table_prefix: Optional[str] = None):
         self._pool = pool
         prefix = settings.assessment_db_table_prefix if table_prefix is None else table_prefix
-        if prefix and not prefix.replace("_", "").isalnum():
-            raise ValueError(f"table prefix must be alphanumeric/underscore: {prefix!r}")
+        if not _PREFIX_RE.fullmatch(prefix):
+            raise ValueError(
+                f"table prefix must be at most 32 ASCII letters, digits or underscores: {prefix!r}"
+            )
         self.table = f"{prefix}gene_assessments"
         self.staging_table = f"{prefix}gene_assessments_staging"
         self.old_table = f"{prefix}gene_assessments_old"
         self.imports_table = f"{prefix}assessment_imports"
-        self._lock_name = f"acgc:{self.table}:load"
 
     @classmethod
     async def create(cls, table_prefix: Optional[str] = None) -> "AssessmentStore":
         pool = await aiomysql.create_pool(
             **connection_kwargs(), autocommit=True, minsize=1, maxsize=2
         )
-        return cls(pool, table_prefix)
+        try:
+            return cls(pool, table_prefix)
+        except BaseException:
+            pool.close()
+            await pool.wait_closed()
+            raise
 
     async def close(self) -> None:
         self._pool.close()
@@ -159,10 +237,36 @@ class AssessmentStore:
     async def ensure_schema(self) -> None:
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cursor:
-                await cursor.execute(_CREATE_GENE_ASSESSMENTS_SQL.format(table=self.table))
-                await cursor.execute(
-                    _CREATE_ASSESSMENT_IMPORTS_SQL.format(table=self.imports_table)
-                )
+                await self._ensure_schema(cursor)
+
+    async def _ensure_schema(self, cursor) -> None:
+        await cursor.execute(_CREATE_GENE_ASSESSMENTS_SQL.format(table=self.table))
+        await cursor.execute(_CREATE_ASSESSMENT_IMPORTS_SQL.format(table=self.imports_table))
+
+    # --- lock ---------------------------------------------------------------------
+
+    async def _lock_name(self, cursor) -> str:
+        await cursor.execute("SELECT DATABASE()")
+        (database,) = await cursor.fetchone()
+        name = f"acgc:{database}.{self.table}:load"
+        if len(name) > _LOCK_NAME_MAX:
+            name = "acgc:load:" + hashlib.sha256(name.encode()).hexdigest()[:40]
+        return name
+
+    async def _acquire(self, cursor) -> str:
+        name = await self._lock_name(cursor)
+        await cursor.execute("SELECT GET_LOCK(%s, %s)", (name, _LOCK_TIMEOUT_SECONDS))
+        (locked,) = await cursor.fetchone()
+        if locked != 1:
+            raise RuntimeError(f"another load holds {name}; try again later")
+        return name
+
+    async def _release(self, cursor, name: str) -> None:
+        try:
+            await cursor.execute("SELECT RELEASE_LOCK(%s)", (name,))
+            await cursor.fetchone()
+        except Exception:  # the lock dies with the connection anyway
+            logger.warning("Could not release %s", name, exc_info=True)
 
     # --- assessment_imports ---------------------------------------------------
 
@@ -191,6 +295,18 @@ class AssessmentStore:
         """export_id -> sha256 of every successfully loaded export."""
         return {r.export_id: r.sha256 for r in await self.list_imports() if r.status == STATUS_DONE}
 
+    async def live_export_ids(self, producer: str) -> List[str]:
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                return await self._live_export_ids(cursor, producer)
+
+    async def _live_export_ids(self, cursor, producer: str) -> List[str]:
+        await cursor.execute(
+            f"SELECT DISTINCT export_id FROM {self.table} WHERE producer = %s ORDER BY export_id",
+            (producer,),
+        )
+        return [row[0] for row in await cursor.fetchall()]
+
     async def _mark(self, cursor, export_id: str, **values: Any) -> None:
         sets = ", ".join(f"{key} = %s" for key in values)
         await cursor.execute(
@@ -201,27 +317,85 @@ class AssessmentStore:
     async def record_failure(self, export_id: str, file_name: str, error: str) -> None:
         """Record a failure that happened before load_export started (e.g. the download).
 
-        Never touches an export that is already ``done``.
+        One conditional upsert, so it needs no lock: it never overwrites a
+        ``done`` export or a ``running`` load. (Assignments run left to right,
+        so ``status`` is set last.)
         """
         now = _now()
-        message = error[:_ERROR_MAX]
+        t = self.imports_table
+        keep = f"{t}.status IN ('{STATUS_DONE}', '{STATUS_RUNNING}')"
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute(
-                    f"SELECT status FROM {self.imports_table} WHERE export_id = %s", (export_id,)
+                    f"INSERT INTO {self.imports_table} (export_id, file_name, sha256, n_records, "
+                    f"status, started_at, finished_at, error) "
+                    f"VALUES (%s, %s, '', NULL, %s, %s, %s, %s) AS new "
+                    f"ON DUPLICATE KEY UPDATE "
+                    f"error = IF({keep}, {t}.error, new.error), "
+                    f"finished_at = IF({keep}, {t}.finished_at, new.finished_at), "
+                    f"status = IF({keep}, {t}.status, new.status)",
+                    (export_id, file_name[:255], STATUS_FAILED, now, now, error[:_ERROR_MAX]),
                 )
-                row = await cursor.fetchone()
-                if row is None:
-                    await cursor.execute(
-                        f"INSERT INTO {self.imports_table} (export_id, file_name, sha256, "
-                        f"n_records, status, started_at, finished_at, error) "
-                        f"VALUES (%s, %s, %s, NULL, %s, %s, %s, %s)",
-                        (export_id, file_name[:255], "", STATUS_FAILED, now, now, message),
-                    )
-                elif row[0] != STATUS_DONE:
-                    await self._mark(
-                        cursor, export_id, status=STATUS_FAILED, finished_at=now, error=message
-                    )
+
+    # --- reconcile ------------------------------------------------------------------
+
+    async def reconcile(self) -> List[Tuple[str, str]]:
+        """Resolve ``running`` ledger rows left by a load that died (takes the lock).
+
+        Returns [(export_id, new status)].
+        """
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await self._ensure_schema(cursor)
+                name = await self._acquire(cursor)
+                try:
+                    return await self._reconcile_locked(cursor)
+                finally:
+                    await self._release(cursor, name)
+
+    async def _reconcile_locked(self, cursor) -> List[Tuple[str, str]]:
+        await cursor.execute(
+            f"SELECT export_id FROM {self.imports_table} WHERE status = %s", (STATUS_RUNNING,)
+        )
+        resolved = []
+        for (export_id,) in await cursor.fetchall():
+            await cursor.execute(
+                f"SELECT COUNT(*) FROM {self.table} WHERE export_id = %s", (export_id,)
+            )
+            (live_rows,) = await cursor.fetchone()
+            if live_rows:
+                await self._mark(
+                    cursor,
+                    export_id,
+                    status=STATUS_DONE,
+                    n_records=live_rows,
+                    finished_at=_now(),
+                    error=None,
+                )
+                resolved.append((export_id, STATUS_DONE))
+                logger.warning("Ledger: %s was published but not marked done; fixed", export_id)
+            else:
+                await self._mark(
+                    cursor,
+                    export_id,
+                    status=STATUS_FAILED,
+                    finished_at=_now(),
+                    error="interrupted before publication (recovered by reconcile)",
+                )
+                resolved.append((export_id, STATUS_FAILED))
+        # Leftovers of an interrupted load: staging was never published, and
+        # old is the previous snapshot already replaced by the live table.
+        await self._drop_quietly(cursor, self.staging_table)
+        await self._drop_quietly(cursor, self.old_table)
+        return resolved
+
+    async def _drop_quietly(self, cursor, table: str) -> bool:
+        try:
+            await cursor.execute(f"DROP TABLE IF EXISTS {table}")
+            return True
+        except Exception:
+            logger.warning("Could not drop %s; the next load retries", table, exc_info=True)
+            return False
 
     # --- load -------------------------------------------------------------------
 
@@ -236,25 +410,27 @@ class AssessmentStore:
 
         ``export`` needs ``export_id``, ``file_name`` and ``sha256`` (an
         oncotagger_import.ExportInfo). ``records`` is consumed lazily, so a
-        no-op re-run never converts anything.
+        no-op or refused load never converts anything.
         """
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cursor:
-                await cursor.execute(
-                    "SELECT GET_LOCK(%s, %s)", (self._lock_name, _LOCK_TIMEOUT_SECONDS)
-                )
-                (locked,) = await cursor.fetchone()
-                if locked != 1:
-                    raise RuntimeError(f"another load holds {self._lock_name}; try again later")
+                await self._ensure_schema(cursor)
+                name = await self._acquire(cursor)
                 try:
                     return await self._load_locked(cursor, export, records, producer)
                 finally:
-                    await cursor.execute("SELECT RELEASE_LOCK(%s)", (self._lock_name,))
-                    await cursor.fetchone()
+                    await self._release(cursor, name)
+
+    async def _check_not_stale(self, cursor, export_id: str, producer: str) -> None:
+        newer = [e for e in await self._live_export_ids(cursor, producer) if e > export_id]
+        if newer:
+            raise StaleExportError(
+                f"{export_id} is older than the live {producer} export {newer[-1]}; "
+                "the live snapshot only moves forward"
+            )
 
     async def _load_locked(self, cursor, export, records, producer: str) -> LoadResult:
-        await cursor.execute(_CREATE_GENE_ASSESSMENTS_SQL.format(table=self.table))
-        await cursor.execute(_CREATE_ASSESSMENT_IMPORTS_SQL.format(table=self.imports_table))
+        await self._reconcile_locked(cursor)
         await cursor.execute(
             f"SELECT sha256, status FROM {self.imports_table} WHERE export_id = %s",
             (export.export_id,),
@@ -262,65 +438,70 @@ class AssessmentStore:
         existing = await cursor.fetchone()
         if existing is not None and existing[1] == STATUS_DONE:
             if existing[0] == export.sha256:
-                logger.info(
-                    "Export %s already loaded (sha256 matches); nothing to do", export.export_id
-                )
+                logger.info("Export %s already loaded (sha256 matches)", export.export_id)
                 return LoadResult(export.export_id, "already_loaded", 0)
             raise AssessmentImportConflict(
                 f"{export.export_id} is already loaded with sha256 {existing[0]}, but this file's "
                 f"sha256 is {export.sha256}; exports are never overwritten, so refusing"
             )
         started = _now()
+        values = dict(
+            file_name=export.file_name[:255],
+            sha256=export.sha256,
+            n_records=None,
+            status=STATUS_RUNNING,
+            started_at=started,
+            finished_at=None,
+            error=None,
+        )
         if existing is None:
             await cursor.execute(
-                f"INSERT INTO {self.imports_table} (export_id, file_name, sha256, n_records, "
-                f"status, started_at, finished_at, error) "
-                f"VALUES (%s, %s, %s, NULL, %s, %s, NULL, NULL)",
-                (export.export_id, export.file_name[:255], export.sha256, STATUS_RUNNING, started),
+                f"INSERT INTO {self.imports_table} (export_id, {', '.join(values)}) "
+                f"VALUES (%s, {', '.join(['%s'] * len(values))})",
+                (export.export_id, *values.values()),
             )
-        else:  # an earlier failed or interrupted attempt: retry it
-            await self._mark(
-                cursor,
-                export.export_id,
-                file_name=export.file_name[:255],
-                sha256=export.sha256,
-                n_records=None,
-                status=STATUS_RUNNING,
-                started_at=started,
-                finished_at=None,
-                error=None,
-            )
+        else:  # an earlier failed, superseded or interrupted attempt: retry it
+            await self._mark(cursor, export.export_id, **values)
+
         try:
-            count = await self._stage_and_swap(cursor, export.export_id, records, producer)
+            await self._check_not_stale(cursor, export.export_id, producer)
+            count = await self._stage(cursor, export.export_id, records, producer)
+            await self._check_not_stale(cursor, export.export_id, producer)
         except BaseException as exc:
-            await self._drop_staging(cursor)
-            message = f"{type(exc).__name__}: {exc}"[:_ERROR_MAX]
-            try:
-                await self._mark(
-                    cursor,
-                    export.export_id,
-                    status=STATUS_FAILED,
-                    finished_at=_now(),
-                    error=message,
-                )
-            except Exception:  # pragma: no cover - the original error matters more
-                logger.exception("Could not record the failed load of %s", export.export_id)
+            await self._drop_quietly(cursor, self.staging_table)
+            status = STATUS_SUPERSEDED if isinstance(exc, StaleExportError) else STATUS_FAILED
+            await self._record_unpublished(cursor, export.export_id, status, exc)
             raise
-        await self._mark(
-            cursor, export.export_id, status=STATUS_DONE, finished_at=_now(), n_records=count
-        )
+
+        await self._publish(cursor, export.export_id)
+        try:
+            await self._record_published(cursor, export.export_id, count)
+        except Exception:
+            # The rows are live; never call this export failed. One more try
+            # through the marker; if that fails too the next load reconciles.
+            logger.exception("Published %s but could not mark it done", export.export_id)
+            await self._reconcile_locked(cursor)
+        if not await self._drop_quietly(cursor, self.old_table):
+            logger.warning(
+                "%s is live; %s is left for the next load", export.export_id, self.old_table
+            )
         logger.info("Loaded %d %s assessment(s) from %s", count, producer, export.export_id)
         return LoadResult(export.export_id, "loaded", count)
 
-    async def _drop_staging(self, cursor) -> None:
+    async def _record_unpublished(self, cursor, export_id: str, status: str, exc: BaseException):
         try:
-            await cursor.execute(f"DROP TABLE IF EXISTS {self.staging_table}")
-        except Exception:  # pragma: no cover
-            logger.exception("Could not drop %s", self.staging_table)
+            await self._mark(
+                cursor,
+                export_id,
+                status=status,
+                finished_at=_now(),
+                error=f"{type(exc).__name__}: {exc}"[:_ERROR_MAX],
+            )
+        except Exception:  # the original error matters more; reconcile fixes the row
+            logger.exception("Could not record the failed load of %s", export_id)
 
-    async def _stage_and_swap(self, cursor, export_id: str, records, producer: str) -> int:
+    async def _stage(self, cursor, export_id: str, records, producer: str) -> int:
         await cursor.execute(f"DROP TABLE IF EXISTS {self.staging_table}")
-        await cursor.execute(f"DROP TABLE IF EXISTS {self.old_table}")
         await cursor.execute(f"CREATE TABLE {self.staging_table} LIKE {self.table}")
         # Keep every other producer's rows: an export replaces only its own.
         await cursor.execute(
@@ -332,28 +513,58 @@ class AssessmentStore:
             f"final_class, record_json, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
         )
         created_at = _now()
-        batch: List[Tuple[Any, ...]] = []
         count = 0
-        for record in records:
-            if record.provenance.producer != producer:
-                raise ValueError(
-                    f"{record.assessment_id}: producer {record.provenance.producer!r} is not {producer!r}"
-                )
-            batch.append(_row(record, export_id, created_at))
-            count += 1
-            if len(batch) >= _INSERT_BATCH:
-                await cursor.executemany(insert, batch)
-                batch = []
-        if batch:
-            await cursor.executemany(insert, batch)
+
+        def rows() -> Iterator[Tuple[Any, ...]]:
+            nonlocal count
+            for record in records:
+                if record.provenance.producer != producer:
+                    raise ValueError(
+                        f"{record.assessment_id}: producer {record.provenance.producer!r} "
+                        f"is not {producer!r}"
+                    )
+                count += 1
+                yield _row(record, export_id, created_at)
+
+        for batch in batches(rows()):
+            await self._insert_batch(cursor, insert, batch)
         if count == 0:
-            raise ValueError(f"{export_id}: the export produced no records; refusing to swap")
-        # One statement: readers see the old or the new table, never neither or a mix.
-        await cursor.execute(
-            f"RENAME TABLE {self.table} TO {self.old_table}, {self.staging_table} TO {self.table}"
-        )
-        await cursor.execute(f"DROP TABLE IF EXISTS {self.old_table}")
+            raise ValueError(f"{export_id}: the export produced no records; refusing to publish")
         return count
+
+    async def _insert_batch(self, cursor, insert: str, batch: Sequence[Tuple[Any, ...]]) -> None:
+        await cursor.executemany(insert, batch)
+
+    async def _publish(self, cursor, export_id: str) -> None:
+        """The swap: one RENAME, so readers see the old or the new table, never a mix.
+
+        RENAME TABLE is atomic. If it raises, the marker decides: rows with this
+        export_id in the live table mean it happened (the error came after).
+        """
+        try:
+            await cursor.execute(
+                f"RENAME TABLE {self.table} TO {self.old_table}, "
+                f"{self.staging_table} TO {self.table}"
+            )
+        except BaseException as exc:
+            try:
+                await cursor.execute(
+                    f"SELECT COUNT(*) FROM {self.table} WHERE export_id = %s", (export_id,)
+                )
+                (live_rows,) = await cursor.fetchone()
+            except Exception:
+                logger.exception("Could not tell whether %s was published", export_id)
+                raise exc  # ledger stays running; reconcile decides later
+            if live_rows:
+                return
+            await self._drop_quietly(cursor, self.staging_table)
+            await self._record_unpublished(cursor, export_id, STATUS_FAILED, exc)
+            raise
+
+    async def _record_published(self, cursor, export_id: str, count: int) -> None:
+        await self._mark(
+            cursor, export_id, status=STATUS_DONE, finished_at=_now(), n_records=count, error=None
+        )
 
     # --- read -------------------------------------------------------------------
 

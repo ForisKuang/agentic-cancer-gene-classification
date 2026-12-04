@@ -938,6 +938,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     except OncoTaggerExportError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except RuntimeError as exc:
+        from src.pipeline.assessment_store import AssessmentImportConflict, StaleExportError
+
+        if not isinstance(exc, (AssessmentImportConflict, StaleExportError)):
+            raise
+        print(f"refused: {exc}", file=sys.stderr)
+        return 3
     return 0
 
 
