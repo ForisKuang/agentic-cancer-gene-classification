@@ -1,0 +1,203 @@
+"""Load and index external gene assessments (docs/gene-assessment-format.md).
+
+Only used when settings.assessment_mode_enabled is on; with the flag off
+``load_assessment_index_for_run`` returns immediately without touching the
+filesystem.
+
+A file is validated as a whole: one malformed record, mixed schema versions or
+two records for the same gene make the whole file unusable (a partially
+applied release would silently mix verdicts from different runs).
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
+
+from pydantic import ValidationError
+
+from src.config import settings
+from src.models.gene_assessment import GeneAssessment
+from src.models.schema import ResolvedGene
+
+logger = logging.getLogger(__name__)
+
+
+class AssessmentFileError(RuntimeError):
+    """The configured assessment file is missing, unreadable or invalid."""
+
+
+@dataclass(frozen=True)
+class AssessmentIndex:
+    path: str
+    by_hgnc: Dict[str, GeneAssessment] = field(default_factory=dict)
+    by_symbol: Dict[str, GeneAssessment] = field(default_factory=dict)
+    # reason -> number of records ignored for it (blinding, synthetic)
+    ignored: Dict[str, int] = field(default_factory=dict)
+
+    def __len__(self) -> int:
+        return len(self.by_symbol)
+
+    def lookup(self, resolved_gene: ResolvedGene) -> Optional[GeneAssessment]:
+        """Assessment for a resolved gene: by HGNC ID first, else by symbol.
+
+        A symbol match whose record names a different HGNC ID is refused:
+        symbols get reassigned, HGNC IDs do not.
+        """
+        if not resolved_gene.resolved or resolved_gene.unresolvable:
+            return None
+        hgnc_id = resolved_gene.hgnc_id
+        if hgnc_id and hgnc_id in self.by_hgnc:
+            return self.by_hgnc[hgnc_id]
+        symbol = (resolved_gene.canonical_symbol or "").upper()
+        record = self.by_symbol.get(symbol)
+        if record is None:
+            return None
+        if hgnc_id and record.gene.hgnc_id and record.gene.hgnc_id != hgnc_id:
+            logger.warning(
+                "Assessment %s for symbol %s names %s but the gene resolved to %s; ignoring it",
+                record.assessment_id, symbol, record.gene.hgnc_id, hgnc_id,
+            )
+            return None
+        return record
+
+
+def _jsonl_lines(path: Path) -> Iterable[Tuple[int, str]]:
+    opener = gzip.open if path.name.endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8") as handle:
+        for number, line in enumerate(handle, start=1):
+            if line.strip():
+                yield number, line
+
+
+def _parquet_lines(path: Path) -> Iterable[Tuple[int, str]]:
+    try:
+        import pyarrow.parquet as pq  # optional: only needed for .parquet files
+    except ImportError as exc:
+        raise AssessmentFileError(
+            "Reading a .parquet assessment file needs pyarrow; install it or use the JSONL form"
+        ) from exc
+    table = pq.read_table(path, columns=["record_json"])
+    for number, value in enumerate(table.column("record_json").to_pylist(), start=1):
+        if value is None:
+            raise AssessmentFileError(f"{path}: row {number} has no record_json")
+        yield number, value
+
+
+def read_assessments(path: str | os.PathLike) -> List[GeneAssessment]:
+    """Parse and validate every record of a JSONL(.gz) or Parquet assessment file."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise AssessmentFileError(f"Assessment file not found: {file_path}")
+    lines = _parquet_lines(file_path) if file_path.suffix == ".parquet" else _jsonl_lines(file_path)
+    records: List[GeneAssessment] = []
+    try:
+        for number, line in lines:
+            try:
+                records.append(GeneAssessment.model_validate_json(line))
+            except ValidationError as exc:
+                raise AssessmentFileError(
+                    f"{file_path}: record {number} is not a valid gene assessment: "
+                    f"{exc.error_count()} error(s), first: {exc.errors()[0]['msg']}"
+                ) from exc
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AssessmentFileError(f"Could not read assessment file {file_path}: {exc}") from exc
+    return records
+
+
+def build_index(
+    records: List[GeneAssessment],
+    *,
+    path: str = "",
+    require_full_blinding: bool = True,
+    allow_synthetic: bool = False,
+) -> AssessmentIndex:
+    versions = {record.schema_version for record in records}
+    if len(versions) > 1:
+        raise AssessmentFileError(f"{path}: mixed schema versions {sorted(versions)}")
+    ids = [record.assessment_id for record in records]
+    if len(set(ids)) != len(ids):
+        raise AssessmentFileError(f"{path}: duplicate assessment_id")
+
+    by_hgnc: Dict[str, GeneAssessment] = {}
+    by_symbol: Dict[str, GeneAssessment] = {}
+    ignored: Dict[str, int] = {}
+    for record in records:
+        # Uniqueness is checked over the whole file, before any filtering.
+        symbol = record.gene.symbol.upper()
+        if symbol in by_symbol or (record.gene.hgnc_id and record.gene.hgnc_id in by_hgnc):
+            raise AssessmentFileError(
+                f"{path}: more than one assessment for {record.gene.hgnc_id or symbol}"
+            )
+        by_symbol[symbol] = record
+        if record.gene.hgnc_id:
+            by_hgnc[record.gene.hgnc_id] = record
+
+    def drop(record: GeneAssessment, reason: str) -> None:
+        ignored[reason] = ignored.get(reason, 0) + 1
+        by_symbol.pop(record.gene.symbol.upper(), None)
+        if record.gene.hgnc_id:
+            by_hgnc.pop(record.gene.hgnc_id, None)
+
+    for record in records:
+        if record.synthetic and not allow_synthetic:
+            drop(record, "synthetic")
+        elif require_full_blinding and record.provenance.blinding_mode != "all_curated_blinded":
+            drop(record, f"blinding_mode:{record.provenance.blinding_mode}")
+    return AssessmentIndex(path=path, by_hgnc=by_hgnc, by_symbol=by_symbol, ignored=ignored)
+
+
+# path -> ((mtime_ns, size, require_full_blinding, allow_synthetic), index)
+_INDEX_CACHE: Dict[str, Tuple[tuple, AssessmentIndex]] = {}
+
+
+def get_assessment_index(path: str) -> AssessmentIndex:
+    """Load (or reuse) the index for ``path``; reloads when the file changes."""
+    try:
+        stat = Path(path).stat()
+    except OSError as exc:
+        raise AssessmentFileError(f"Assessment file not found: {path}") from exc
+    signature = (
+        stat.st_mtime_ns,
+        stat.st_size,
+        settings.assessment_mode_require_full_blinding,
+        settings.assessment_mode_allow_synthetic,
+    )
+    cached = _INDEX_CACHE.get(path)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    index = build_index(
+        read_assessments(path),
+        path=path,
+        require_full_blinding=settings.assessment_mode_require_full_blinding,
+        allow_synthetic=settings.assessment_mode_allow_synthetic,
+    )
+    logger.info(
+        "Loaded %d usable gene assessment(s) from %s (ignored: %s)", len(index), path, index.ignored or "none"
+    )
+    _INDEX_CACHE[path] = (signature, index)
+    return index
+
+
+def load_assessment_index_for_run() -> Tuple[Optional[AssessmentIndex], Optional[str]]:
+    """(index, run warning). (None, None) when assessment mode is off.
+
+    A configured-but-unusable file degrades to the normal pipeline for every
+    gene, with a run-level warning, instead of failing the whole run.
+    """
+    if not settings.assessment_mode_enabled:
+        return None, None
+    path = settings.assessment_mode_file.strip()
+    if not path:
+        logger.error("ASSESSMENT_MODE_ENABLED is set but ASSESSMENT_MODE_FILE is empty")
+        return None, "Assessment mode is enabled but no assessment file is configured; normal pipeline used."
+    try:
+        return get_assessment_index(path), None
+    except AssessmentFileError as exc:
+        logger.error("Assessment file unusable, falling back to the normal pipeline: %s", exc)
+        return None, "Assessment file could not be loaded; normal pipeline used for every gene."

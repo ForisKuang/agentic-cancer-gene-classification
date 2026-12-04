@@ -141,3 +141,20 @@ async def run_snapshot(monkeypatch) -> dict:
 async def test_flag_off_matches_pre_assessment_golden(monkeypatch):
     snapshot = await run_snapshot(monkeypatch)
     assert snapshot == json.loads(GOLDEN.read_text())
+
+
+async def test_flag_off_ignores_a_configured_file_that_assesses_the_gene(monkeypatch):
+    """Even with a valid file assessing SYNTHGENE1 configured, OFF means today's output."""
+    from src.pipeline import assessments
+
+    # The synthetic fixture would otherwise be usable for SYNTHGENE1 (HGNC:999001).
+    monkeypatch.setattr(orchestrator.settings, "assessment_mode_enabled", False)
+    monkeypatch.setattr(orchestrator.settings, "assessment_mode_file", str(SYNTHETIC_ASSESSMENTS))
+    monkeypatch.setattr(orchestrator.settings, "assessment_mode_allow_synthetic", True)
+
+    def must_not_load(_path):
+        raise AssertionError("assessment file loaded with assessment mode off")
+
+    monkeypatch.setattr(assessments, "get_assessment_index", must_not_load)
+    snapshot = await run_snapshot(monkeypatch)
+    assert snapshot == json.loads(GOLDEN.read_text())

@@ -193,6 +193,17 @@ class Settings(BaseSettings):
     gene_cache_medium_support_threshold: float = 0.5
     gene_cache_freshness_pmids: int = 20
 
+    # Assessment mode (docs/gene-assessment-format.md): reuse an external
+    # rule-based gene assessment (e.g. OncoTagger) for the verdict and only
+    # write the rationale. Default OFF; when off the file is never read and
+    # the pipeline is unchanged.
+    assessment_mode_enabled: bool = False
+    assessment_mode_file: str = ""
+    assessment_mode_rationale_model: str = "claude-haiku-4-5-20251001"
+    assessment_mode_max_papers: int = Field(default=15, ge=1, le=100)
+    assessment_mode_require_full_blinding: bool = True
+    assessment_mode_allow_synthetic: bool = False
+
     mysql_host: str = "localhost"
     mysql_port: int = 3306
     mysql_user: str = "acgc"
