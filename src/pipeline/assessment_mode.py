@@ -356,19 +356,26 @@ def validate_tool_output(raw: Any) -> Tuple[Optional[Dict[str, Any]], Optional[s
     return clean, None
 
 
-# Explicit citation syntax only. Bare numbers are never touched: "a cohort of
-# 90000019 patients" is prose even when 90000019 is also a rejected PMID.
+# Explicit citation syntax only. Two rules, no length heuristics:
 #
-# Label: "PMID 1", "PMID:1", "PMID: 1", "PMID #1", "PMID#1", "PMID=1", "PMID-1",
-# "PMID no. 1", "PMIDs 1, 2 and 3", "PMID 1; PMID 2", "[PMID 1]" (any case).
+# 1. A citation GROUP is a parenthesised/bracketed span that starts with a
+#    PMID label and contains nothing but PMIDs and separators, e.g.
+#    "(PMID 1; 2, 3)", "[PMIDs 1, 2 and 3]", "(PMID 1; PMID 2)". Every number
+#    in it is a PMID, whatever its length.
+# 2. In free prose, a number counts only when its OWN label immediately
+#    precedes it ("PMID 1", "PMID:1", "PMID #1", "PMID=1", "PMID-1",
+#    "PMID no. 1"), or it is the ID in a PubMed link. A number after "and",
+#    a comma etc. is never a PMID outside a group: "a cohort of 90000019
+#    patients" and "PMID 1234567 and 1000000 records" keep their numbers.
 _PMID_LABEL = r"\bPMIDs?\s*(?:[:#=\-]|no\.?|nos\.?)?\s*#?\s*"
-# A listed ID after the first needs its own label or 6+ digits, so a trailing
-# "and 30 patients" is not read as a PMID.
-_PMID_LIST_ITEM = rf"(?:{_PMID_LABEL}\d{{1,10}}|\d{{6,10}})(?!\d)"
-_PMID_MENTION = re.compile(
-    rf"{_PMID_LABEL}(\d{{1,10}}(?!\d)(?:\s*(?:,|;|/|&|\band\b|\bor\b)\s*{_PMID_LIST_ITEM})*)",
+_PMID_SEPARATOR = r"\s*(?:,|;|/|&|\band\b|\bor\b)\s*"
+_PMID_GROUP = re.compile(
+    rf"(?P<open>[(\[])\s*(?P<body>{_PMID_LABEL}\d{{1,10}}(?!\d)"
+    rf"(?:{_PMID_SEPARATOR}(?:{_PMID_LABEL})?\d{{1,10}}(?!\d))*)\s*(?P<close>[)\]])",
     re.IGNORECASE,
 )
+_PMID_LABELLED = re.compile(rf"{_PMID_LABEL}(\d{{1,10}})(?!\d)", re.IGNORECASE)
+_PAIRS = {"(": ")", "[": "]"}
 # PubMed links: pubmed.ncbi.nlm.nih.gov/<id> and the old www.ncbi.nlm.nih.gov/pubmed/<id>.
 _PUBMED_URL = re.compile(
     r"(?:https?://)?(?:pubmed\.ncbi\.nlm\.nih\.gov/|(?:www\.)?ncbi\.nlm\.nih\.gov/pubmed/)"
@@ -380,10 +387,10 @@ _PUBMED_URL = re.compile(
 def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
     """Remove PMID citations from prose unless they survived the citation checker.
 
-    Only explicit citation syntax is touched: labelled mentions keep their
-    verified IDs and lose the rest; PubMed links to unverified IDs are removed
-    (a markdown link keeps its text). Text with nothing to remove is returned
-    exactly as written.
+    Only explicit citation syntax is touched (see the two rules above):
+    citation groups keep their verified IDs and lose the rest; a labelled
+    mention or PubMed link to an unverified ID is removed (a markdown link
+    keeps its text). Text with nothing to remove is returned exactly as written.
     """
     removed: List[str] = []
 
@@ -393,27 +400,38 @@ def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
         removed.append(match.group(1))
         return ""
 
-    def labelled(match: re.Match) -> str:
-        ids = re.findall(r"\d{1,10}", match.group(1))
+    def group(match: re.Match) -> str:
+        if _PAIRS[match.group("open")] != match.group("close"):
+            return match.group(0)  # "(PMID 1]" is not a group; rule 2 still applies
+        ids = re.findall(r"\d{1,10}", match.group("body"))
         keep = [i for i in ids if i in verified]
         if len(keep) == len(ids):
             return match.group(0)  # all verified: leave the text exactly as written
         removed.extend(i for i in ids if i not in verified)
         if not keep:
             return ""
-        return ("PMID " if len(keep) == 1 else "PMIDs ") + ", ".join(keep)
+        label = "PMID " if len(keep) == 1 else "PMIDs "
+        return match.group("open") + label + ", ".join(keep) + match.group("close")
+
+    def labelled(match: re.Match) -> str:
+        if match.group(1) in verified:
+            return match.group(0)
+        removed.append(match.group(1))
+        return ""
 
     out = _PUBMED_URL.sub(url, text)
     out = re.sub(r"\[([^\]]*)\]\(\s*\)", r"\1", out)  # [text]() left by a removed link
-    out = _PMID_MENTION.sub(labelled, out)
+    out = _PMID_GROUP.sub(group, out)
+    out = _PMID_LABELLED.sub(labelled, out)
     if removed:
-        for open_, close in (("(", ")"), ("[", "]")):
+        for open_, close in _PAIRS.items():
             o, c = re.escape(open_), re.escape(close)
             out = re.sub(rf"{o}\s*(?:[,;:]\s*)*{c}", "", out)
             out = re.sub(rf"{o}\s*[,;]\s*", open_, out)
             out = re.sub(rf"\s*[,;]\s*{c}", close, out)
         out = re.sub(r"[ \t]{2,}", " ", out)
         out = re.sub(r"[ \t]+([.,;:])", r"\1", out).strip()
+        out = re.sub(r"(^|[.!?]\s+)[,;:]\s*", r"\1", out)  # separator left at a sentence start
     return out, list(dict.fromkeys(removed))
 
 

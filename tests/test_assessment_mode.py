@@ -1044,8 +1044,17 @@ async def test_fetched_pmid_rejected_for_gene_ambiguity_is_not_cited(monkeypatch
         ("Cohort of 90009999 patients (PMID 2222222).", "Cohort of 90009999 patients (PMID 2222222).", []),
         ("Hazard ratio 0.1111111", "Hazard ratio 0.1111111", []),
         ("PMC1111111 is a PMCID, not a PMID.", "PMC1111111 is a PMCID, not a PMID.", []),
-        # a list does not swallow a following small number
+        # free prose: only a number with its own label counts (review round 3 regressions)
         ("Seen in PMID 1111111 and 30 patients.", "Seen in and 30 patients.", ["1111111"]),
+        ("Data from PMID 1234567 and 1000000 records.", "Data from and 1000000 records.", ["1234567"]),
+        ("PMIDs 1111111, 3333333 and 2222222 agree.", "3333333 and 2222222 agree.", ["1111111"]),
+        ("Data from PMID 2222222 and 1000000 records.", "Data from PMID 2222222 and 1000000 records.", []),
+        # a citation group: every number is a PMID, whatever its length
+        ("Evidence (PMIDs 1234567, 12345).", "Evidence.", ["1234567", "12345"]),
+        ("Evidence (PMID 2222222; 12345, 7).", "Evidence (PMID 2222222).", ["12345", "7"]),
+        ("Evidence [PMIDs 1111111, 2222222 or 30].", "Evidence [PMID 2222222].", ["1111111", "30"]),
+        # not a group (other text inside): only labelled numbers count
+        ("A (PMID 1111111, n = 30 patients).", "A (n = 30 patients).", ["1111111"]),
     ],
 )
 def test_scrub_inline_pmids(text, expected, removed):
