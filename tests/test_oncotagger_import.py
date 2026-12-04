@@ -537,7 +537,8 @@ def test_assessment_mode_renders_gene_wide_levels(tarball):
 
     two = _convert(tarball)["SYNTHOT2"]
     block = "\n".join(assessment_mode._verdict_block(two))
-    assert "prognostic Px3 in any cancer type (gene-wide)" in block
+    assert "prognostic Px3 gene-wide (no specific cancer type)" in block
+    assert "any cancer type" not in block
     external = assessment_mode._external_assessment(two, status="complete")
     assert any(lv["cancer_type"] is None for lv in external["levels"])
 
