@@ -8,14 +8,26 @@ job (docs/k8s/oncotagger-sync-cronjob.yaml).
 What "newest not yet loaded" means: the live snapshot only moves forward.
 
 1. Reconcile the ledger (a load that died after publishing is recorded ``done``).
-2. List ONCOTAGGER_EXPORT_DIR (Files API) for ``oncotagger_outputs_<YYYYMMDD>.tar.gz``
-   and take the NEWEST one. If it is already ``done`` in assessment_imports, do
-   nothing (exit 0). Otherwise load it. Older exports in the directory are
-   never loaded, even if they never were.
-   The newer-than-live rule is enforced again at publish time, under the load's
-   MySQL named lock (AssessmentStore.load_export): a slow sync of an older
-   export that finishes after a faster sync of a newer one is refused and
-   recorded as ``superseded``, so it can never replace the newer snapshot.
+2. List ONCOTAGGER_EXPORT_DIR (Files API) for ``oncotagger_outputs_<YYYYMMDD>.tar.gz``.
+   Candidates are those NOT already ``done`` or ``superseded`` in
+   assessment_imports (a ``failed`` export is a candidate again: it is
+   retried). Walk them newest first (:func:`plan_sync`):
+
+   - older than the live export: record it ``superseded`` WITHOUT downloading
+     it, and continue (so a stale export is never downloaded, then or later);
+   - the live export itself (same export_id but no ``done`` ledger row, which
+     only a hand-edited ledger produces): skip it with a warning, no download;
+   - the first candidate NEWER than the live export (or any, if nothing is
+     live): load it, and stop.
+
+   If no candidate is newer than live, do nothing and exit 0. Candidates
+   between live and the one loaded are left for the next run, which marks
+   them ``superseded``.
+   The newer-than-live rule is enforced again under the load's MySQL named
+   lock, at load start and right before the swap (AssessmentStore.load_export):
+   a slow sync of an older export that finishes after a faster sync of a newer
+   one is refused and recorded ``superseded``. That is a normal outcome
+   (status ``superseded``, exit 0), not a failure.
 3. Stream the download into a temp file (ONCOTAGGER_SPOOL_DIR), computing its
    SHA-256 on the way. Spooling is required because the converter reads the
    archive twice (the class TSVs may come after the 43k gene records; see
@@ -26,6 +38,7 @@ What "newest not yet loaded" means: the live snapshot only moves forward.
    atomic swap; a no-op if this export_id + sha256 is already loaded).
 
 Failures are recorded in assessment_imports.error and the exit code is 1.
+Only an actual failure exits non-zero; stale exports never do.
 """
 
 from __future__ import annotations
@@ -35,11 +48,12 @@ import asyncio
 import json
 import logging
 import sys
-from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from src.config import settings
 from src.pipeline import databricks_files
+from src.pipeline.assessment_store import StaleExportError
 from src.pipeline.oncotagger_import import (
     EXPORT_NAME_RE,
     ConversionStats,
@@ -47,6 +61,10 @@ from src.pipeline.oncotagger_import import (
     iter_assessments,
     materialize,
 )
+from src.pipeline.oncotagger_import import PRODUCER
+
+# Ledger statuses that take an export out of the candidates for good.
+_SETTLED = frozenset({"done", "superseded"})
 
 logger = logging.getLogger(__name__)
 
@@ -72,14 +90,36 @@ def list_exports(client: Any, directory: str) -> List[RemoteExport]:
     return sorted(exports, key=lambda e: e.date)
 
 
-def choose_export(
-    exports: Iterable[RemoteExport], done_ids: Iterable[str]
-) -> Optional[RemoteExport]:
-    """The newest export in the directory, unless it is already loaded (then None)."""
-    newest = max(exports, key=lambda e: e.date, default=None)
-    if newest is None or newest.export_id in set(done_ids):
-        return None
-    return newest
+@dataclass
+class SyncPlan:
+    load: Optional[RemoteExport] = None  # the export to download and load
+    supersede: List[RemoteExport] = field(default_factory=list)  # never downloaded
+    skipped_live: List[RemoteExport] = field(default_factory=list)
+    live_export_id: Optional[str] = None
+
+
+def plan_sync(
+    exports: Iterable[RemoteExport],
+    statuses: Mapping[str, str],
+    live_export_ids: Iterable[str],
+) -> SyncPlan:
+    """Decide what one sync run does; see the module docstring, step 2.
+
+    ``statuses`` maps export_id -> ledger status; ``live_export_ids`` are the
+    export_ids of the producer's live rows. Pure: no I/O.
+    """
+    live = max(live_export_ids, default=None)
+    plan = SyncPlan(live_export_id=live)
+    candidates = [e for e in exports if statuses.get(e.export_id) not in _SETTLED]
+    for export in sorted(candidates, key=lambda e: e.date, reverse=True):
+        if live is not None and export.export_id < live:
+            plan.supersede.append(export)
+        elif live is not None and export.export_id == live:
+            plan.skipped_live.append(export)
+        else:
+            plan.load = export
+            break
+    return plan
 
 
 async def sync_once(
@@ -87,15 +127,29 @@ async def sync_once(
 ) -> Dict[str, Any]:
     exports = list_exports(client, directory)
     await store.reconcile()
-    done = await store.done_export_ids()
-    chosen = choose_export(exports, done)
+    statuses = {record.export_id: record.status for record in await store.list_imports()}
+    plan = plan_sync(exports, statuses, await store.live_export_ids(PRODUCER))
     summary: Dict[str, Any] = {
         "directory": directory,
         "exports_found": [e.name for e in exports],
-        "already_loaded": sorted(done),
+        "already_loaded": sorted(k for k, v in statuses.items() if v == "done"),
+        "live_export_id": plan.live_export_id,
+        "superseded_without_download": [e.export_id for e in plan.supersede],
     }
+    for export in plan.supersede:
+        logger.info("%s is older than the live %s; superseded", export.name, plan.live_export_id)
+        await store.mark_superseded(
+            export.export_id,
+            export.name,
+            f"older than the live export {plan.live_export_id}; not downloaded",
+        )
+    for export in plan.skipped_live:
+        logger.warning(
+            "%s is the live export but the ledger does not say done; not reloading", export.name
+        )
+    chosen = plan.load
     if chosen is None:
-        logger.info("No OncoTagger export newer than the loaded ones in %s", directory)
+        logger.info("No OncoTagger export newer than the live one in %s", directory)
         return {**summary, "status": "up_to_date"}
 
     logger.info("Syncing %s", chosen.path)
@@ -113,6 +167,16 @@ async def sync_once(
             close = getattr(stream, "close", None)
             if close is not None:
                 close()
+    except StaleExportError as exc:
+        # A newer export went live while this one downloaded (another run of
+        # the job). load_export recorded it 'superseded'; nothing failed.
+        logger.info("%s", exc)
+        return {
+            **summary,
+            "status": "superseded",
+            "load": {"export_id": chosen.export_id, "status": "superseded", "detail": str(exc)},
+            "conversion": stats.as_dict(),
+        }
     except Exception as exc:
         if not loading:  # e.g. the download or the spool failed
             await store.record_failure(

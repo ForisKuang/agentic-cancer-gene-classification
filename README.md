@@ -1131,8 +1131,9 @@ Pieces:
   if it is identical; conflicting rows for one gene, or a TSV that appears twice
   with different bytes, reject the export.
 - `src/pipeline/oncotagger_sync.py`: the scheduled job. It lists the exports in
-  the Databricks volume and streams in the newest one through the Databricks
-  Files API, unless it is already loaded.
+  the Databricks volume and streams in, through the Databricks Files API, the
+  newest one that is newer than the live export (older ones are marked
+  `superseded` without being downloaded).
 
 ### Setup
 
@@ -1200,19 +1201,27 @@ DATABRICKS_CLIENT_SECRET=... python -m src.pipeline.oncotagger_sync
 ```
 
 **"Newest not yet loaded"** means: the live snapshot only moves forward. The job
-takes the newest `oncotagger_outputs_<YYYYMMDD>.tar.gz` in the directory; if it is
-already `done` in `assessment_imports`, it does nothing; otherwise it loads it.
-Older exports are never loaded, even ones that never were. The rule is checked
-again at publish time, under the load's MySQL named lock: if a newer export
-became live in the meantime (a faster run of the job), the older one is refused
-and recorded as `superseded`.
+lists the `oncotagger_outputs_<YYYYMMDD>.tar.gz` files in the directory, drops
+those already `done` or `superseded` in `assessment_imports` (a `failed` export
+is retried), and walks the rest newest first:
+
+- an export older than the live one is recorded `superseded` **without being
+  downloaded**, so a stale export is never downloaded, now or on a later run;
+- the first export newer than the live one (or the newest, if nothing is live)
+  is downloaded and loaded; the run stops there;
+- if none is newer, the job does nothing and exits 0.
+
+The rule is checked again under the load's MySQL named lock, at load start and
+right before the swap: if a newer export became live in the meantime (a faster
+run of the job), the older one is refused and recorded `superseded`, and the job
+still exits 0.
 
 Downloads go straight to the workspace Files API on `DATABRICKS_HOST`
 (`disable_experimental_files_api_client`), not through presigned cloud-storage
 URLs, so the workspace IP access list is the only egress rule the job needs.
 
-It exits 0 when it loaded an export or when nothing is new, and exits 1 on
-failure (also recorded in `assessment_imports.error`). Ledger statuses:
+It exits 0 when it loaded an export, when nothing is new and when the only
+candidates were stale, and exits 1 on failure (also recorded in `assessment_imports.error`). Ledger statuses:
 `running`, `done`, `failed`, `superseded`. A `running` row left by a load that
 died is resolved on the next run: `done` if its rows are live, `superseded` if a
 newer export is live (it can never be published), otherwise `failed`. If MySQL

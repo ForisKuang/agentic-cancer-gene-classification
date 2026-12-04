@@ -16,8 +16,14 @@ from databricks.sdk.service.files import DirectoryEntry, DownloadResponse
 
 from src.config import settings
 from src.pipeline import databricks_files, oncotagger_sync
-from src.pipeline.assessment_store import AssessmentStore, LoadResult, StaleExportError
-from src.pipeline.oncotagger_sync import RemoteExport, choose_export, sync_once
+from src.pipeline.assessment_store import (
+    STATUS_DONE,
+    STATUS_FAILED,
+    STATUS_SUPERSEDED,
+    AssessmentStore,
+    LoadResult,
+)
+from src.pipeline.oncotagger_sync import RemoteExport, plan_sync, sync_once
 from tests.oncotagger_fixture import build_tarball
 from tests.test_assessment_store import store  # noqa: F401  (real-MySQL fixture)
 
@@ -47,13 +53,22 @@ class FakeFiles:
 
 
 class FakeStore:
+    """The ledger and live table as plain dicts (no database)."""
+
     def __init__(self, done: dict[str, str] | None = None):
-        self.done = dict(done or {})
+        self.done = dict(done or {})  # export_id -> sha256
+        self.statuses = {export_id: "done" for export_id in self.done}
+        self.live = max(self.done, default=None)
         self.loaded: list = []
         self.failures: list = []
+        self.superseded: list = []
 
-    async def done_export_ids(self):
-        return dict(self.done)
+    async def list_imports(self):
+        return [SimpleNamespace(export_id=k, status=v) for k, v in self.statuses.items()]
+
+    async def live_export_ids(self, producer):
+        assert producer == "oncotagger"
+        return [self.live] if self.live else []
 
     async def reconcile(self):
         self.reconciled = getattr(self, "reconciled", 0) + 1
@@ -65,10 +80,21 @@ class FakeStore:
         records = list(records)
         self.loaded.append((info, records))
         self.done[info.export_id] = info.sha256
+        self.statuses[info.export_id] = "done"
+        self.live = info.export_id
         return LoadResult(info.export_id, "loaded", len(records))
+
+    def _unloaded(self, export_id, status):
+        if self.statuses.get(export_id) not in ("done", "running"):
+            self.statuses[export_id] = status
 
     async def record_failure(self, export_id, file_name, error):
         self.failures.append((export_id, file_name, error))
+        self._unloaded(export_id, "failed")
+
+    async def mark_superseded(self, export_id, file_name, reason):
+        self.superseded.append(export_id)
+        self._unloaded(export_id, "superseded")
 
 
 def _tarball_bytes(tmp_path: Path, date: str) -> bytes:
@@ -83,17 +109,43 @@ def _exports(*dates: str) -> list[RemoteExport]:
     return [RemoteExport(f"oncotagger_outputs_{d}.tar.gz", f"/x/{d}", d) for d in dates]
 
 
-def test_choose_export_takes_the_newest_in_the_directory():
-    assert choose_export(_exports("20261001", "20261101", "20261201"), []).date == "20261201"
-    loaded = ["oncotagger_outputs_20261101"]
-    assert choose_export(_exports("20261001", "20261101", "20261201"), loaded).date == "20261201"
+def _ids(exports) -> list[str]:
+    return [e.date for e in exports]
 
 
-def test_choose_export_does_nothing_when_the_newest_is_loaded():
-    loaded = ["oncotagger_outputs_20261201"]
-    # 20261001 and 20261101 were never loaded, but they are older: never loaded now.
-    assert choose_export(_exports("20261001", "20261101", "20261201"), loaded) is None
-    assert choose_export([], loaded) is None
+def test_plan_takes_the_newest_candidate_when_nothing_is_live():
+    plan = plan_sync(_exports("20261001", "20261101", "20261201"), {}, [])
+    assert plan.load.date == "20261201" and plan.supersede == []
+
+
+def test_plan_supersedes_older_candidates_without_loading_them():
+    exports = _exports("20261001", "20261101", "20261201")
+    done = {"oncotagger_outputs_20261201": "done"}
+    plan = plan_sync(exports, done, ["oncotagger_outputs_20261201"])
+    assert plan.load is None and _ids(plan.supersede) == ["20261101", "20261001"]
+
+
+def test_plan_ignores_settled_exports_and_retries_failed_ones():
+    exports = _exports("20261001", "20261101", "20261201")
+    statuses = {
+        "oncotagger_outputs_20261001": "superseded",
+        "oncotagger_outputs_20261101": "done",
+        "oncotagger_outputs_20261201": "failed",
+    }
+    plan = plan_sync(exports, statuses, ["oncotagger_outputs_20261101"])
+    assert plan.load.date == "20261201" and plan.supersede == []
+
+
+def test_plan_loads_the_first_newer_than_live_and_leaves_the_rest():
+    exports = _exports("20261101", "20270101", "20270201")
+    plan = plan_sync(exports, {}, ["oncotagger_outputs_20261201"])
+    assert plan.load.date == "20270201"
+    assert _ids(plan.supersede) == []  # walked newest first: stopped at the load
+
+
+def test_plan_never_reloads_the_live_export_id():
+    plan = plan_sync(_exports("20261201"), {}, ["oncotagger_outputs_20261201"])
+    assert plan.load is None and plan.supersede == [] and _ids(plan.skipped_live) == ["20261201"]
 
 
 async def test_sync_downloads_and_loads_the_newest_unloaded_export(tmp_path):
@@ -107,6 +159,7 @@ async def test_sync_downloads_and_loads_the_newest_unloaded_export(tmp_path):
     fake = FakeStore(done={"oncotagger_outputs_20261001": "x" * 64})
     summary = await sync_once(client, fake, directory=EXPORT_DIR, spool_dir=str(tmp_path))
     assert summary["status"] == "loaded"
+    assert fake.superseded == []
     assert fake.reconciled == 1  # the ledger is reconciled before choosing
     assert client.files.downloads == [f"{EXPORT_DIR}/oncotagger_outputs_20261101.tar.gz"]
     ((info, records),) = fake.loaded
@@ -231,7 +284,7 @@ def test_list_files_skips_directories():
 
 async def test_slower_older_sync_cannot_publish_after_a_newer_one(store, tmp_path):  # noqa: F811
     """Sync A picks 20261101 (then the newest); while it downloads, sync B
-    publishes 20261201. A's publish is refused under the lock and recorded."""
+    publishes 20261201. A's load is refused under the lock and recorded."""
     old = {"oncotagger_outputs_20261101.tar.gz": _tarball_bytes(tmp_path, "20261101")}
     new = {"oncotagger_outputs_20261201.tar.gz": _tarball_bytes(tmp_path, "20261201")}
     newer_sync_done = []
@@ -254,10 +307,146 @@ async def test_slower_older_sync_cannot_publish_after_a_newer_one(store, tmp_pat
                 newer_sync_done.append(pool.submit(_asyncio.run, newer_sync()).result())
             return super().download(file_path)
 
-    with pytest.raises(StaleExportError):
-        await sync_once(SimpleNamespace(files=SlowFiles(old)), store, directory=EXPORT_DIR)
+    # Refused under the lock, recorded, and NOT an error (exit 0).
+    summary = await sync_once(SimpleNamespace(files=SlowFiles(old)), store, directory=EXPORT_DIR)
+    assert summary["status"] == "superseded"
+    assert summary["load"]["export_id"] == "oncotagger_outputs_20261101"
     assert newer_sync_done[0]["status"] == "loaded"
     assert await store.live_export_ids("oncotagger") == ["oncotagger_outputs_20261201"]
     stale = await store.get_import("oncotagger_outputs_20261101")
     assert stale.status == "superseded"
     assert set(await store.done_export_ids()) == {"oncotagger_outputs_20261201"}
+
+
+# --- round 2: consecutive runs never re-download a stale export -----------------
+
+
+class _Directory:
+    """A Databricks volume whose contents change between runs."""
+
+    def __init__(self, tmp_path: Path):
+        self._tmp = tmp_path
+        self._cache: dict[str, bytes] = {}
+        self.client = _client({})
+
+    def holds(self, *dates: str, fail_download: bool = False) -> None:
+        for date in dates:
+            if date not in self._cache:
+                self._cache[date] = _tarball_bytes(self._tmp, date)
+        files = {f"oncotagger_outputs_{d}.tar.gz": self._cache[d] for d in dates}
+        downloads = self.client.files.downloads
+        self.client.files = FakeFiles(files, fail_download=fail_download)
+        self.client.files.downloads = downloads  # one download log across runs
+
+    def downloaded(self) -> list[str]:
+        return [p.rsplit("_", 1)[1].split(".")[0] for p in self.client.files.downloads]
+
+
+async def _run_layouts(target, tmp_path):
+    """Layouts (i)-(iv) over consecutive runs against ``target`` (fake or MySQL)."""
+    volume = _Directory(tmp_path)
+
+    async def sync():
+        return await sync_once(volume.client, target, directory=EXPORT_DIR)
+
+    async def status(date):
+        statuses = {r.export_id: r.status for r in await target.list_imports()}
+        return statuses.get(f"oncotagger_outputs_{date}")
+
+    # Run 1: Dec is the newest and nothing is live -> Dec loads.
+    volume.holds("20261101", "20261201")
+    assert (await sync())["status"] == "loaded"
+    assert volume.downloaded() == ["20261201"]
+
+    # (i) Dec done, Nov never loaded -> Nov superseded with no download, exit 0.
+    summary = await sync()
+    assert summary["status"] == "up_to_date"
+    assert summary["superseded_without_download"] == ["oncotagger_outputs_20261101"]
+    assert await status("20261101") == STATUS_SUPERSEDED
+    assert volume.downloaded() == ["20261201"]
+    # ... and on every later run Nov is no longer even a candidate.
+    again = await sync()
+    assert again["status"] == "up_to_date" and again["superseded_without_download"] == []
+    assert volume.downloaded() == ["20261201"]
+
+    # (ii) Dec gone from the directory but still live; Oct never loaded -> same.
+    volume.holds("20261001")
+    summary = await sync()
+    assert summary["status"] == "up_to_date"
+    assert summary["superseded_without_download"] == ["oncotagger_outputs_20261001"]
+    assert await status("20261001") == STATUS_SUPERSEDED
+    assert volume.downloaded() == ["20261201"]
+
+    # (iii) Jan is new, Dec live -> Jan loads (only Jan is downloaded).
+    volume.holds("20261101", "20261201", "20270101")
+    summary = await sync()
+    assert summary["status"] == "loaded" and summary["load"]["export_id"].endswith("20270101")
+    assert volume.downloaded() == ["20261201", "20270101"]
+    assert await target.live_export_ids("oncotagger") == ["oncotagger_outputs_20270101"]
+
+    # (iv) Feb fails to download; it is still the newest -> retried and loaded.
+    volume.holds("20270101", "20270201", fail_download=True)
+    with pytest.raises(ConnectionError):
+        await sync()
+    assert await status("20270201") == STATUS_FAILED
+    volume.holds("20270101", "20270201")
+    summary = await sync()
+    assert summary["status"] == "loaded" and summary["load"]["export_id"].endswith("20270201")
+    assert volume.downloaded() == ["20261201", "20270101", "20270201", "20270201"]
+    assert await status("20270201") == STATUS_DONE
+    assert await target.live_export_ids("oncotagger") == ["oncotagger_outputs_20270201"]
+
+    # Steady state: nothing newer than Feb -> no download, nothing to mark.
+    volume.holds("20270101", "20270201")
+    summary = await sync()
+    assert summary["superseded_without_download"] == []  # Jan is 'done', not a candidate
+    assert summary["status"] == "up_to_date" and len(volume.downloaded()) == 4
+
+
+async def test_consecutive_runs_with_fake_store(tmp_path):
+    await _run_layouts(FakeStore(), tmp_path)
+
+
+async def test_consecutive_runs_against_mysql(store, tmp_path):  # noqa: F811
+    await _run_layouts(store, tmp_path)
+
+
+def test_main_exits_0_when_only_stale_exports_remain(monkeypatch, tmp_path, capsys):
+    from src.pipeline import assessment_store
+
+    fake = FakeStore(done={"oncotagger_outputs_20261201": "x" * 64})
+    files = {"oncotagger_outputs_20261101.tar.gz": b"never downloaded"}
+    client = _client(files)
+
+    class FakeStoreFactory:
+        @staticmethod
+        async def create():
+            return SimpleNamespace(
+                **{
+                    name: getattr(fake, name)
+                    for name in (
+                        "list_imports",
+                        "live_export_ids",
+                        "reconcile",
+                        "load_export",
+                        "record_failure",
+                        "mark_superseded",
+                    )
+                },
+                ensure_schema=_async_none,
+                close=_async_none,
+            )
+
+    monkeypatch.setattr(settings, "oncotagger_sync_enabled", True)
+    monkeypatch.setattr(settings, "oncotagger_export_dir", EXPORT_DIR)
+    monkeypatch.setattr(databricks_files, "workspace_client", lambda: client)
+    monkeypatch.setattr(assessment_store, "AssessmentStore", FakeStoreFactory)
+    for _ in range(2):  # the second run must not even consider it again
+        assert oncotagger_sync.main([]) == 0
+    assert client.files.downloads == []
+    assert fake.superseded == ["oncotagger_outputs_20261101"]
+    assert fake.statuses["oncotagger_outputs_20261101"] == "superseded"
+
+
+async def _async_none():
+    return None
