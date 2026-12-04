@@ -202,6 +202,13 @@ class Settings(BaseSettings):
     assessment_mode_rationale_model: str = "claude-haiku-4-5-20251001"
     assessment_mode_max_papers: int = Field(default=15, ge=1, le=100)
     assessment_mode_require_full_blinding: bool = True
+    # Comma-separated producer names (e.g. "oncotagger") whose records may pass
+    # the blinding gate above with provenance.blinding_mode "unknown". A
+    # deliberate trust decision, per producer: OncoTagger records its blinding
+    # as "unknown" (the export does not say), but its triage is rule-based.
+    # Empty (default): nothing changes. Never admits another producer, and
+    # never any blinding_mode other than "all_curated_blinded" or "unknown".
+    assessment_mode_allow_unknown_blinding_producers: str = ""
     assessment_mode_allow_synthetic: bool = False
     # Where assessment mode reads records: "file" (ASSESSMENT_MODE_FILE) or
     # "mysql" (the gene_assessments table, rows of ASSESSMENT_MODE_DB_PRODUCER),
@@ -422,6 +429,11 @@ class Settings(BaseSettings):
     @property
     def keycloak_enabled(self) -> bool:
         return bool(self.keycloak_url.strip() and self.keycloak_client_id.strip())
+
+    @property
+    def assessment_mode_allow_unknown_blinding_producers_list(self) -> List[str]:
+        value = self.assessment_mode_allow_unknown_blinding_producers
+        return [p.strip() for p in value.split(",") if p.strip()]
 
     @property
     def keycloak_allowed_roles_list(self) -> List[str]:

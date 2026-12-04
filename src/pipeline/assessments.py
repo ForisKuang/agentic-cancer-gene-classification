@@ -128,7 +128,16 @@ def build_index(
     path: str = "",
     require_full_blinding: bool = True,
     allow_synthetic: bool = False,
+    allow_unknown_blinding_producers: Iterable[str] = (),
 ) -> AssessmentIndex:
+    """Validate and index ``records``.
+
+    With ``require_full_blinding``, a record is used only if its blinding_mode
+    is "all_curated_blinded", or if it is "unknown" AND its producer is listed
+    in ``allow_unknown_blinding_producers`` (ASSESSMENT_MODE_ALLOW_UNKNOWN_
+    BLINDING_PRODUCERS, a per-producer trust decision; empty by default).
+    """
+    trusted_unknown = frozenset(allow_unknown_blinding_producers)
     versions = {record.schema_version for record in records}
     if len(versions) > 1:
         raise AssessmentFileError(f"{path}: mixed schema versions {sorted(versions)}")
@@ -159,12 +168,29 @@ def build_index(
     for record in records:
         if record.synthetic and not allow_synthetic:
             drop(record, "synthetic")
-        elif require_full_blinding and record.provenance.blinding_mode != "all_curated_blinded":
+        elif require_full_blinding and not _blinding_ok(record, trusted_unknown):
             drop(record, f"blinding_mode:{record.provenance.blinding_mode}")
     return AssessmentIndex(path=path, by_hgnc=by_hgnc, by_symbol=by_symbol, ignored=ignored)
 
 
-# path -> ((mtime_ns, size, require_full_blinding, allow_synthetic), index)
+def _blinding_ok(record: GeneAssessment, trusted_unknown: frozenset) -> bool:
+    mode = record.provenance.blinding_mode
+    if mode == "all_curated_blinded":
+        return True
+    return mode == "unknown" and record.provenance.producer in trusted_unknown
+
+
+def _index_settings() -> dict:
+    return dict(
+        require_full_blinding=settings.assessment_mode_require_full_blinding,
+        allow_synthetic=settings.assessment_mode_allow_synthetic,
+        allow_unknown_blinding_producers=tuple(
+            settings.assessment_mode_allow_unknown_blinding_producers_list
+        ),
+    )
+
+
+# path -> ((mtime_ns, size, *index settings), index)
 _INDEX_CACHE: Dict[str, Tuple[tuple, AssessmentIndex]] = {}
 
 
@@ -174,21 +200,11 @@ def get_assessment_index(path: str) -> AssessmentIndex:
         stat = Path(path).stat()
     except OSError as exc:
         raise AssessmentFileError(f"Assessment file not found: {path}") from exc
-    signature = (
-        stat.st_mtime_ns,
-        stat.st_size,
-        settings.assessment_mode_require_full_blinding,
-        settings.assessment_mode_allow_synthetic,
-    )
+    signature = (stat.st_mtime_ns, stat.st_size, *_index_settings().values())
     cached = _INDEX_CACHE.get(path)
     if cached is not None and cached[0] == signature:
         return cached[1]
-    index = build_index(
-        read_assessments(path),
-        path=path,
-        require_full_blinding=settings.assessment_mode_require_full_blinding,
-        allow_synthetic=settings.assessment_mode_allow_synthetic,
-    )
+    index = build_index(read_assessments(path), path=path, **_index_settings())
     logger.info(
         "Loaded %d usable gene assessment(s) from %s (ignored: %s)", len(index), path, index.ignored or "none"
     )
@@ -236,11 +252,7 @@ async def get_db_assessment_index(producer: str) -> AssessmentIndex:
     source = f"mysql:{store.table}?producer={producer}"
     try:
         try:
-            signature = (
-                *await store.snapshot_signature(producer),
-                settings.assessment_mode_require_full_blinding,
-                settings.assessment_mode_allow_synthetic,
-            )
+            signature = (*await store.snapshot_signature(producer), *_index_settings().values())
         except Exception as exc:
             raise AssessmentFileError(f"{source}: unreadable ({type(exc).__name__})") from exc
         if not signature[0]:
@@ -256,12 +268,7 @@ async def get_db_assessment_index(producer: str) -> AssessmentIndex:
             raise AssessmentFileError(f"{source}: unreadable ({type(exc).__name__})") from exc
     finally:
         await store.close()
-    index = build_index(
-        records,
-        path=source,
-        require_full_blinding=settings.assessment_mode_require_full_blinding,
-        allow_synthetic=settings.assessment_mode_allow_synthetic,
-    )
+    index = build_index(records, path=source, **_index_settings())
     logger.info(
         "Loaded %d usable gene assessment(s) from %s (ignored: %s)", len(index), source, index.ignored or "none"
     )
