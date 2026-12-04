@@ -540,3 +540,250 @@ def test_assessment_mode_renders_gene_wide_levels(tarball):
     assert "prognostic Px3 in any cancer type (gene-wide)" in block
     external = assessment_mode._external_assessment(two, status="complete")
     assert any(lv["cancer_type"] is None for lv in external["levels"])
+
+
+# --- round 2: duplicates (raw bytes, TSV rows, TSV members) ---------------------
+
+
+def _record_bytes(gene: str) -> bytes:
+    (path,) = (Path(__file__).parent / "fixtures/oncotagger_export").rglob(f"genes/{gene}.json")
+    return path.read_bytes()
+
+
+def test_duplicate_differing_only_in_whitespace_is_rejected(tmp_path):
+    original = _record_bytes("SYNTHOT1")
+    # Same JSON value, different bytes: no longer an "exact" duplicate.
+    reformatted = json.dumps(json.loads(original), separators=(",", ":")).encode()
+    assert json.loads(reformatted) == json.loads(original) and reformatted != original
+    path = build_tarball(
+        tmp_path, extra={"triage/gene_records/ncrna/genes/SYNTHOT1.json": reformatted}
+    )
+    with pytest.raises(oi.GeneReconcileError) as excinfo:
+        _convert(path)
+    assert excinfo.value.reason == "conflicting_duplicate_records"
+
+
+def _append_triage_row(gene: str, headline: str):
+    def mutate(relative, data):
+        if relative.endswith("triage.tsv"):
+            for line in data.decode().split("\n"):
+                cells = line.split("\t")
+                if cells[0] == gene:
+                    cells[4] = headline
+                    return data.rstrip(b"\n") + b"\n" + "\t".join(cells).encode() + b"\n"
+        return data
+
+    return mutate
+
+
+def test_conflicting_headlines_for_one_gene_reject_the_export(tmp_path):
+    path = build_tarball(tmp_path, mutate=_append_triage_row("SYNTHOT3", "IIIb"))
+    with pytest.raises(oi.OncoTaggerExportError, match="conflicting duplicate rows.*SYNTHOT3"):
+        _convert(path)
+
+
+def test_conflicting_manifest_rows_reject_the_export(tmp_path):
+    def mutate(relative, data):
+        if relative.endswith("manifest.tsv"):
+            lines = data.decode().rstrip("\n").split("\n")
+            row = next(line for line in lines if line.startswith("SYNTHOT2\t"))
+            cells = row.split("\t")
+            cells[2] = "synthetic_other_run"
+            return ("\n".join(lines + ["\t".join(cells)]) + "\n").encode()
+        return data
+
+    with pytest.raises(oi.OncoTaggerExportError, match="manifest.tsv: conflicting"):
+        _convert(build_tarball(tmp_path, mutate=mutate))
+
+
+def test_identical_repeated_triage_row_is_tolerated(tmp_path):
+    path = build_tarball(tmp_path, mutate=_append_triage_row("SYNTHOT3", "IV"))
+    records = _convert(path)
+    assert records["SYNTHOT3"].decisions.bucket.subtypes == ["IV"]
+
+
+def test_repeated_tsv_member_only_if_byte_identical(tmp_path):
+    triage = Path(__file__).parent / "fixtures/oncotagger_export/triage/classes/triage.tsv"
+    same = build_tarball(tmp_path / "same", extra={oi.TRIAGE_TSV: triage.read_bytes()})
+    assert len(_convert(same)) == 4
+    changed = triage.read_bytes().replace(b"\tIV\t", b"\tIIIc\t", 1)
+    assert changed != triage.read_bytes()
+    different = build_tarball(tmp_path / "diff", extra={oi.TRIAGE_TSV: changed})
+    with pytest.raises(oi.OncoTaggerExportError, match="appears twice with different content"):
+        _convert(different)
+
+
+# --- round 2: retraction is export-wide and reference forms are normalised -----
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"id": "91000009"},
+        {"id": 91000009},
+        {"id": "PMID:91000009"},
+        {"id": "pmid: 91000009"},
+        {"pmid": 91000009},
+        {"pmids": ["91000001", "91000009"]},
+        {"source": "PMID 91000009"},
+        {"evidence": {"pmid": "91000009"}},
+        {"evidence": [{"source": "synthetic", "ids": ["PMID:91000009"]}]},
+        {"references": [{"citation": {"id": 91000009}}]},
+    ],
+)
+def test_referenced_pmids_accepts_every_reference_form(entry):
+    assert "91000009" in oi._referenced_pmids(entry)
+
+
+def test_referenced_pmids_ignores_numbers_that_are_not_pmid_references():
+    assert oi._referenced_pmids({"weight": 91000009, "rule": "PMID:91000009 in prose"}) == set()
+    assert oi._referenced_pmids({"source": "91000009"}) == set()  # bare number, not an id key
+    assert oi._referenced_pmids({"id": True}) == set()
+
+
+def _cite_retracted_pmid_without_marker(record):
+    """SYNTHOT2 cites PMID 91000009, which only SYNTHOT1 marks as retracted."""
+    record["items"]["abstracts"].append(
+        {"pmid": "91000009", "title": "SYNTHETIC copy WITHOUT the retraction marker"}
+    )
+    record["basis"]["F3"].append("PMID:91000009")
+    record["four_class"]["basis"]["functional"].append("PMID:91000009")
+    record["basis_detail"] = {
+        "F3": [
+            {
+                "source": "synthetic",
+                "rule": "SYNTHETIC GLOBAL_RETRACTED_DETAIL_MARKER",
+                "evidence": {"pmid": 91000009},
+            },
+            {"source": "PMID:91000011", "rule": "SYNTHETIC surviving detail"},
+        ]
+    }
+    record["reviewed"] += [
+        {
+            "id": "91000009",  # bare numeric review id
+            "source": "abstract",
+            "review": {"note": "SYNTHETIC alias GLOBAL_RETRACTED_REVIEW_MARKER"},
+        },
+        {
+            "id": 91000009,
+            "source": "abstract",
+            "review": {"note": "SYNTHETIC alias GLOBAL_RETRACTED_REVIEW_MARKER_2"},
+        },
+    ]
+
+
+def test_pmid_retracted_in_one_gene_is_dropped_from_every_gene(tmp_path):
+    path = build_tarball(
+        tmp_path, mutate=_mutate_record("SYNTHOT2", _cite_retracted_pmid_without_marker)
+    )
+    stats = oi.ConversionStats()
+    records = _convert(path, stats)
+    two = records["SYNTHOT2"]
+    dumped = two.model_dump_json()
+    assert "91000009" not in dumped
+    for marker in ("GLOBAL_RETRACTED_DETAIL_MARKER", "GLOBAL_RETRACTED_REVIEW_MARKER"):
+        assert marker not in dumped
+    assert "SYNTHETIC surviving detail" in dumped
+    assert "91000011" in two.provenance.pmids_considered
+    # The original alias-noise review (PMID 91000013) is still flagged.
+    (noise,) = [c for c in two.flagged_calls if c.name == "review:alias_noise"]
+    assert [entry["id"] for entry in noise.value] == ["PMID:91000013"]
+    # Counted once per gene whose own abstracts cite it: SYNTHOT1 and SYNTHOT2.
+    assert stats.retracted_pmids_dropped == 2
+
+
+def test_retraction_marker_after_the_citing_gene_still_applies(tmp_path):
+    """Order-independent: pass 1 sees every record before pass 2 converts any."""
+    path = build_tarball(
+        tmp_path, mutate=_mutate_record("SYNTHOT2", _cite_retracted_pmid_without_marker)
+    )
+    with tarfile.open(path, "r:gz") as archive:
+        names = [n for n in archive.getnames() if n.endswith(".json")]
+    assert names.index(next(n for n in names if "SYNTHOT2" in n)) > names.index(
+        next(n for n in names if "SYNTHOT1" in n)
+    )
+    # Move SYNTHOT1 (the marker) after SYNTHOT2 by re-adding it last as an exact copy.
+    reordered = build_tarball(
+        tmp_path / "reordered",
+        mutate=lambda rel, data: (
+            None
+            if rel == "triage/gene_records/protein_coding/genes/SYNTHOT1.json"
+            else _mutate_record("SYNTHOT2", _cite_retracted_pmid_without_marker)(rel, data)
+        ),
+        # The marker record now comes last (another subfolder, same bytes).
+        extra={"triage/gene_records/ncrna/genes/SYNTHOT1.json": _record_bytes("SYNTHOT1")},
+    )
+    assert "91000009" not in _convert(reordered)["SYNTHOT2"].model_dump_json()
+
+
+# --- round 2: the JSONL is promoted only after MySQL publishes -----------------
+
+
+class _FakeLoadStore:
+    """Stands in for AssessmentStore in _load_mysql; no database."""
+
+    mode = "loaded"
+
+    @classmethod
+    async def create(cls):
+        return cls()
+
+    async def ensure_schema(self):
+        pass
+
+    async def close(self):
+        pass
+
+    async def load_export(self, info, records):
+        from src.pipeline.assessment_store import LoadResult
+
+        consumed = list(records)  # the JSONL temp file is now fully written
+        if self.mode == "publish_fails":
+            raise RuntimeError("synthetic failure in the final RENAME TABLE")
+        return LoadResult(info.export_id, "loaded", len(consumed))
+
+
+@pytest.mark.parametrize("mode", ["loaded", "publish_fails"])
+def test_cli_out_is_renamed_only_after_publication(tarball, tmp_path, monkeypatch, mode):
+    from src.pipeline import assessment_store
+
+    monkeypatch.setattr(_FakeLoadStore, "mode", mode)
+    monkeypatch.setattr(assessment_store, "AssessmentStore", _FakeLoadStore)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out = out_dir / "records.jsonl"
+    out.write_text("PREVIOUS\n")
+    argv = ["--tarball", str(tarball), "--load-mysql", "--out", str(out)]
+    if mode == "loaded":
+        assert oi.main(argv) == 0
+        assert len(out.read_text().splitlines()) == 4
+    else:
+        with pytest.raises(RuntimeError, match="synthetic failure"):
+            oi.main(argv)
+        assert out.read_text() == "PREVIOUS\n"
+    assert sorted(p.name for p in out_dir.iterdir()) == ["records.jsonl"]  # no temp left
+
+
+def test_write_jsonl_uses_a_unique_temp_and_keeps_out_on_failure(tarball, tmp_path):
+    out = tmp_path / "records.jsonl"
+    out.write_text("PREVIOUS\n")
+    # A stale "<out>.partial" from some other writer is neither used nor removed.
+    other = tmp_path / "records.jsonl.partial"
+    other.write_text("SOMEONE ELSE'S FILE\n")
+    info = oi.export_info(tarball, oi.sha256_file(tarball))
+
+    def failing():
+        yield from list(oi.iter_assessments(tarball, info))[:2]
+        raise RuntimeError("synthetic conversion failure")
+
+    with pytest.raises(RuntimeError):
+        oi.write_jsonl(failing(), out)
+    assert out.read_text() == "PREVIOUS\n"
+    assert other.read_text() == "SOMEONE ELSE'S FILE\n"
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".")) == []
+    assert oi.write_jsonl(oi.iter_assessments(tarball, info), out) == 4
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "export",
+        "records.jsonl",
+        "records.jsonl.partial",
+    ]

@@ -1105,7 +1105,9 @@ Pieces:
   `oncotagger_outputs_<YYYYMMDD>.tar.gz` (streamed, never extracted) to one
   record per gene. The final class is the `headline` column of
   `triage/classes/triage.tsv`. Retracted abstracts are dropped from every
-  evidence list. `tags/` and `site/` are never read. Alias-noise reviews and
+  evidence list, export-wide: a PMID that any gene record marks as retracted is
+  dropped from every gene, whether cited as `PMID:<n>`, a bare numeric id or
+  inside a nested evidence object. `tags/` and `site/` are never read. Alias-noise reviews and
   the triage `driver` column are kept only as `flagged_calls`, which consumers
   never use. Provenance the export does not record (code, prompt and config
   versions, blinding mode, literature cutoff, produced-at) is written as
@@ -1124,7 +1126,10 @@ Pieces:
   missing or unknown headline, a record the format rejects, a gene missing on
   either side of triage.tsv, two different records for one gene), nothing is
   written or loaded and the error names the gene. Only byte-identical duplicate
-  records are tolerated.
+  records are tolerated (a copy differing in any byte, even whitespace, is
+  rejected). In triage.tsv and manifest.tsv a repeated gene row is ignored only
+  if it is identical; conflicting rows for one gene, or a TSV that appears twice
+  with different bytes, reject the export.
 - `src/pipeline/oncotagger_sync.py`: the scheduled job. It lists the exports in
   the Databricks volume and streams in the newest one through the Databricks
   Files API, unless it is already loaded.
@@ -1174,7 +1179,10 @@ python -m src.pipeline.oncotagger_import \
   --out oncotagger-assessments-20261101-gene-assessment-1.jsonl
 ```
 
-`--export-date YYYYMMDD` is needed only if the file was renamed. Each run prints a
+`--export-date YYYYMMDD` is needed only if the file was renamed. `--out` is
+written to a uniquely named temp file beside it and renamed into place only
+when complete; with `--load-mysql` only after MySQL has published the export.
+On any failure an existing `--out` file is left untouched. Each run prints a
 summary: records written, exact duplicates skipped, retracted PMIDs dropped, and
 records whose class disagreed with the headline. A manual `--load-mysql` of an
 export older than the live one is refused (see below).

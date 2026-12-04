@@ -265,6 +265,61 @@ async def test_cli_load_mysql_and_out(store, tmp_path, monkeypatch, capsys):
     assert len(out.read_text().splitlines()) == 4  # JSONL still written on a no-op load
 
 
+async def _cli_with_existing_out(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        settings, "assessment_db_table_prefix", store.table[: -len("gene_assessments")]
+    )
+    path, info = _export(tmp_path, "20261101")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out = out_dir / "records.jsonl"
+    out.write_text("PREVIOUS\n")
+    return path, info, out
+
+
+def _assert_out_untouched(out: Path) -> None:
+    assert out.read_text() == "PREVIOUS\n"
+    assert [p.name for p in out.parent.iterdir()] == ["records.jsonl"]  # no temp file left
+
+
+async def test_cli_failure_in_final_batch_keeps_existing_out(store, tmp_path, monkeypatch):
+    path, info, out = await _cli_with_existing_out(store, tmp_path, monkeypatch)
+    monkeypatch.setattr("src.pipeline.assessment_store._INSERT_BATCH_ROWS", 2)
+    real_insert = AssessmentStore._insert_batch
+    calls = []
+
+    async def fail_last(self, cursor, insert, batch):
+        calls.append(len(batch))
+        if len(calls) == 2:  # 4 records in batches of 2: the second is the final one
+            raise RuntimeError("synthetic failure in the final batch")
+        await real_insert(self, cursor, insert, batch)
+
+    monkeypatch.setattr(AssessmentStore, "_insert_batch", fail_last)
+    argv = ["--tarball", str(path), "--load-mysql", "--out", str(out)]
+    with pytest.raises(RuntimeError, match="final batch"):
+        await asyncio.to_thread(oi.main, argv)
+    assert calls == [2, 2]
+    _assert_out_untouched(out)
+    assert (await store.get_import(info.export_id)).status == STATUS_FAILED
+    assert await _live(store) == set()
+
+
+async def test_cli_failure_in_rename_keeps_existing_out(store, tmp_path, monkeypatch):
+    path, info, out = await _cli_with_existing_out(store, tmp_path, monkeypatch)
+
+    async def fail_rename(self, cursor, export_id):
+        # Every record has been converted and staged (and written to the temp
+        # file) by now; the swap itself fails.
+        await cursor.execute("RENAME TABLE no_such_table_x TO no_such_table_y")
+
+    monkeypatch.setattr(AssessmentStore, "_publish", fail_rename)
+    argv = ["--tarball", str(path), "--load-mysql", "--out", str(out)]
+    with pytest.raises(pymysql.err.MySQLError):
+        await asyncio.to_thread(oi.main, argv)
+    _assert_out_untouched(out)
+    assert await _live(store) == set()
+
+
 # --- all-or-nothing exports (item: partial exports) --------------------------------
 
 

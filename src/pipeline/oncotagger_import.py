@@ -19,12 +19,15 @@ nothing is extracted to disk. The small TSVs may come AFTER the gene records
 in the archive, so conversion makes TWO sequential passes over the compressed
 file:
 
-1. pass 1 reads only ``triage.tsv`` and ``manifest.tsv`` into dicts keyed by
-   gene (~44k short rows, a few MB) and skips every other member;
-2. pass 2 streams the gene records, holding one record at a time.
+1. pass 1 reads ``triage.tsv`` and ``manifest.tsv`` into dicts keyed by gene
+   (~44k short rows, a few MB) and parses each gene record, one at a time, only
+   to collect the export-wide set of retracted PMIDs (a handful of strings);
+2. pass 2 streams the gene records again and converts them, holding one record
+   at a time.
 
-Peak memory is therefore the two TSV dicts plus one gene record, independent
-of archive size. Decompressing twice costs CPU, not memory.
+Peak memory is therefore the two TSV dicts, the retracted-PMID set and one
+gene record, independent of archive size. Decompressing and parsing twice
+costs CPU, not memory.
 
 A two-pass read needs a re-readable source. A path is reopened. A non-seekable
 binary stream (e.g. an HTTP download) is first spooled, still compressed, to a
@@ -56,13 +59,18 @@ An export is all-or-nothing: any gene record that cannot be converted
 (unparseable JSON, no or unknown headline, a malformed HGNC ID, a record the
 model rejects, a gene missing from triage.tsv or a triage.tsv gene without a
 record) raises :class:`GeneReconcileError`, so nothing is written or loaded.
-The only tolerated skip is an exact duplicate (byte-identical JSON content for
-the same gene in two places); conflicting duplicates are an error.
+The only tolerated skip is an exact duplicate (the same gene record member
+bytes in two places); a copy that differs in any byte is a conflicting
+duplicate and an error. In the TSVs, a gene row repeated with identical values
+is ignored, conflicting rows for one gene are an error, and a repeated TSV
+member is accepted only if byte-identical.
 - actionable: the export has no actionability field -> ``null`` (not decided).
 - provenance: run_id/model_id from the record (manifest ``source_run`` as a
   fallback) and the export ID. Fields the export lacks are ``"unknown"``,
   never guessed (docs/gene-assessment-format.md#unknown-provenance).
-- retracted abstracts are dropped from ``pmids_considered``, from every
+- retracted abstracts (export-wide: a PMID any record marks as retracted is
+  treated as retracted in every gene; collected in pass 1) are dropped from
+  ``pmids_considered``, from every
   supporting-ID list, from ``basis_detail`` (an entry that cites a retracted ID
   is dropped whole, so none of its text is rendered) and from the alias-noise
   flagged call (:func:`is_retracted_item`).
@@ -252,10 +260,11 @@ def _iter_members(path: Path) -> Iterator[Tuple[str, tarfile.TarFile, tarfile.Ta
     """Forward-only walk over regular files: (relative name, archive, member).
 
     Uses ``TarFile.next()`` and clears ``TarFile.members`` after every header:
-    before Python 3.13, ``next()`` appends every header to ``members`` even in
-    stream mode (43k+ TarInfo objects here), and iterating the TarFile itself
-    indexes into that list. From 3.13 stream mode no longer caches them and the
-    clear is a no-op.
+    in CPython 3.11 and 3.12 (checked: 3.11.14, 3.12.12) ``next()`` appends
+    every header to ``members`` even in stream mode (43k+ TarInfo objects
+    here), and iterating the TarFile itself indexes into that list. CPython
+    3.14 (checked: 3.14.2) skips the cache in stream mode, so there the clear is
+    a no-op. Other versions are not assumed either way; the clear is harmless.
     """
     try:
         with tarfile.open(path, mode="r|gz") as archive:
@@ -300,8 +309,17 @@ def _read_tsv(
     rows: Dict[str, Dict[str, str]] = {}
     for row in reader:
         gene = (row.get(key) or "").strip()
-        if gene and gene not in rows:
-            rows[gene] = {k: (v or "").strip() for k, v in row.items() if k}
+        if not gene:
+            continue
+        values = {k: (v or "").strip() for k, v in row.items() if k}
+        previous = rows.get(gene)
+        if previous is None:
+            rows[gene] = values
+        elif previous != values:
+            # Which row is "the" class would be a guess: refuse the export.
+            raise OncoTaggerExportError(f"{name}: conflicting duplicate rows for gene {gene!r}")
+        # else: an identical repeated row (same values in every column) is
+        # tolerated and ignored; it cannot change any decision.
     return rows
 
 
@@ -332,6 +350,22 @@ def is_retracted_item(item: Dict[str, Any]) -> bool:
             return True
     title = str(item.get("title") or "").lstrip().lower()
     return title.startswith(("retracted:", "[retracted"))
+
+
+def _abstract_items(record: Dict[str, Any]) -> List[Dict[str, Any]]:
+    items = record.get("items")
+    abstracts = items.get("abstracts") if isinstance(items, dict) else None
+    return [a for a in abstracts if isinstance(a, dict)] if isinstance(abstracts, list) else []
+
+
+def _record_retracted_pmids(record: Dict[str, Any]) -> set:
+    """PMIDs this record's ``items.abstracts`` mark as retracted."""
+    found = set()
+    for item in _abstract_items(record):
+        pmid = _item_pmid(item)
+        if pmid is not None and is_retracted_item(item):
+            found.add(pmid)
+    return found
 
 
 def _item_pmid(item: Dict[str, Any]) -> Optional[str]:
@@ -387,26 +421,55 @@ _DETAIL_ID_KEYS = (
     "pmids",
     "basis",
     "evidence",
+    "citation",
+    "citations",
+    "reference",
+    "references",
 )
+# Keys whose bare numeric value is read as a PMID (besides "PMID:<n>" anywhere).
+_BARE_PMID_KEYS = frozenset({"pmid", "pmids", "id", "ids", "source_id", "source_ids"})
+_PMID_RE = re.compile(r"[1-9][0-9]{0,9}")
+_MAX_REFERENCE_DEPTH = 8
 
 
-def _referenced_pmids(entry: Dict[str, Any]) -> set:
-    """PMIDs a basis_detail / reviewed entry cites, in any of the plausible keys."""
-    found = set()
+def _referenced_pmids(entry: Any, _depth: int = 0) -> set:
+    """PMIDs a basis_detail / reviewed entry cites, in any of the plausible forms.
+
+    Accepted: ``"PMID:<n>"`` (any case, optional spaces) under any of
+    ``_DETAIL_ID_KEYS``; a bare number (int or digit string) under a pmid/id
+    key (``_BARE_PMID_KEYS``), e.g. a review whose ``id`` is ``"91000009"`` or
+    ``91000009``; and the same forms inside nested objects or lists under
+    those keys (e.g. ``"evidence": {"pmid": ...}``). A bare number under an
+    ``id`` key is treated as a PMID even when it might be another kind of
+    number: this set is only used to DROP entries citing a retracted PMID, so a
+    collision can only hide an entry, never surface a retracted one.
+    """
+    found: set = set()
+    if _depth > _MAX_REFERENCE_DEPTH:
+        return found
+    if isinstance(entry, list):
+        for value in entry:
+            found |= _referenced_pmids(value, _depth + 1)
+        return found
+    if not isinstance(entry, dict):
+        return found
     for key in _DETAIL_ID_KEYS:
         value = entry.get(key)
         values = value if isinstance(value, list) else [value]
         for raw in values:
-            if isinstance(raw, int):
+            if isinstance(raw, (dict, list)):
+                found |= _referenced_pmids(raw, _depth + 1)
+                continue
+            if isinstance(raw, int) and not isinstance(raw, bool):
                 raw = str(raw)
             if not isinstance(raw, str):
                 continue
             text = raw.strip()
-            if text.upper().startswith("PMID:"):
-                text = text[5:].strip()
-            elif key not in ("pmid", "pmids"):
+            if text.upper().startswith("PMID"):
+                text = text[4:].lstrip(" :").strip()
+            elif key not in _BARE_PMID_KEYS:
                 continue
-            if re.fullmatch(r"[1-9][0-9]{0,9}", text):
+            if _PMID_RE.fullmatch(text):
                 found.add(text)
     return found
 
@@ -617,10 +680,14 @@ def convert_record(
     manifest_row: Optional[Dict[str, str]],
     export: ExportInfo,
     stats: Optional[ConversionStats] = None,
+    retracted_in_export: frozenset = frozenset(),
 ) -> GeneAssessment:
     """Map one OncoTagger gene record to a validated GeneAssessment.
 
-    Raises GeneReconcileError when the gene cannot be represented faithfully.
+    ``retracted_in_export`` is every PMID any record of the export marks as
+    retracted (:func:`retracted_pmids`); a PMID retracted in one gene is
+    dropped from every gene. Raises GeneReconcileError when the gene cannot be
+    represented faithfully.
     """
     stats = stats if stats is not None else ConversionStats()
     symbol = str(record.get("gene") or "").strip()
@@ -639,21 +706,18 @@ def convert_record(
     if hgnc_id is not None and not re.fullmatch(r"HGNC:[0-9]+", hgnc_id):
         raise GeneReconcileError(symbol, "malformed_hgnc_id", repr(hgnc_id))
 
-    abstracts = (record.get("items") or {}).get("abstracts") or []
-    retracted = set()
+    retracted = set(retracted_in_export) | _record_retracted_pmids(record)
     considered: List[str] = []
-    for item in abstracts:
-        if not isinstance(item, dict):
-            continue
+    cited: set = set()
+    for item in _abstract_items(record):
         pmid = _item_pmid(item)
         if pmid is None:
             continue
-        if is_retracted_item(item):
-            retracted.add(pmid)
-        elif pmid not in considered:
+        cited.add(pmid)
+        if pmid not in retracted and pmid not in considered:
             considered.append(pmid)
-    considered = [pmid for pmid in considered if pmid not in retracted]
-    stats.retracted_pmids_dropped += len(retracted)
+    # Counted per gene: retracted PMIDs among this gene's own abstracts.
+    stats.retracted_pmids_dropped += len(cited & retracted)
 
     four_class = record.get("four_class") if isinstance(record.get("four_class"), dict) else {}
     record_class = str(four_class.get("class") or record.get("bucket") or "").strip()
@@ -751,21 +815,49 @@ def convert_record(
 class _Tables:
     triage: Dict[str, Dict[str, str]]
     manifest: Dict[str, Dict[str, str]]
+    retracted: frozenset = frozenset()
 
 
 def _read_tables(path: Path) -> _Tables:
-    """Pass 1: only the small TSVs."""
-    triage = manifest = None
+    """Pass 1: the small TSVs, plus the export-wide set of retracted PMIDs.
+
+    A TSV member that appears twice is tolerated only if both copies are
+    byte-identical; otherwise the export is refused. Every gene record is also
+    parsed here (one at a time) to collect the PMIDs any record marks as
+    retracted, so that pass 2 can drop such a PMID from EVERY gene, not only
+    the gene whose abstracts carry the marker. The set is a few strings per
+    retraction (memory stays bounded by it); the cost is parsing each record
+    twice (CPU). Records that do not parse are left to pass 2, which rejects
+    the export with a GeneReconcileError naming the gene.
+    """
+    tsvs: Dict[str, Tuple[str, Dict[str, Dict[str, str]]]] = {}
+    retracted: set = set()
     for relative, archive, member in _iter_members(path):
-        if relative == TRIAGE_TSV:
-            triage = _read_tsv(
-                _read_member(archive, member, MAX_TSV_BYTES), relative, "gene", ("headline",)
-            )
-        elif relative == MANIFEST_TSV:
-            manifest = _read_tsv(_read_member(archive, member, MAX_TSV_BYTES), relative, "gene")
-    if triage is None:
+        if relative in (TRIAGE_TSV, MANIFEST_TSV):
+            data = _read_member(archive, member, MAX_TSV_BYTES)
+            digest = hashlib.sha256(data).hexdigest()
+            if relative in tsvs:
+                if tsvs[relative][0] != digest:
+                    raise OncoTaggerExportError(
+                        f"{path.name}: {relative} appears twice with different content"
+                    )
+                continue
+            if relative == TRIAGE_TSV:
+                tsvs[relative] = (digest, _read_tsv(data, relative, "gene", ("headline",)))
+            else:
+                tsvs[relative] = (digest, _read_tsv(data, relative, "gene"))
+        elif _GENE_RECORD_RE.match(relative):
+            raw = _read_member(archive, member, MAX_GENE_RECORD_BYTES)
+            try:
+                record = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if isinstance(record, dict):
+                retracted |= _record_retracted_pmids(record)
+    if TRIAGE_TSV not in tsvs:
         raise OncoTaggerExportError(f"{path.name}: no {TRIAGE_TSV}")
-    return _Tables(triage=triage, manifest=manifest or {})
+    manifest = tsvs.get(MANIFEST_TSV, ("", {}))[1]
+    return _Tables(triage=tsvs[TRIAGE_TSV][1], manifest=manifest, retracted=frozenset(retracted))
 
 
 def iter_assessments(
@@ -776,12 +868,14 @@ def iter_assessments(
     All-or-nothing (see "Completeness" above): raises GeneReconcileError for any
     gene it cannot convert, for two different records of one gene (by symbol or
     HGNC ID), and, after the last record, for triage.tsv genes that had none.
-    Byte-identical duplicate records are skipped (``exact_duplicate``).
-    Memory: the TSV dicts plus one SHA-256 per gene for duplicate detection.
+    Only byte-identical duplicate records (the same raw member bytes) are
+    skipped (``exact_duplicate``); a copy that differs in any byte, even only
+    whitespace or key order, is a conflicting duplicate.
+    Memory: the TSV dicts, the retracted-PMID set, and one SHA-256 per gene.
     """
     stats = stats if stats is not None else ConversionStats()
     tables = _read_tables(path)
-    by_symbol: Dict[str, str] = {}  # upper symbol -> sha256 of the raw record
+    by_symbol: Dict[str, str] = {}  # upper symbol -> sha256 of the raw member bytes
     by_hgnc: Dict[str, str] = {}  # hgnc id -> upper symbol
     for relative, archive, member in _iter_members(path):
         if not _GENE_RECORD_RE.match(relative):
@@ -794,7 +888,7 @@ def iter_assessments(
         if not isinstance(record, dict):
             raise GeneReconcileError(relative, "not_a_json_object")
         symbol = str(record.get("gene") or "").strip()
-        digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(raw).hexdigest()
         previous = by_symbol.get(symbol.upper())
         if previous is not None:
             if previous == digest:
@@ -802,7 +896,12 @@ def iter_assessments(
                 continue
             raise GeneReconcileError(symbol, "conflicting_duplicate_records", relative)
         assessment = convert_record(
-            record, tables.triage.get(symbol), tables.manifest.get(symbol), export, stats
+            record,
+            tables.triage.get(symbol),
+            tables.manifest.get(symbol),
+            export,
+            stats,
+            retracted_in_export=tables.retracted,
         )
         hgnc_id = assessment.gene.hgnc_id
         if hgnc_id and by_hgnc.get(hgnc_id, symbol.upper()) != symbol.upper():
@@ -836,17 +935,33 @@ def export_info(
     )
 
 
-def write_jsonl(records: Iterable[GeneAssessment], out: Path) -> int:
-    """Write records to ``out`` atomically (temp file + rename); returns the count."""
+def _temp_beside(out: Path) -> Tuple[IO[str], Path]:
+    """A new, uniquely named temp file in ``out``'s directory (same filesystem)."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + ".partial")
+    fd, name = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.", suffix=".tmp")
+    return os.fdopen(fd, "w", encoding="utf-8"), Path(name)
+
+
+def _promote(handle: IO[str], tmp: Path, out: Path) -> None:
+    handle.flush()
+    os.fsync(handle.fileno())
+    handle.close()
+    os.replace(tmp, out)
+
+
+def write_jsonl(records: Iterable[GeneAssessment], out: Path) -> int:
+    """Write records to ``out`` atomically (unique temp file + rename); returns the count.
+
+    On any failure the temp file is removed and an existing ``out`` is untouched.
+    """
+    handle, tmp = _temp_beside(out)
     count = 0
     try:
-        with open(tmp, "w", encoding="utf-8") as handle:
+        with handle:
             for record in records:
                 handle.write(record.model_dump_json() + "\n")
                 count += 1
-        os.replace(tmp, out)
+            _promote(handle, tmp, out)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -857,33 +972,50 @@ def write_jsonl(records: Iterable[GeneAssessment], out: Path) -> int:
 
 
 async def _load_mysql(path: Path, info: ExportInfo, out: Optional[Path], stats: ConversionStats):
+    """Load into MySQL; with ``out``, also write the JSONL from the same conversion.
+
+    The JSONL goes to a uniquely named temp file beside ``out`` while the
+    records stream into the staging table. It is renamed to ``out`` only after
+    ``load_export`` returns ``loaded``, i.e. after the staging table was swapped
+    in and recorded. If conversion, staging, the swap or anything else fails,
+    the temp file is removed and an existing ``out`` is left untouched.
+    """
     from src.pipeline.assessment_store import AssessmentStore
 
     store = await AssessmentStore.create()
+    handle: Optional[IO[str]] = None
+    tmp: Optional[Path] = None
     try:
         await store.ensure_schema()
+        if out is None:
+            return await store.load_export(info, iter_assessments(path, info, stats))
+        handle, tmp = _temp_beside(out)
+        complete = []
 
         def records() -> Iterator[GeneAssessment]:
-            if out is None:
-                yield from iter_assessments(path, info, stats)
-                return
-            # Write the JSONL as the records stream into MySQL (one conversion).
-            tmp = out.with_name(out.name + ".partial")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with open(tmp, "w", encoding="utf-8") as handle:
-                    for record in iter_assessments(path, info, stats):
-                        handle.write(record.model_dump_json() + "\n")
-                        yield record
-                os.replace(tmp, out)
-            finally:
-                tmp.unlink(missing_ok=True)
+            # One conversion feeds both MySQL and the JSONL temp file.
+            for record in iter_assessments(path, info, stats):
+                handle.write(record.model_dump_json() + "\n")
+                yield record
+            complete.append(True)
 
         result = await store.load_export(info, records())
-        if out is not None and result.status == "already_loaded":
+        if result.status == "loaded":
+            if not complete:  # pragma: no cover - load_export always drains the records
+                raise RuntimeError("load_export published without reading every record")
+            _promote(handle, tmp, out)
+            tmp = None
+        else:  # already_loaded: nothing was converted; write the file on its own
+            handle.close()
+            tmp.unlink(missing_ok=True)
+            tmp = None
             write_jsonl(iter_assessments(path, info, stats), out)
         return result
     finally:
+        if handle is not None and not handle.closed:
+            handle.close()
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
         await store.close()
 
 
