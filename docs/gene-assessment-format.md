@@ -218,7 +218,9 @@ For a gene that has a usable record, in either annotation mode:
 3. One rationale call writes the rationale and summary over the fetched records. Full mode uses the
    full prompt and tool; core mode uses a compact prompt and tool (one-sentence rationale, 1-2
    sentence summary, no quotes/pathways/class), core token budget and abstract truncation, and
-   produces the core output shape (no evidence cards). Its output is validated first, against the
+   produces the core output shape (no evidence cards). Both prompts, and the tool's `gene_summary`
+   description, require inline citations **only** as `[PMID:n]` or `[PMID:n, PMID:m]`. Its output is
+   validated first, against the
    fields the selected mode's tool offers: anything else (for example `supporting_quotes`,
    `signaling_pathways` or `gene_class` in core mode) is dropped, never used, and listed in
    `external_assessment.dropped_output_fields`. Dropping rather than failing keeps a usable core
@@ -228,16 +230,21 @@ For a gene that has a usable record, in either annotation mode:
      apply.
    - **Prose:** PMID *citations* written in the rationale, summary or other text fields that did
      not survive the checker are removed, and listed in `removed_inline_pmids` with an
-     `unverified_inline_pmids_removed` flag. Only explicit citation syntax is touched, by two rules:
-     - a **citation group**, a parenthesised or bracketed span that starts with a PMID label and
-       holds only PMIDs and separators (`(PMID 1; 2, 3)`, `[PMIDs 1, 2 and 3]`,
-       `(PMID 1; PMID 2)`): every number in it is a PMID, whatever its length;
-     - in **free prose**, a number counts only with its own label right before it (`PMID 1`,
-       `PMID:1`, `PMID #1`, `PMID=1`, `PMID-1`, `PMID no. 1`) or as the ID in a PubMed link
-       (`pubmed.ncbi.nlm.nih.gov/<id>`, `www.ncbi.nlm.nih.gov/pubmed/<id>`).
+     `unverified_inline_pmids_removed` flag. This is a safety net behind the prompt's format. Only
+     explicit citation syntax is touched, by fixed rules. Separators are `,` `;` `and` `, and` `or`
+     `, or` `&` `/`, with optional whitespace.
+     - A **citation group** is a parenthesised or bracketed span that starts with a PMID label and
+       holds only PMIDs and separators (`[PMID:1, PMID:2]`, `(PMID 1; 2, 3)`,
+       `(PMIDs 1, 2, and 3)`). Every number in it is a PMID, whatever its length. A rebuilt
+       `[PMID:n]` group keeps that style.
+     - A **plural** label (`PMIDs`) starts a list, in prose or brackets. Every number joined by
+       separators is a PMID, up to the first other token (`PMIDs 1, 2, and 3 agree`).
+     - A **singular** label (`PMID 1`, `PMID:1`, `PMID #1`, `PMID=1`, `PMID-1`, `PMID no. 1`)
+       covers only the next number. A further number counts only with its own label.
+     - The ID in a PubMed link (`pubmed.ncbi.nlm.nih.gov/<id>`, `www.ncbi.nlm.nih.gov/pubmed/<id>`).
 
-     Bare numbers are never removed, even after "and" or a comma, or when they equal a rejected PMID
-     ("a cohort of 90000019 patients" and "PMID 1234567 and 1000000 records" keep their numbers).
+     Any other number is prose and is never removed, even when it equals a rejected PMID ("a cohort
+     of 90000019 patients", "PMID 1234567 and 1000000 records", "in 2019" keep their numbers).
    - If removing citations leaves the rationale or summary empty or without prose, the result is
      `rationale_invalid` (see 6). An optional field that was only citations is dropped.
 4. `cancer_associated` is set from `cancer_relevant`. The bucket, levels, `actionable` and
@@ -263,11 +270,12 @@ For a gene that has a usable record, in either annotation mode:
    - `assessment_id`, compared exactly, so IDs that differ only in case are different;
    - the **effective** rationale model, meaning the model that actually serves the call after any
      Bedrock mapping;
-   - the prompt identity: the per-mode prompt version (`assessment-rationale-v3`,
-     `assessment-rationale-core-v3`) plus a hash of the system prompt, tool definition, token budget
-     and abstract truncation (e.g. `assessment-rationale-core-v3+486acabd40cb`). Core and full results
-     never share a row, and changing `CORE_SYNTHESIS_MAX_TOKENS` or `CORE_SYNTHESIS_ABSTRACT_CHARS`
-     never reuses an old one;
+   - the prompt identity `<version>+<fingerprint>`: the per-mode prompt version
+     (`assessment-rationale-v4`, `assessment-rationale-core-v4`) plus a 12-hex hash of the system
+     prompt, tool definition, token budget and abstract truncation. Core and full results never
+     share a row, and changing `CORE_SYNTHESIS_MAX_TOKENS` or `CORE_SYNTHESIS_ABSTRACT_CHARS` never
+     reuses an old one. Both parts are also in each result's provenance
+     (`external_assessment.rationale_prompt_version`, `rationale_prompt_fingerprint`);
    - the normalized tumor type;
    - the effective paper cap.
 
@@ -288,7 +296,9 @@ python -m benchmarks.run_benchmark --assessment-file <file> --no-judge --output 
 This runs ACGC's holdout in three arms: normal, assessment mode with the Haiku rationale model, and
 assessment mode with the Opus rationale model. It reports latency next to ACGC's metrics and records
 each arm's effective model and the export's holdout coverage. `--mode core` is honoured: every arm
-runs core mode.
+runs core mode. Every arm is scored with the holdout-symbol → resolved-symbol map from the same
+resolution, so a renamed gene, annotated under its current symbol, is matched instead of scored as
+missing.
 
 It refuses these before running anything:
 
@@ -305,8 +315,11 @@ It refuses these before running anything:
 - `--local` (local CLI backends ignore the requested model)
 - `--results`, `--results-csv` or `--route local`
 
-After the run, each assessment arm must have used at least one assessment (`assessed_genes > 0`).
-If one did not, the report is marked invalid (`valid: false`, `invalid_reasons`) and the remaining
+Each arm reports `assessed_genes` (an external verdict was attached) and `completed_rationales`
+(the model wrote a rationale that was used) separately, with the incomplete ones counted by status.
+After the run, each assessment arm must have `assessed_genes > 0` and `completed_rationales > 0`,
+because an arm whose every fetch or model call failed never measured its model. If either check
+fails, the report is marked invalid (`valid: false`, `invalid_reasons`) and the remaining
 arms are not run. The command writes `--output` but prints no comparison, and exits 1.
 
 The standalone benchmark (without `--assessment-file`) always forces assessment mode off, so it
