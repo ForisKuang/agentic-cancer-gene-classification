@@ -1089,10 +1089,23 @@ async def test_fetched_pmid_rejected_for_gene_ambiguity_is_not_cited(monkeypatch
         # free prose: only a number with its own label counts (review round 3 regressions)
         ("Seen in PMID 1111111 and 30 patients.", "Seen in and 30 patients.", ["1111111"]),
         ("Data from PMID 1234567 and 1000000 records.", "Data from and 1000000 records.", ["1234567"]),
-        ("PMIDs 1111111, 3333333 and 2222222 agree.", "3333333 and 2222222 agree.", ["1111111"]),
+        ("In 2019, PMID 1111111 showed it.", "In 2019, showed it.", ["1111111"]),
+        ("Shown by PMID 1111111 in 30 patients in 2019.", "Shown by in 30 patients in 2019.", ["1111111"]),
+        # a PLURAL label starts a list: every joined number is a PMID (review round 4)
+        ("PMIDs 1111111, 3333333 and 2222222 agree.", "PMID 2222222 agree.", ["1111111", "3333333"]),
+        ("PMIDs 1111111, 3333333, and 2222222 agree.", "PMID 2222222 agree.", ["1111111", "3333333"]),
+        ("PMIDs 1111111, 3333333, or 2222222 agree.", "PMID 2222222 agree.", ["1111111", "3333333"]),
+        ("PMIDs 2222222 and 12345 in 30 patients.", "PMID 2222222 in 30 patients.", ["12345"]),
+        ("PMIDs 2222222 & 4444444; PMID 1111111.", "PMID 2222222.", ["4444444", "1111111"]),
         ("Data from PMID 2222222 and 1000000 records.", "Data from PMID 2222222 and 1000000 records.", []),
         # a citation group: every number is a PMID, whatever its length
         ("Evidence (PMIDs 1234567, 12345).", "Evidence.", ["1234567", "12345"]),
+        ("Evidence (PMIDs 2222222, 12345, and 12346).", "Evidence (PMID 2222222).", ["12345", "12346"]),
+        ("Evidence (PMIDs 1234567, 12345, and 12346).", "Evidence.", ["1234567", "12345", "12346"]),
+        # the prompt's format: a rebuilt group keeps the [PMID:n] style
+        ("See [PMID:1111111, PMID:2222222].", "See [PMID:2222222].", ["1111111"]),
+        ("See [PMID:1111111].", "See.", ["1111111"]),
+        ("See [PMID:2222222, PMID:4444444].", "See [PMID:2222222].", ["4444444"]),
         ("Evidence (PMID 2222222; 12345, 7).", "Evidence (PMID 2222222).", ["12345", "7"]),
         ("Evidence [PMIDs 1111111, 2222222 or 30].", "Evidence [PMID 2222222].", ["1111111", "30"]),
         # not a group (other text inside): only labelled numbers count
@@ -1183,3 +1196,24 @@ async def test_mysql_assessment_cache_round_trip_is_isolated_from_gene_cache(mys
     stored = await mysql_store.get_assessment_annotation("SYNTHGENE1", **key)
     assert stored["annotation"]["citations"] == ["90000001"]
     assert await mysql_store.get_gene_annotation("SYNTHGENE1") is None
+
+
+@pytest.mark.parametrize("mode", ["full", "core"])
+def test_prompt_and_tool_require_the_bracketed_pmid_citation_format(mode):
+    assert assessment_mode.INLINE_CITATION_RULE in assessment_mode.system_prompt(mode)
+    summary = assessment_mode.assessment_tool(mode)["input_schema"]["properties"]["gene_summary"]
+    assert "[PMID:n]" in summary["description"] and "(PMID XXXXXXXX)" not in summary["description"]
+
+
+async def test_prompt_fingerprint_is_in_provenance_and_tracks_the_config(efetch_calls, llm, monkeypatch):
+    llm.response = {**_GOOD, "citations": ["90000001"]}
+    annotation = await assessment_mode.annotate_gene_from_assessment(
+        gene="SYNTHGENE1", fusions=[], assessment=_assessment("SYNTHGENE1"), in_oncokb=False,
+        cancer_type_prevalence=None, gene_identity=None, mode="core",
+    )
+    ext = _ext(annotation)
+    fingerprint = assessment_mode.prompt_fingerprint("core")
+    assert ext.rationale_prompt_fingerprint == fingerprint and len(fingerprint) == 12
+    assert assessment_mode.prompt_identity("core") == f"{ext.rationale_prompt_version}+{fingerprint}"
+    monkeypatch.setattr(assessment_mode.settings, "core_synthesis_abstract_chars", 7)
+    assert assessment_mode.prompt_fingerprint("core") != fingerprint

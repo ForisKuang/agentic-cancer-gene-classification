@@ -90,6 +90,12 @@ class ExternalAssessment(BaseModel):
         default=None, description="Model that actually served the rationale call (None: no call made)."
     )
     rationale_prompt_version: str
+    rationale_prompt_fingerprint: str = Field(
+        description=(
+            "12-hex SHA-256 of the effective rationale config (system prompt, tool, token budget, "
+            "abstract truncation); with rationale_prompt_version it forms the cache identity."
+        ),
+    )
     annotation_mode: Literal["full", "core"] = Field(
         default="full", description="Annotation mode of the request (core: compact prompt and output)."
     )

@@ -65,8 +65,16 @@ from src.pipeline.synthesis import (
 logger = logging.getLogger(__name__)
 
 # Bump when the prompt, tool or post-processing changes: it is part of the cache key.
-ASSESSMENT_PROMPT_VERSION = "assessment-rationale-v3"
-ASSESSMENT_CORE_PROMPT_VERSION = "assessment-rationale-core-v3"
+ASSESSMENT_PROMPT_VERSION = "assessment-rationale-v4"
+ASSESSMENT_CORE_PROMPT_VERSION = "assessment-rationale-core-v4"
+
+# The only inline citation format the rationale prompts allow (both modes). The
+# scrubber below stays as a safety net for anything else the model writes.
+INLINE_CITATION_RULE = (
+    "Cite inline ONLY as [PMID:n] for one paper or [PMID:n, PMID:m] for several, e.g. "
+    "[PMID:12345678]. Never write a PMID any other way: no \"PMID 123\", no \"PMIDs 1, 2\", "
+    "no bare PMID numbers, no PubMed links."
+)
 
 ASSESSMENT_SYSTEM_PROMPT = """\
 You write the curator-facing rationale for one row of the OncoKB MSK TARGET Gene Triaging database.
@@ -80,7 +88,7 @@ You will receive the abstracts the assessor's decisions rest on (each with its P
   verdict — evidence types (structural-variant, expression, mutation, methylation, copy-number,
   functional, clinical) and cancer types.
 - `gene_summary`: 2-5 sentences grounded only in the supplied abstracts, citing PMIDs inline as
-  (PMID XXXXXXXX).
+  [PMID:n] or [PMID:n, PMID:m].
 - `citations`: the strongest supporting PMIDs, ONLY from the supplied abstracts.
 - `abstracts_support_cancer_association`: your OWN reading of the supplied abstracts alone, regardless
   of the external verdict — true only if they credibly link this gene to cancer biology.
@@ -89,6 +97,7 @@ You will receive the abstracts the assessor's decisions rest on (each with its P
 
 ## Hard constraints — never violate these:
 - Do NOT invent, guess, or recall PMIDs from memory. Cite only PMIDs in the supplied abstracts.
+- {citation_rule}
 - Do NOT use background knowledge or curated databases (OncoKB, COSMIC, etc.) to fill gaps. If the
   abstracts do not support the external verdict, say so plainly; never manufacture support.
 - Use the HGNC identity to avoid same-symbol ambiguity; do not cite papers about a different entity
@@ -97,7 +106,7 @@ You will receive the abstracts the assessor's decisions rest on (each with its P
 - Do not assign a certainty/probability score.
 End the `gene_summary` with: "(Verdict from an external rule-based assessment; ACGC wrote this summary
 from the assessment's supporting abstracts.)"
-"""
+""".format(citation_rule=INLINE_CITATION_RULE)
 
 ASSESSMENT_CORE_SYSTEM_PROMPT = """\
 You write the compact, latency-sensitive rationale for one row of the OncoKB MSK TARGET Gene Triaging
@@ -107,7 +116,8 @@ The gene's cancer-relevance verdict was ALREADY assigned by an external, rule-ba
 below as provenance). You do not re-decide it. Call the `annotate_gene` tool with:
 - `cancer_association_rationale`: one concise sentence on whether the supplied abstracts support the
   external verdict, naming evidence type(s) and cancer context.
-- `gene_summary`: 1-2 concise sentences grounded only in the supplied abstracts, with inline PMIDs.
+- `gene_summary`: 1-2 concise sentences grounded only in the supplied abstracts, citing PMIDs inline
+  as [PMID:n] or [PMID:n, PMID:m].
 - `citations`: the strongest supporting PMIDs, ONLY from the supplied abstracts.
 - `abstracts_support_cancer_association`: your OWN reading of the supplied abstracts alone, regardless
   of the external verdict.
@@ -117,8 +127,9 @@ Do not produce supporting quotes, pathways, prevalence, gene class, or extended 
 Never invent PMIDs, recall them from memory, or use facts outside the supplied abstracts (no OncoKB,
 COSMIC or other background knowledge). Abstracts marked [PREPRINT – not peer-reviewed] are weaker
 support. Do not assign a certainty/probability score.
+{citation_rule}
 End the `gene_summary` with: "(Verdict from an external rule-based assessment.)"
-"""
+""".format(citation_rule=INLINE_CITATION_RULE)
 
 _REQUIRED_TEXT = ("cancer_association_rationale", "gene_summary")
 _OPTIONAL_TEXT = ("cancer_type_prevalence", "gene_class", "signaling_pathways")
@@ -145,6 +156,13 @@ def assessment_tool(mode: AnnotationMode = "full") -> dict:
     base = CORE_ANNOTATE_TOOL if mode == "core" else ANNOTATE_TOOL
     properties = dict(base["input_schema"]["properties"])
     properties.pop("cancer_associated", None)
+    properties["gene_summary"] = {
+        **properties["gene_summary"],
+        "description": (
+            ("2-5 sentence" if mode == "full" else "1-2 concise sentence")
+            + " summary grounded only in the supplied abstracts. " + INLINE_CITATION_RULE
+        ),
+    }
     properties["abstracts_support_cancer_association"] = {
         "type": "boolean",
         "description": (
@@ -186,13 +204,12 @@ def abstract_chars(mode: AnnotationMode = "full") -> Optional[int]:
     return settings.core_synthesis_abstract_chars if mode == "core" else None
 
 
-def prompt_identity(mode: AnnotationMode = "full") -> str:
-    """Cache identity of the rationale call: prompt version + a hash of its effective config.
+def prompt_fingerprint(mode: AnnotationMode = "full") -> str:
+    """12-hex SHA-256 of the rationale call's effective config.
 
-    The hash covers the system prompt, the tool definition, the token budget
-    and the abstract truncation, so changing any of them (including the
-    CORE_SYNTHESIS_* settings) never reuses an old row. Fits the store's
-    64-character prompt_version column.
+    Covers the system prompt, the tool definition, the token budget and the
+    abstract truncation, so it changes whenever any of them (including the
+    CORE_SYNTHESIS_* settings) does.
     """
     config = {
         "system": system_prompt(mode),
@@ -200,8 +217,16 @@ def prompt_identity(mode: AnnotationMode = "full") -> str:
         "max_tokens": max_tokens(mode),
         "abstract_chars": abstract_chars(mode),
     }
-    digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:12]
-    return f"{prompt_version(mode)}+{digest}"
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def prompt_identity(mode: AnnotationMode = "full") -> str:
+    """Cache identity of the rationale call: "<prompt version>+<prompt fingerprint>".
+
+    Changing the prompt, tool or limits never reuses an old row. Fits the
+    store's 64-character prompt_version column.
+    """
+    return f"{prompt_version(mode)}+{prompt_fingerprint(mode)}"
 
 
 def rationale_model() -> str:
@@ -412,24 +437,32 @@ def validate_tool_output(
     return clean, None
 
 
-# Explicit citation syntax only. Two rules, no length heuristics:
+# Safety net behind the prompt's "[PMID:n]" citation format. Explicit
+# citation syntax only, by deterministic rules (no length heuristics):
 #
 # 1. A citation GROUP is a parenthesised/bracketed span that starts with a
 #    PMID label and contains nothing but PMIDs and separators, e.g.
-#    "(PMID 1; 2, 3)", "[PMIDs 1, 2 and 3]", "(PMID 1; PMID 2)". Every number
-#    in it is a PMID, whatever its length.
-# 2. In free prose, a number counts only when its OWN label immediately
-#    precedes it ("PMID 1", "PMID:1", "PMID #1", "PMID=1", "PMID-1",
-#    "PMID no. 1"), or it is the ID in a PubMed link. A number after "and",
-#    a comma etc. is never a PMID outside a group: "a cohort of 90000019
-#    patients" and "PMID 1234567 and 1000000 records" keep their numbers.
+#    "[PMID:1, PMID:2]", "(PMID 1; 2, 3)", "(PMIDs 1, 2, and 3)". Every number
+#    in it is a PMID.
+# 2. A PLURAL label ("PMIDs") starts a list, in prose or brackets: every
+#    following number joined by separators is a PMID, up to the first token
+#    that is neither ("PMIDs 1, 2, and 3 agree" -> 1, 2, 3).
+# 3. A SINGULAR label ("PMID 1", "PMID:1", "PMID #1", "PMID=1", "PMID-1",
+#    "PMID no. 1") applies only to the next number; a further number counts
+#    only with its own label ("PMID 1234567 and 1000000 records" keeps
+#    1000000).
+# 4. The ID in a PubMed link.
+# Separators: "," ";" "and" ", and" "or" ", or" "&" "/", optional whitespace.
+# Any other number is prose ("a cohort of 90000019 patients", "in 2019").
 _PMID_LABEL = r"\bPMIDs?\s*(?:[:#=\-]|no\.?|nos\.?)?\s*#?\s*"
-_PMID_SEPARATOR = r"\s*(?:,|;|/|&|\band\b|\bor\b)\s*"
+_PMIDS_LABEL = r"\bPMIDs\s*(?:[:#=\-]|nos?\.?)?\s*#?\s*"
+_PMID_SEPARATOR = r"\s*(?:,\s*(?:and|or)\b|,|;|/|&|\band\b|\bor\b)\s*"
+_PMID_LIST = rf"\d{{1,10}}(?!\d)(?:{_PMID_SEPARATOR}(?:{_PMID_LABEL})?\d{{1,10}}(?!\d))*"
 _PMID_GROUP = re.compile(
-    rf"(?P<open>[(\[])\s*(?P<body>{_PMID_LABEL}\d{{1,10}}(?!\d)"
-    rf"(?:{_PMID_SEPARATOR}(?:{_PMID_LABEL})?\d{{1,10}}(?!\d))*)\s*(?P<close>[)\]])",
+    rf"(?P<open>[(\[])\s*(?P<body>{_PMID_LABEL}{_PMID_LIST})\s*(?P<close>[)\]])",
     re.IGNORECASE,
 )
+_PMIDS_PLURAL = re.compile(rf"{_PMIDS_LABEL}{_PMID_LIST}", re.IGNORECASE)
 _PMID_LABELLED = re.compile(rf"{_PMID_LABEL}(\d{{1,10}})(?!\d)", re.IGNORECASE)
 _PAIRS = {"(": ")", "[": "]"}
 # PubMed links: pubmed.ncbi.nlm.nih.gov/<id> and the old www.ncbi.nlm.nih.gov/pubmed/<id>.
@@ -443,12 +476,26 @@ _PUBMED_URL = re.compile(
 def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
     """Remove PMID citations from prose unless they survived the citation checker.
 
-    Only explicit citation syntax is touched (see the two rules above):
-    citation groups keep their verified IDs and lose the rest; a labelled
-    mention or PubMed link to an unverified ID is removed (a markdown link
-    keeps its text). Text with nothing to remove is returned exactly as written.
+    Only explicit citation syntax is touched (see the rules above): groups
+    and plural lists keep their verified IDs and lose the rest; a singular
+    labelled mention or PubMed link to an unverified ID is removed (a
+    markdown link keeps its text). Text with nothing to remove is returned
+    exactly as written.
     """
     removed: List[str] = []
+
+    def keep_verified(ids: List[str]) -> Optional[List[str]]:
+        """None: all verified (leave as written); else the verified subset."""
+        keep = [i for i in ids if i in verified]
+        if len(keep) == len(ids):
+            return None
+        removed.extend(i for i in ids if i not in verified)
+        return keep
+
+    def relabel(keep: List[str], canonical: bool = False) -> str:
+        if canonical:  # keep the prompt's [PMID:n, PMID:m] style
+            return ", ".join(f"PMID:{i}" for i in keep)
+        return ("PMID " if len(keep) == 1 else "PMIDs ") + ", ".join(keep)
 
     def url(match: re.Match) -> str:
         if match.group(1) in verified:
@@ -458,16 +505,18 @@ def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
 
     def group(match: re.Match) -> str:
         if _PAIRS[match.group("open")] != match.group("close"):
-            return match.group(0)  # "(PMID 1]" is not a group; rule 2 still applies
-        ids = re.findall(r"\d{1,10}", match.group("body"))
-        keep = [i for i in ids if i in verified]
-        if len(keep) == len(ids):
-            return match.group(0)  # all verified: leave the text exactly as written
-        removed.extend(i for i in ids if i not in verified)
-        if not keep:
-            return ""
-        label = "PMID " if len(keep) == 1 else "PMIDs "
-        return match.group("open") + label + ", ".join(keep) + match.group("close")
+            return match.group(0)  # "(PMID 1]" is not a group; the other rules still apply
+        keep = keep_verified(re.findall(r"\d{1,10}", match.group("body")))
+        if keep is None:
+            return match.group(0)
+        canonical = re.fullmatch(r"PMID:\d+(?:,\s*PMID:\d+)*", match.group("body").strip()) is not None
+        return match.group("open") + relabel(keep, canonical) + match.group("close") if keep else ""
+
+    def plural(match: re.Match) -> str:
+        keep = keep_verified(re.findall(r"\d{1,10}", match.group(0)))
+        if keep is None:
+            return match.group(0)
+        return relabel(keep) if keep else ""
 
     def labelled(match: re.Match) -> str:
         if match.group(1) in verified:
@@ -478,6 +527,7 @@ def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
     out = _PUBMED_URL.sub(url, text)
     out = re.sub(r"\[([^\]]*)\]\(\s*\)", r"\1", out)  # [text]() left by a removed link
     out = _PMID_GROUP.sub(group, out)
+    out = _PMIDS_PLURAL.sub(plural, out)
     out = _PMID_LABELLED.sub(labelled, out)
     if removed:
         for open_, close in _PAIRS.items():
@@ -593,6 +643,7 @@ def _external_assessment(
         rationale_status=status,
         rationale_model=model,
         rationale_prompt_version=prompt_version(mode),
+        rationale_prompt_fingerprint=prompt_fingerprint(mode),
         annotation_mode=mode,
         acgc_cancer_associated=acgc_cancer_associated,
         acgc_insufficient_evidence=acgc_insufficient,

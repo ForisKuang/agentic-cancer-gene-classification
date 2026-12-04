@@ -237,6 +237,11 @@
       "description": "Model that actually served the rationale call (None: no call made).",
       "title": "Rationale Model"
     },
+    "rationale_prompt_fingerprint": {
+      "description": "12-hex SHA-256 of the effective rationale config (system prompt, tool, token budget, abstract truncation); with rationale_prompt_version it forms the cache identity.",
+      "title": "Rationale Prompt Fingerprint",
+      "type": "string"
+    },
     "rationale_prompt_version": {
       "title": "Rationale Prompt Version",
       "type": "string"
@@ -306,7 +311,8 @@
     "bucket_rule",
     "cancer_relevant",
     "rationale_status",
-    "rationale_prompt_version"
+    "rationale_prompt_version",
+    "rationale_prompt_fingerprint"
   ],
   "title": "ExternalAssessment",
   "type": "object"
