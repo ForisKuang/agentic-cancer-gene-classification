@@ -54,7 +54,10 @@ same resolution, so a renamed gene is matched rather than scored as missing.
 After the run, every assessment arm must have used at least one assessment
 (assessed_genes > 0) and completed at least one model-written rationale
 (completed_rationales > 0; incomplete ones are counted per status, e.g.
-pmid_fetch_failed). Otherwise the report is marked invalid
+pmid_fetch_failed). Both are counted on the scored holdout predictions, the
+same aligned predictions the metrics use, so an unscored fusion partner does
+not count; pipeline-wide counts are reported separately as pipeline_wide.
+Otherwise the report is marked invalid
 (report["valid"] is False, with report["invalid_reasons"]), the remaining
 arms are not run, and run_benchmark.main writes the report but prints no
 comparison and exits 1.
@@ -296,10 +299,7 @@ def latency_summary(pipeline_result: Dict, wall_clock_ms: float) -> Dict[str, An
     }
 
 
-def assessment_summary(pipeline_result: Dict) -> Dict[str, Any]:
-    """assessed_genes: annotations carrying an external verdict. completed_rationales: those whose
-    rationale the model actually wrote (rationale_status "complete"); the rest by status."""
-    annotations = pipeline_result.get("annotations", [])
+def _rationale_counts(annotations: List[Dict]) -> Dict[str, Any]:
     assessed = [a for a in annotations if a.get("external_assessment")]
     statuses = [a["external_assessment"].get("rationale_status") or "unknown" for a in assessed]
     incomplete: Dict[str, int] = {}
@@ -310,15 +310,32 @@ def assessment_summary(pipeline_result: Dict) -> Dict[str, Any]:
         "assessed_genes": len(assessed),
         "completed_rationales": statuses.count("complete"),
         "incomplete_rationales": dict(sorted(incomplete.items())),
+    }
+
+
+def assessment_summary(scored: List[Dict], pipeline_annotations: List[Dict]) -> Dict[str, Any]:
+    """Assessment counts over the SCORED holdout predictions (what the metrics see).
+
+    ``scored`` is _align_predictions' output (one prediction per holdout row,
+    after the rename map), de-duplicated by gene. assessed_genes: an external
+    verdict is attached; completed_rationales: the model wrote a rationale
+    that was used (rationale_status "complete"); the rest by status. The
+    validity check uses these. ``pipeline_wide`` counts every annotation the
+    run produced, including unscored fusion partners: for information only.
+    """
+    unique = list({id(a): a for a in scored}.values())
+    by_gene = list({a.get("gene"): a for a in unique}.values())
+    assessed = [a for a in by_gene if a.get("external_assessment")]
+    return {
+        **_rationale_counts(by_gene),
         "disagreements": sorted(
             a["gene"] for a in assessed if a["external_assessment"].get("disagreement")
         ),
         "dropped_pmids": sum(len(a["external_assessment"].get("dropped_pmids", [])) for a in assessed),
         "mean_verified_citations": (
-            round(statistics.fmean(len(a.get("citations", [])) for a in annotations), 2)
-            if annotations
-            else None
+            round(statistics.fmean(len(a.get("citations", [])) for a in by_gene), 2) if by_gene else None
         ),
+        "pipeline_wide": {"annotations": len(pipeline_annotations), **_rationale_counts(pipeline_annotations)},
     }
 
 
@@ -328,12 +345,13 @@ def _invalid_arm_reason(arm: str, summary: Dict[str, Any]) -> Optional[str]:
         return None
     if summary["assessed_genes"] == 0:
         return (
-            f"arm {arm} used no assessment (assessed_genes = 0): it was a normal-pipeline run, so "
-            "the comparison is not valid"
+            f"arm {arm} used no assessment for a scored holdout gene (assessed_genes = 0): it was a "
+            "normal-pipeline run, so the comparison is not valid"
         )
     if summary["completed_rationales"] == 0:
         return (
-            f"arm {arm} completed no rationale ({summary['assessed_genes']} assessed, incomplete: "
+            f"arm {arm} completed no rationale for a scored holdout gene ({summary['assessed_genes']} "
+            f"assessed, incomplete: "
             f"{summary['incomplete_rationales']}): its model never wrote a used rationale, so the "
             "model comparison is not valid"
         )
@@ -351,6 +369,7 @@ async def run_assessment_arms(
     mode: str = "full",
 ) -> Dict[str, Any]:
     from benchmarks.run_benchmark import (
+        _align_predictions,
         _get_fusions_from_holdout,
         _run_pipeline,
         load_holdout,
@@ -400,7 +419,11 @@ async def run_assessment_arms(
             "settings": {k: v for k, v in values.items() if k != "assessment_mode_file"},
             "effective_rationale_model": effective[arm],
             "latency": latency_summary(pipeline_result, wall_clock_ms),
-            "assessment": assessment_summary(pipeline_result),
+            # Counted on the same aligned holdout predictions the metrics are scored on.
+            "assessment": assessment_summary(
+                _align_predictions(holdout, pipeline_result, symbol_map)[0],
+                pipeline_result.get("annotations", []),
+            ),
             "categorical_metrics": metrics,
             "judge_aggregate": (judge or {}).get("aggregate"),
             "per_gene_report": per_gene,

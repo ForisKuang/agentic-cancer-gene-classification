@@ -60,12 +60,13 @@ def resolver(monkeypatch):
         calls.append(list(inputs))
         gene_map = _GeneMap()
         for value in inputs:
-            canonical, hgnc_id = table.get(value, (value, None))
-            gene_map[canonical] = (
-                ResolvedGene(input_symbol=value, canonical_symbol=canonical, hgnc_id=hgnc_id,
-                             resolved=hgnc_id is not None),
-                [value],
-            )
+            for part in value.split("::"):  # fusions: each partner is resolved
+                canonical, hgnc_id = table.get(part, (part, None))
+                gene_map.setdefault(canonical, (
+                    ResolvedGene(input_symbol=part, canonical_symbol=canonical, hgnc_id=hgnc_id,
+                                 resolved=hgnc_id is not None),
+                    [],
+                ))[1].append(value)
         return gene_map
 
     monkeypatch.setattr(orchestrator, "normalize_fusions", fake_normalize_fusions)
@@ -129,7 +130,10 @@ async def test_runs_three_arms_with_their_settings_and_restores_them(monkeypatch
     assert normal["assessment"]["assessed_genes"] == 0
     assert haiku["assessment"] == {"assessed_genes": 1, "completed_rationales": 1,
                                    "incomplete_rationales": {}, "disagreements": ["SYNTHGENE1"],
-                                   "dropped_pmids": 1, "mean_verified_citations": 1.0}
+                                   "dropped_pmids": 1, "mean_verified_citations": 1.0,
+                                   "pipeline_wide": {"annotations": 1, "assessed_genes": 1,
+                                                     "completed_rationales": 1,
+                                                     "incomplete_rationales": {}}}
     assert haiku["latency"]["per_gene_total_ms"]["mean"] == 1500.0
     assert haiku["latency"]["per_gene_llm_ms_mean"] == 900.0
     assert haiku["categorical_metrics"]["citations"]["f1"] == 1.0
@@ -441,8 +445,8 @@ async def test_zero_assessed_arm_marks_the_comparison_invalid(monkeypatch, tmp_p
     )
     assert report["valid"] is False
     assert report["invalid_reasons"] == [
-        "arm assessment-haiku used no assessment (assessed_genes = 0): it was a normal-pipeline run, "
-        "so the comparison is not valid"
+        "arm assessment-haiku used no assessment for a scored holdout gene (assessed_genes = 0): it was "
+        "a normal-pipeline run, so the comparison is not valid"
     ]
     assert calls == [False, True]  # the Opus arm is not run
     assert report["arms"]["assessment-opus"] == {"skipped": "comparison already invalid"}
@@ -489,7 +493,8 @@ async def test_arm_with_only_incomplete_rationales_invalidates_the_model_compari
     assert haiku["incomplete_rationales"] == {"pmid_fetch_failed": 1}
     assert report["valid"] is False
     assert report["invalid_reasons"] == [
-        "arm assessment-haiku completed no rationale (1 assessed, incomplete: {'pmid_fetch_failed': 1}): "
+        "arm assessment-haiku completed no rationale for a scored holdout gene (1 assessed, incomplete: "
+        "{'pmid_fetch_failed': 1}): "
         "its model never wrote a used rationale, so the model comparison is not valid"
     ]
     assert report["arms"]["assessment-opus"] == {"skipped": "comparison already invalid"}
@@ -526,3 +531,46 @@ async def test_partly_incomplete_arm_stays_valid_and_reports_counts(monkeypatch,
     assert (summary["assessed_genes"], summary["completed_rationales"]) == (2, 1)
     assert summary["incomplete_rationales"] == {"rationale_invalid": 1}
     assessment_arms.print_arms_report(report)
+
+
+async def test_only_the_unscored_fusion_partner_completing_leaves_the_arm_invalid(monkeypatch, tmp_path):
+    """SYNTHGENE2::SYNTHGENE1 with SYNTHGENE1 scored: the unscored partner's completed rationale
+    must not make the arm look valid when every scored gene's rationale failed."""
+    holdout = tmp_path / "holdout.jsonl"
+    holdout.write_text('{"gene": "SYNTHGENE1", "fusions": ["SYNTHGENE2::SYNTHGENE1"], '
+                       '"cancer_associated": true, "citations": []}\n')
+
+    async def pipeline(fusions, local_backend=None, mode="full"):
+        annotations = [{"gene": g, "cancer_associated": True, "citations": []} for g in ("SYNTHGENE2", "SYNTHGENE1")]
+        if settings.assessment_mode_enabled:
+            annotations[0]["external_assessment"] = {"rationale_status": "complete"}  # unscored partner
+            annotations[1]["external_assessment"] = {"rationale_status": "pmid_fetch_failed"}  # scored
+        return {"annotations": annotations, "warnings": []}
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
+    report = await assessment_arms.run_assessment_arms(holdout_path=holdout, assessment_file=FIXTURE)
+    summary = report["arms"]["assessment-haiku"]["assessment"]
+    assert (summary["assessed_genes"], summary["completed_rationales"]) == (1, 0)
+    assert summary["incomplete_rationales"] == {"pmid_fetch_failed": 1}
+    assert summary["pipeline_wide"] == {"annotations": 2, "assessed_genes": 2, "completed_rationales": 1,
+                                        "incomplete_rationales": {"pmid_fetch_failed": 1}}
+    assert report["valid"] is False
+    assert "completed no rationale for a scored holdout gene" in report["invalid_reasons"][0]
+
+
+async def test_standalone_benchmark_does_not_map_renamed_symbols(monkeypatch, tmp_path):
+    """Pins today's standalone behaviour: no rename map, so a gene the pipeline annotates under a
+    new symbol is scored as a missing prediction for its old holdout symbol."""
+    holdout = tmp_path / "holdout.jsonl"
+    holdout.write_text('{"gene": "OLDNAME", "fusions": ["OLDNAME"], "cancer_associated": true, '
+                       '"citations": ["90000001"]}\n')
+
+    async def pipeline(fusions, local_backend=None, mode="full"):
+        return {"annotations": [{"gene": "NEWNAME", "cancer_associated": True, "citations": ["90000001"]}]}
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
+    report = await run_benchmark.run_benchmark(holdout_path=holdout, no_judge=True)
+    row = report["per_gene_report"][0]
+    assert row["gene"] == "OLDNAME"
+    assert row["pred_cancer_associated"] is None and row["citation_tp"] == []
+    assert report["categorical_metrics"]["citations"]["recall"] == 0.0
