@@ -23,6 +23,14 @@ configured:
 Arm order matters for latency: the first arm warms the Redis PubMed cache.
 Warm it first (python -m benchmarks.warm_literature_cache) or compare arms
 from separate runs with --assessment-arms.
+
+Rejected before any pipeline call (validate_arms_request): --local with an
+assessment arm (local CLI backends ignore the requested model, so the Haiku
+and Opus arms would both be the same backend), --mode core (assessment mode
+serves full-mode requests only, so core arms would silently be normal mode),
+arms whose rationale models resolve to the same served model, and a missing
+assessment file. run_benchmark.main also rejects --results, --results-csv
+and --route local with --assessment-file.
 """
 
 from __future__ import annotations
@@ -39,6 +47,52 @@ from src.config import settings
 logger = logging.getLogger(__name__)
 
 ARMS = ("normal", "assessment-haiku", "assessment-opus")
+
+
+def validate_arms_request(
+    *,
+    arms: Iterable[str],
+    assessment_file: Path,
+    local_backend: Optional[str] = None,
+    mode: str = "full",
+) -> Dict[str, Optional[str]]:
+    """Reject requests whose arms would be mislabelled; return arm -> effective rationale model."""
+    arms = list(arms)
+    unknown = [arm for arm in arms if arm not in ARMS]
+    if unknown or not arms or len(set(arms)) != len(arms):
+        raise ValueError(f"Arms must be distinct values from {', '.join(ARMS)}; got {arms}")
+    assessed = [arm for arm in arms if arm != "normal"]
+    if assessed and local_backend:
+        raise ValueError(
+            "--local cannot run assessment arms: local CLI backends ignore the requested model, so "
+            "the Haiku and Opus arms would both be the same local backend"
+        )
+    if assessed and mode != "full":
+        raise ValueError(
+            "assessment arms need --mode full: assessment mode serves full-mode requests only, so "
+            "core-mode arms would silently run the normal pipeline"
+        )
+    if assessed and not Path(assessment_file).is_file():
+        raise ValueError(f"assessment file not found: {assessment_file}")
+    effective: Dict[str, Optional[str]] = {}
+    for arm in arms:
+        if arm == "normal":
+            effective[arm] = None
+            continue
+        from src.pipeline.assessment_mode import effective_rationale_model
+
+        with temporary_settings(arm_settings(arm, assessment_file)):
+            try:
+                effective[arm] = effective_rationale_model()
+            except RuntimeError as exc:
+                raise ValueError(f"arm {arm}: rationale model cannot be resolved: {exc}") from exc
+    served = [effective[arm] for arm in assessed]
+    if len(set(served)) != len(served):
+        raise ValueError(
+            f"assessment arms resolve to the same served model ({served}); the Haiku/Opus labels "
+            "would be wrong (check BEDROCK_SYNTHESIS_MODEL / BEDROCK_SYNTHESIS_FAST_MODEL)"
+        )
+    return effective
 
 
 def arm_settings(arm: str, assessment_file: Path) -> Dict[str, Any]:
@@ -131,6 +185,10 @@ async def run_assessment_arms(
         score_pipeline_result,
     )
 
+    arms = list(arms)
+    effective = validate_arms_request(
+        arms=arms, assessment_file=assessment_file, local_backend=local_backend, mode=mode
+    )
     holdout = load_holdout(holdout_path)
     if max_genes is not None:
         holdout = holdout[:max_genes]
@@ -152,6 +210,7 @@ async def run_assessment_arms(
             metrics, per_gene, judge = score_pipeline_result(holdout, pipeline_result, no_judge=no_judge)
         report["arms"][arm] = {
             "settings": {k: v for k, v in values.items() if k != "assessment_mode_file"},
+            "effective_rationale_model": effective[arm],
             "latency": latency_summary(pipeline_result, wall_clock_ms),
             "assessment": assessment_summary(pipeline_result),
             "categorical_metrics": metrics,
