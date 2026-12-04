@@ -34,12 +34,15 @@ confirmed, and DECIMAL(6,4) would silently round (0.87345 -> 0.8735), creating
 artificial ties in what is a ranking; DOUBLE keeps the parsed value exactly
 and range filters / ORDER BY work the same.
 
-Tables created before these columns existed are upgraded by
-``ensure_schema`` (every load runs it): the missing columns are added in one
+Tables created before these columns existed are upgraded under the load's
+named lock (``ensure_schema`` and every load take it, then repair the schema,
+so an ALTER never overlaps another process's staging or swap): the missing columns are added in one
 ``ALTER TABLE ... ADD COLUMN`` (ALGORITHM=INSTANT, falling back to INPLACE,
 LOCK=NONE), and the index with ALGORITHM=INPLACE, LOCK=NONE, the pattern
-run_store.py uses for ``runs``. A concurrent upgrade by another process
-(duplicate column / key name) is tolerated and the columns are re-checked.
+run_store.py uses for ``runs``. The index is verified column by column in
+information_schema.STATISTICS and rebuilt if its columns differ. A duplicate
+column / key name (an older release upgrading without the lock) is tolerated
+and the result re-checked.
 
 These tables are created only by the importer / sync job, or when assessment
 mode reads from MySQL; the API never creates them on startup.
@@ -83,9 +86,10 @@ records the error. Rows another producer writes into the live table during a
 load would be lost; the importer is the only writer today, and any other
 producer must load through this class.
 
-The named lock is released explicitly; if RELEASE_LOCK cannot be confirmed
-the connection is closed instead of going back to the pool (MySQL frees a
-session's locks when it ends), so a pooled connection never keeps the lock.
+The named lock is released explicitly, with RELEASE_LOCK bounded to 5 s. The
+connection goes back to the pool only once MySQL confirms the release; on an
+error, a timeout or cancellation it is closed instead (MySQL frees a session's
+locks when it ends), so a pooled connection never keeps the lock.
 
 Requires MySQL 8.0.19 or later: the ledger upserts use the row alias form
 ``INSERT ... VALUES (...) AS new ON DUPLICATE KEY UPDATE col = new.col``
@@ -129,6 +133,8 @@ _INSERT_BATCH_ROWS = 500
 _INSERT_BATCH_BYTES = 8 * 1024 * 1024
 _EXPORT_SERIES_RE = re.compile(r"^(?P<series>.*?)(?P<date>[0-9]{8})$")
 _LOCK_TIMEOUT_SECONDS = 10
+# RELEASE_LOCK gets this long; past it the connection is discarded instead.
+_RELEASE_TIMEOUT_SECONDS = 5.0
 _ERROR_MAX = 4000
 _PREFIX_RE = re.compile(r"[A-Za-z0-9_]{0,32}")
 _LOCK_NAME_MAX = 64  # MySQL's limit for GET_LOCK names
@@ -159,6 +165,7 @@ CREATE TABLE IF NOT EXISTS {table} (
 SCORE_COLUMNS = ("stream1_score", "stream2_score", "central_score")
 _SCORE_COLUMN_TYPE = "DOUBLE NULL"
 _SCORE_INDEX = "idx_gene_assessments_export_score"
+_SCORE_INDEX_COLUMNS = ("export_id", "central_score")
 _GENE_ASSESSMENT_COLUMNS = (
     "assessment_id",
     "gene",
@@ -348,52 +355,90 @@ class AssessmentStore:
         await self._pool.wait_closed()
 
     async def ensure_schema(self) -> None:
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await self._ensure_schema(cursor)
+        """Create the tables and repair the score columns / index, under the load lock."""
+        async with self._locked():
+            pass
 
     async def _ensure_schema(self, cursor) -> None:
+        """Only ever called with the load lock held (see :meth:`_locked`)."""
         await cursor.execute(_CREATE_GENE_ASSESSMENTS_SQL.format(table=self.table))
         await self._ensure_score_columns(cursor)
+        await self._ensure_score_index(cursor)
         await cursor.execute(_CREATE_ASSESSMENT_IMPORTS_SQL.format(table=self.imports_table))
 
     async def _columns(self, cursor) -> set:
         await cursor.execute(f"SHOW COLUMNS FROM {self.table}")
         return {row[0] for row in await cursor.fetchall()}
 
+    async def _alter_instant(self, cursor, changes: str) -> None:
+        await cursor.execute(f"ALTER TABLE {self.table} {changes}, ALGORITHM=INSTANT")
+
+    async def _alter_inplace(self, cursor, changes: str) -> None:
+        await cursor.execute(f"ALTER TABLE {self.table} {changes}, ALGORITHM=INPLACE, LOCK=NONE")
+
     async def _ensure_score_columns(self, cursor) -> None:
-        """Add the score columns and index to a table created with the older DDL."""
+        """Add the score columns to a table created with the older DDL.
+
+        Column order does not matter: every statement names its columns.
+        """
         present = await self._columns(cursor)
         missing = [c for c in SCORE_COLUMNS if c not in present]
-        if missing:
-            add = ", ".join(f"ADD COLUMN {c} {_SCORE_COLUMN_TYPE}" for c in missing)
-            logger.info("Adding %s to %s", ", ".join(missing), self.table)
+        if not missing:
+            return
+        add = ", ".join(f"ADD COLUMN {c} {_SCORE_COLUMN_TYPE}" for c in missing)
+        logger.info("Adding %s to %s", ", ".join(missing), self.table)
+        try:
             try:
-                try:
-                    await cursor.execute(f"ALTER TABLE {self.table} {add}, ALGORITHM=INSTANT")
-                except aiomysql.MySQLError as exc:
-                    if _mysql_errno(exc) not in _INSTANT_UNSUPPORTED_ERRORS:
-                        raise
-                    await cursor.execute(
-                        f"ALTER TABLE {self.table} {add}, ALGORITHM=INPLACE, LOCK=NONE"
-                    )
+                await self._alter_instant(cursor, add)
             except aiomysql.MySQLError as exc:
-                if _mysql_errno(exc) != _ER_DUP_FIELDNAME:  # another process added them
+                if _mysql_errno(exc) not in _INSTANT_UNSUPPORTED_ERRORS:
                     raise
-            present = await self._columns(cursor)
-            still = [c for c in SCORE_COLUMNS if c not in present]
-            if still:
-                raise RuntimeError(f"{self.table} is still missing {still} after the upgrade")
-        await cursor.execute(f"SHOW INDEX FROM {self.table} WHERE Key_name = %s", (_SCORE_INDEX,))
-        if not await cursor.fetchall():
-            try:
-                await cursor.execute(
-                    f"ALTER TABLE {self.table} ADD INDEX {_SCORE_INDEX} (export_id, central_score), "
-                    "ALGORITHM=INPLACE, LOCK=NONE"
-                )
-            except aiomysql.MySQLError as exc:
-                if _mysql_errno(exc) != _ER_DUP_KEYNAME:
-                    raise
+                logger.info("ALGORITHM=INSTANT not possible (%s); using INPLACE", exc)
+                await self._alter_inplace(cursor, add)
+        except aiomysql.MySQLError as exc:
+            # A process running without this lock (an older release) added them.
+            if _mysql_errno(exc) != _ER_DUP_FIELDNAME:
+                raise
+        present = await self._columns(cursor)
+        still = [c for c in SCORE_COLUMNS if c not in present]
+        if still:
+            raise RuntimeError(f"{self.table} is still missing {still} after the upgrade")
+
+    async def _index_columns(self, cursor, index: str) -> List[str]:
+        await cursor.execute(
+            "SELECT COLUMN_NAME FROM information_schema.STATISTICS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND INDEX_NAME = %s "
+            "ORDER BY SEQ_IN_INDEX",
+            (self.table, index),
+        )
+        return [row[0] for row in await cursor.fetchall()]
+
+    async def _ensure_score_index(self, cursor) -> None:
+        """INDEX (export_id, central_score), checked column by column in order.
+
+        An index of that name with other columns or another order is dropped
+        and re-added in the same ALTER.
+        """
+        current = await self._index_columns(cursor, _SCORE_INDEX)
+        if current == list(_SCORE_INDEX_COLUMNS):
+            return
+        add = f"ADD INDEX {_SCORE_INDEX} ({', '.join(_SCORE_INDEX_COLUMNS)})"
+        if current:
+            logger.warning(
+                "%s.%s is on %s, expected %s; rebuilding it",
+                self.table,
+                _SCORE_INDEX,
+                current,
+                list(_SCORE_INDEX_COLUMNS),
+            )
+            add = f"DROP INDEX {_SCORE_INDEX}, {add}"
+        try:
+            await self._alter_inplace(cursor, add)
+        except aiomysql.MySQLError as exc:
+            if _mysql_errno(exc) != _ER_DUP_KEYNAME:
+                raise
+        if await self._index_columns(cursor, _SCORE_INDEX) != list(_SCORE_INDEX_COLUMNS):
+            raise RuntimeError(f"{self.table}.{_SCORE_INDEX} could not be repaired")
 
     # --- lock ---------------------------------------------------------------------
 
@@ -413,13 +458,23 @@ class AssessmentStore:
             raise RuntimeError(f"another load holds {name}; try again later")
         return name
 
+    async def _release_lock(self, cursor, name: str) -> Any:
+        await cursor.execute("SELECT RELEASE_LOCK(%s)", (name,))
+        (released,) = await cursor.fetchone()
+        return released
+
     async def _release(self, cursor, name: str) -> bool:
-        """RELEASE_LOCK; True only if MySQL confirms this session released it."""
+        """RELEASE_LOCK, bounded by _RELEASE_TIMEOUT_SECONDS.
+
+        True only once MySQL has answered 1 (this session released it). An
+        error, a timeout or any other answer is False; cancellation propagates.
+        """
         try:
-            await cursor.execute("SELECT RELEASE_LOCK(%s)", (name,))
-            (released,) = await cursor.fetchone()
-        except Exception:
-            logger.warning("Could not release %s", name, exc_info=True)
+            released = await asyncio.wait_for(
+                self._release_lock(cursor, name), timeout=_RELEASE_TIMEOUT_SECONDS
+            )
+        except Exception:  # includes TimeoutError
+            logger.warning("Could not release %s; discarding the connection", name, exc_info=True)
             return False
         if released != 1:
             logger.warning("RELEASE_LOCK(%s) returned %r", name, released)
@@ -428,25 +483,30 @@ class AssessmentStore:
 
     @asynccontextmanager
     async def _locked(self) -> AsyncIterator[Any]:
-        """A cursor on a pooled connection that holds the load lock.
+        """A cursor on a pooled connection that holds the load lock, schema in place.
 
-        If the release is not confirmed, the connection is closed (COM_QUIT,
-        falling back to closing the socket), which ends the session and with it
-        the lock; aiomysql's pool drops a closed connection instead of reusing
-        it.
+        The lock is taken FIRST, then the tables are created and the score
+        columns / index repaired, so schema changes never run concurrently with
+        another load's staging or publication.
+
+        The connection goes back to the pool only if RELEASE_LOCK was confirmed.
+        Anything else (no lock taken, an error, a release timeout, or
+        cancellation at any point) discards it (COM_QUIT, falling back to
+        closing the socket), which ends the session and with it the lock;
+        aiomysql's pool drops a closed connection instead of reusing it.
         """
         async with self._pool.acquire() as conn:
-            released = True
+            keep = False
             try:
                 async with conn.cursor() as cursor:
-                    await self._ensure_schema(cursor)
                     name = await self._acquire(cursor)
                     try:
+                        await self._ensure_schema(cursor)
                         yield cursor
                     finally:
-                        released = await self._release(cursor, name)
+                        keep = await self._release(cursor, name)
             finally:
-                if not released:
+                if not keep:
                     await _discard(conn)
 
     # --- assessment_imports ---------------------------------------------------
@@ -499,10 +559,17 @@ class AssessmentStore:
         """Record a failure that happened before load_export started (e.g. the download).
 
         One conditional upsert, so it needs no lock: it never overwrites a
-        ``done`` export or a ``running`` load. (Assignments run left to right,
-        so ``status`` is set last.)
+        ``done`` export, a ``running`` load or a ``superseded`` export (a late
+        download failure must not reopen an export a newer one has settled).
+        (Assignments run left to right, so ``status`` is set last.)
         """
-        await self._upsert_unloaded(export_id, file_name, STATUS_FAILED, error)
+        await self._upsert_unloaded(
+            export_id,
+            file_name,
+            STATUS_FAILED,
+            error,
+            keep=(STATUS_DONE, STATUS_RUNNING, STATUS_SUPERSEDED),
+        )
 
     # --- reconcile ------------------------------------------------------------------
 
@@ -668,14 +735,17 @@ class AssessmentStore:
         conditional upsert, no lock: it never overwrites ``done`` or a
         ``running`` load.
         """
-        await self._upsert_unloaded(export_id, file_name, STATUS_SUPERSEDED, reason)
+        await self._upsert_unloaded(
+            export_id, file_name, STATUS_SUPERSEDED, reason, keep=(STATUS_DONE, STATUS_RUNNING)
+        )
 
     async def _upsert_unloaded(
-        self, export_id: str, file_name: str, status: str, error: str
+        self, export_id: str, file_name: str, status: str, error: str, *, keep: Sequence[str]
     ) -> None:
+        """Insert ``status`` or update to it, unless the row's status is in ``keep``."""
         now = _now()
         t = self.imports_table
-        keep = f"{t}.status IN ('{STATUS_DONE}', '{STATUS_RUNNING}')"
+        keep = f"{t}.status IN ({', '.join(repr(k) for k in keep)})"
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute(

@@ -84,17 +84,17 @@ class FakeStore:
         self.live = info.export_id
         return LoadResult(info.export_id, "loaded", len(records))
 
-    def _unloaded(self, export_id, status):
-        if self.statuses.get(export_id) not in ("done", "running"):
+    def _unloaded(self, export_id, status, keep):
+        if self.statuses.get(export_id) not in keep:
             self.statuses[export_id] = status
 
     async def record_failure(self, export_id, file_name, error):
         self.failures.append((export_id, file_name, error))
-        self._unloaded(export_id, "failed")
+        self._unloaded(export_id, "failed", ("done", "running", "superseded"))
 
     async def mark_superseded(self, export_id, file_name, reason):
         self.superseded.append(export_id)
-        self._unloaded(export_id, "superseded")
+        self._unloaded(export_id, "superseded", ("done", "running"))
 
 
 def _tarball_bytes(tmp_path: Path, date: str) -> bytes:
@@ -455,3 +455,67 @@ def test_main_exits_0_when_only_stale_exports_remain(monkeypatch, tmp_path, caps
 
 async def _async_none():
     return None
+
+
+# --- round 3: a late download failure never reopens a superseded export ----------
+
+
+def _run_elsewhere(coro_factory):
+    """Run a coroutine on its own thread and event loop, like another pod."""
+    import asyncio as _asyncio
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        return pool.submit(_asyncio.run, coro_factory()).result()
+
+
+async def test_late_download_failure_keeps_the_export_superseded(store, tmp_path):  # noqa: F811
+    """A starts downloading Nov; B publishes Dec; C marks Nov superseded; then
+    A's download fails. Nov must stay superseded and A must not exit non-zero."""
+    nov = {"oncotagger_outputs_20261101.tar.gz": _tarball_bytes(tmp_path, "20261101")}
+    dec = {"oncotagger_outputs_20261201.tar.gz": _tarball_bytes(tmp_path, "20261201")}
+    prefix = store.table[: -len("gene_assessments")]
+    others = []
+
+    async def other_sync(files):
+        other = await AssessmentStore.create(prefix)
+        try:
+            return await sync_once(_client(files), other, directory=EXPORT_DIR)
+        finally:
+            await other.close()
+
+    class FailingLateFiles(FakeFiles):
+        def download(self, file_path):
+            others.append(_run_elsewhere(lambda: other_sync(dec)))  # B
+            others.append(_run_elsewhere(lambda: other_sync({**nov, **dec})))  # C
+            raise ConnectionError("synthetic late download failure")
+
+    summary = await sync_once(
+        SimpleNamespace(files=FailingLateFiles(nov)), store, directory=EXPORT_DIR
+    )
+    assert others[0]["status"] == "loaded"
+    assert others[1]["superseded_without_download"] == ["oncotagger_outputs_20261101"]
+    assert summary["status"] == "superseded"
+    record = await store.get_import("oncotagger_outputs_20261101")
+    assert record.status == STATUS_SUPERSEDED
+    assert await store.live_export_ids("oncotagger") == ["oncotagger_outputs_20261201"]
+
+
+async def test_download_failure_of_an_export_overtaken_meanwhile_is_superseded(tmp_path):
+    """Without C: the newer export is live but Nov was never marked; the failed
+    download records 'superseded', as the locked load path would."""
+    fake = FakeStore()
+
+    class FailingFiles(FakeFiles):
+        def download(self, file_path):
+            fake.live = "oncotagger_outputs_20261201"  # B published meanwhile
+            raise ConnectionError("synthetic download failure")
+
+    files = {"oncotagger_outputs_20261101.tar.gz": b"never read"}
+    summary = await sync_once(
+        SimpleNamespace(files=FailingFiles(files)), fake, directory=EXPORT_DIR
+    )
+    assert summary["status"] == "superseded"
+    assert "synthetic download failure" in summary["load"]["detail"]
+    assert fake.statuses["oncotagger_outputs_20261101"] == "superseded"
+    assert fake.failures == []

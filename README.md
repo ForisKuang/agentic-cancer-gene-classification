@@ -1146,8 +1146,9 @@ Pieces:
   (`final_class`) is the primary filter and the score only adds information
   within IIIa/IIIb. Nothing reads the scores yet: read-time filtering and any
   assessment-mode policy are deliberately not implemented. Existing tables are
-  upgraded in place (columns and index added) the first time the importer or
-  sync job runs.
+  upgraded in place (columns added, and the index added or rebuilt if its
+  columns differ) the first time the importer or sync job runs, while holding
+  the same MySQL named lock as a load, so the upgrade never overlaps a load.
 - An export is **all-or-nothing**: if any gene cannot be converted (bad JSON,
   missing or unknown headline, a record the format rejects, a gene missing on
   either side of triage.tsv, two different records for one gene), nothing is
@@ -1242,7 +1243,9 @@ is retried), and walks the rest newest first:
 The rule is checked again under the load's MySQL named lock, at load start and
 right before the swap: if a newer export became live in the meantime (a faster
 run of the job), the older one is refused and recorded `superseded`, and the job
-still exits 0.
+still exits 0. The same holds if the download fails after a newer export went
+live. A failure record never overwrites `superseded` (or `done`, or a `running`
+load).
 
 Downloads go straight to the workspace Files API on `DATABRICKS_HOST`
 (`disable_experimental_files_api_client`), not through presigned cloud-storage
@@ -1253,8 +1256,9 @@ candidates were stale, and exits 1 on failure (also recorded in `assessment_impo
 `running`, `done`, `failed`, `superseded`. A `running` row left by a load that
 died is resolved on the next run: `done` if its rows are live, `superseded` if a
 newer export is live (it can never be published), otherwise `failed`. If MySQL
-does not confirm the release of the load lock, the job closes that connection
-(ending the session frees the lock) instead of reusing it. A draft Kubernetes
+does not confirm the release of the load lock within 5 seconds, or the job is
+cancelled while holding it, the job closes that connection (ending the session
+frees the lock) instead of reusing it. A draft Kubernetes
 CronJob is in
 [docs/k8s/oncotagger-sync-cronjob.yaml](docs/k8s/oncotagger-sync-cronjob.yaml).
 All of its values are placeholders.

@@ -27,7 +27,10 @@ What "newest not yet loaded" means: the live snapshot only moves forward.
    lock, at load start and right before the swap (AssessmentStore.load_export):
    a slow sync of an older export that finishes after a faster sync of a newer
    one is refused and recorded ``superseded``. That is a normal outcome
-   (status ``superseded``, exit 0), not a failure.
+   (status ``superseded``, exit 0), not a failure. Likewise, if the download
+   itself fails but a newer export has gone live meanwhile, the export is
+   recorded ``superseded`` (exit 0); otherwise the failure is recorded
+   ``failed`` (exit 1). A failure record never overwrites ``superseded``.
 3. Stream the download into a temp file (ONCOTAGGER_SPOOL_DIR), computing its
    SHA-256 on the way. Spooling is required because the converter reads the
    archive twice (the class TSVs may come after the 43k gene records; see
@@ -178,11 +181,25 @@ async def sync_once(
             "conversion": stats.as_dict(),
         }
     except Exception as exc:
-        if not loading:  # e.g. the download or the spool failed
-            await store.record_failure(
-                chosen.export_id, chosen.name, f"{type(exc).__name__}: {exc}"
-            )
-        raise
+        if loading:  # load_export recorded it
+            raise
+        # e.g. the download or the spool failed. If a newer export went live
+        # meanwhile (another run), this one is superseded whatever happened to
+        # its download: record that, as the locked load path would, and stop.
+        error = f"{type(exc).__name__}: {exc}"
+        newer = [e for e in await store.live_export_ids(PRODUCER) if e > chosen.export_id]
+        if not newer:
+            await store.record_failure(chosen.export_id, chosen.name, error)
+            raise
+        logger.warning("%s failed (%s), but %s is live; superseded", chosen.name, error, newer[-1])
+        detail = f"{newer[-1]} went live while this export was downloading ({error})"
+        await store.mark_superseded(chosen.export_id, chosen.name, detail)
+        return {
+            **summary,
+            "status": "superseded",
+            "load": {"export_id": chosen.export_id, "status": "superseded", "detail": detail},
+            "conversion": stats.as_dict(),
+        }
     return {
         **summary,
         "status": result.status,

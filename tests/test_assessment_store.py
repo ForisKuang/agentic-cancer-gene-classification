@@ -88,10 +88,9 @@ def _export(tmp_path: Path, date: str):
     return path, oi.export_info(path, oi.sha256_file(path))
 
 
-def _sync_query(sql: str, args=()) -> list:
-    """A second, independent connection, like a concurrent reader."""
+def _pymysql_kwargs() -> dict:
     kwargs = connection_kwargs()
-    conn = pymysql.connect(
+    return dict(
         host=kwargs["host"],
         port=kwargs["port"],
         user=kwargs["user"],
@@ -99,6 +98,11 @@ def _sync_query(sql: str, args=()) -> list:
         database=kwargs["db"],
         autocommit=True,
     )
+
+
+def _sync_query(sql: str, args=()) -> list:
+    """A second, independent connection, like a concurrent reader."""
+    conn = pymysql.connect(**_pymysql_kwargs())
     try:
         with conn.cursor() as cursor:
             cursor.execute(sql, args)
@@ -870,6 +874,165 @@ async def test_migration_tolerates_a_concurrent_upgrade(store, monkeypatch):
     monkeypatch.setattr(AssessmentStore, "_columns", stale_then_real)
     await store.ensure_schema()
     assert len(calls) == 2
+
+
+# --- round 3: failure records, schema repair under the lock, bounded release ------------
+
+
+async def test_record_failure_never_reopens_a_superseded_export(store):
+    await store.mark_superseded("oncotagger_outputs_20261101", "x", "synthetic: newer is live")
+    await store.record_failure("oncotagger_outputs_20261101", "x", "synthetic late failure")
+    record = await store.get_import("oncotagger_outputs_20261101")
+    assert record.status == STATUS_SUPERSEDED and "newer is live" in record.error
+
+
+async def _previous_ddl_table(store) -> None:
+    _sync_query(f"DROP TABLE {store.table}")
+    _sync_query(_PREVIOUS_GENE_ASSESSMENTS_DDL.format(table=store.table))
+
+
+def _table_columns(store) -> list:
+    return [row[0] for row in _sync_query(f"SHOW COLUMNS FROM {store.table}")]
+
+
+async def test_schema_repair_waits_for_the_load_lock(store, monkeypatch):
+    await _previous_ddl_table(store)
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            name = await store._lock_name(cursor)
+    holder = pymysql.connect(**_pymysql_kwargs())  # another process mid-load
+    try:
+        with holder.cursor() as cursor:
+            cursor.execute("SELECT GET_LOCK(%s, 1)", (name,))
+            assert cursor.fetchone() == (1,)
+        monkeypatch.setattr("src.pipeline.assessment_store._LOCK_TIMEOUT_SECONDS", 1)
+        with pytest.raises(RuntimeError, match="another load holds"):
+            await store.ensure_schema()
+        assert "central_score" not in _table_columns(store)  # no ALTER without the lock
+    finally:
+        holder.close()
+    monkeypatch.undo()
+    await store.ensure_schema()
+    assert "central_score" in _table_columns(store)
+
+
+async def test_score_columns_fall_back_to_inplace(store, monkeypatch):
+    await _previous_ddl_table(store)
+    used = []
+    real_inplace = AssessmentStore._alter_inplace
+
+    async def instant_unsupported(self, cursor, changes):
+        used.append("instant")
+        raise OperationalError(1845, "synthetic: ALGORITHM=INSTANT is not supported")
+
+    async def inplace(self, cursor, changes):
+        used.append("inplace" if "ADD COLUMN" in changes else "index")
+        await real_inplace(self, cursor, changes)
+
+    monkeypatch.setattr(AssessmentStore, "_alter_instant", instant_unsupported)
+    monkeypatch.setattr(AssessmentStore, "_alter_inplace", inplace)
+    await store.ensure_schema()
+    assert used == ["instant", "inplace", "index"]
+    assert {"stream1_score", "stream2_score", "central_score"} <= set(_table_columns(store))
+
+
+async def test_other_instant_errors_are_not_retried(store, monkeypatch):
+    await _previous_ddl_table(store)
+
+    async def other_error(self, cursor, changes):
+        raise OperationalError(1205, "synthetic lock wait timeout")
+
+    monkeypatch.setattr(AssessmentStore, "_alter_instant", other_error)
+    with pytest.raises(OperationalError, match="lock wait timeout"):
+        await store.ensure_schema()
+    assert "central_score" not in _table_columns(store)
+
+
+async def test_score_index_with_the_wrong_column_order_is_rebuilt(store, tmp_path):
+    _sync_query(
+        f"ALTER TABLE {store.table} DROP INDEX idx_gene_assessments_export_score, "
+        "ADD INDEX idx_gene_assessments_export_score (central_score, export_id)"
+    )
+    await store.ensure_schema()
+    rows = _sync_query(
+        "SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() "
+        "AND TABLE_NAME = %s AND INDEX_NAME = 'idx_gene_assessments_export_score' "
+        "ORDER BY SEQ_IN_INDEX",
+        (store.table,),
+    )
+    assert [r[0] for r in rows] == ["export_id", "central_score"]
+
+
+async def test_upgraded_table_with_score_columns_in_another_physical_order(store, tmp_path):
+    await _previous_ddl_table(store)
+    # Upgraded by hand, columns placed differently (central first, in the middle).
+    _sync_query(
+        f"ALTER TABLE {store.table} ADD COLUMN central_score DOUBLE NULL AFTER gene, "
+        "ADD COLUMN stream2_score DOUBLE NULL AFTER hgnc_id, "
+        "ADD COLUMN stream1_score DOUBLE NULL FIRST"
+    )
+    _sync_query(
+        f"INSERT INTO {store.table} (assessment_id, gene, hgnc_id, producer, export_id, "
+        "final_class, record_json, created_at, stream1_score, stream2_score, central_score) "
+        "VALUES ('synthetic:other', 'SYNTHOTHER', NULL, 'synthetic-fixture', 'other', 'I', "
+        "'{}', NOW(), 0.1, 0.2, 0.3)"
+    )
+    assert _table_columns(store)[:3] == ["stream1_score", "assessment_id", "gene"]
+    for date in ("20261101", "20261201"):  # two swaps on the reordered table
+        path, info = _export(tmp_path, date)
+        await _load_scored(store, path, info)
+    assert _scores_by_gene(store)["SYNTHOT1"] == (0.9123, 0.8876, 0.93456789, info.export_id)
+    assert _scores_by_gene(store)["SYNTHOT2"] == (0.51, None, 0.4721, info.export_id)
+    assert _sync_query(
+        f"SELECT stream1_score, stream2_score, central_score FROM {store.table} "
+        "WHERE assessment_id = 'synthetic:other'"
+    ) == [(0.1, 0.2, 0.3)]
+
+
+async def _lock_is_free(store) -> bool:
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            name = await store._lock_name(cursor)
+    got = await asyncio.to_thread(_sync_query, "SELECT GET_LOCK(%s, 2)", (name,))
+    return got == [(1,)]
+
+
+async def test_stalled_release_is_bounded_and_discards_the_connection(store, tmp_path, monkeypatch):
+    path, info = _export(tmp_path, "20261101")
+
+    async def hang(self, cursor, name):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(AssessmentStore, "_release_lock", hang)
+    monkeypatch.setattr("src.pipeline.assessment_store._RELEASE_TIMEOUT_SECONDS", 0.2)
+    result = await asyncio.wait_for(store.load_export(info, oi.iter_assessments(path, info)), 30)
+    assert result.status == "loaded"
+    assert await _lock_is_free(store)
+    monkeypatch.undo()
+    assert await store.reconcile() == []  # the pool still works
+
+
+@pytest.mark.parametrize("where", ["release", "staging"])
+async def test_cancellation_discards_the_connection_and_frees_the_lock(
+    store, tmp_path, monkeypatch, where
+):
+    path, info = _export(tmp_path, "20261101")
+    entered = asyncio.Event()
+
+    async def stall(self, cursor, *args):
+        entered.set()
+        await asyncio.sleep(3600)
+
+    target = "_release_lock" if where == "release" else "_insert_batch"
+    monkeypatch.setattr(AssessmentStore, target, stall)
+    task = asyncio.create_task(store.load_export(info, oi.iter_assessments(path, info)))
+    await asyncio.wait_for(entered.wait(), 30)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await _lock_is_free(store)
+    monkeypatch.undo()
+    assert await store.reconcile() is not None
 
 
 # --- no database needed ------------------------------------------------------------------
