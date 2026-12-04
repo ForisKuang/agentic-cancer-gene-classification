@@ -224,6 +224,12 @@
       "title": "Producer",
       "type": "string"
     },
+    "rationale_attempts": {
+      "default": 0,
+      "description": "Rationale model calls made: 0 = none, 2 = retried once after a citation-format violation.",
+      "title": "Rationale Attempts",
+      "type": "integer"
+    },
     "rationale_model": {
       "anyOf": [
         {
@@ -252,7 +258,8 @@
         "no_fetchable_pmids",
         "pmid_fetch_failed",
         "rationale_failed",
-        "rationale_invalid"
+        "rationale_invalid",
+        "citation_format_violation"
       ],
       "title": "Rationale Status",
       "type": "string"

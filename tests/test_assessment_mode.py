@@ -126,14 +126,16 @@ def llm(monkeypatch):
 
     class FakeLLM:
         response: dict = {}
+        responses: list = []  # if set, consumed in order before .response
         calls: list = []
 
     fake = FakeLLM()
     fake.calls = []
+    fake.responses = []
 
     async def fake_complete_with_tool(**kwargs):
         fake.calls.append(kwargs)
-        return dict(fake.response)
+        return dict(fake.responses.pop(0) if fake.responses else fake.response)
 
     monkeypatch.setattr(llm_client, "complete_with_tool", fake_complete_with_tool)
     # Direct Anthropic transport: the requested model is the effective model.
@@ -1091,12 +1093,17 @@ async def test_fetched_pmid_rejected_for_gene_ambiguity_is_not_cited(monkeypatch
         ("Data from PMID 1234567 and 1000000 records.", "Data from and 1000000 records.", ["1234567"]),
         ("In 2019, PMID 1111111 showed it.", "In 2019, showed it.", ["1111111"]),
         ("Shown by PMID 1111111 in 30 patients in 2019.", "Shown by in 30 patients in 2019.", ["1111111"]),
-        # a PLURAL label starts a list: every joined number is a PMID (review round 4)
-        ("PMIDs 1111111, 3333333 and 2222222 agree.", "PMID 2222222 agree.", ["1111111", "3333333"]),
-        ("PMIDs 1111111, 3333333, and 2222222 agree.", "PMID 2222222 agree.", ["1111111", "3333333"]),
-        ("PMIDs 1111111, 3333333, or 2222222 agree.", "PMID 2222222 agree.", ["1111111", "3333333"]),
-        ("PMIDs 2222222 and 12345 in 30 patients.", "PMID 2222222 in 30 patients.", ["12345"]),
-        ("PMIDs 2222222 & 4444444; PMID 1111111.", "PMID 2222222.", ["4444444", "1111111"]),
+        # a free-prose PLURAL list is never edited (review round 5): its end is ambiguous;
+        # citation_format_violations() decides whether to retry the model instead
+        ("Across PMIDs 2222222 and 4444444, 30 patients responded.",
+         "Across PMIDs 2222222 and 4444444, 30 patients responded.", []),
+        ("PMIDs 1111111, 3333333 and 2222222 agree.", "PMIDs 1111111, 3333333 and 2222222 agree.", []),
+        ("PMIDs 1111111, 3333333, and 2222222 agree.", "PMIDs 1111111, 3333333, and 2222222 agree.", []),
+        ("PMIDs 1111111, 3333333, or 2222222 agree.", "PMIDs 1111111, 3333333, or 2222222 agree.", []),
+        ("PMIDs 2222222 and 12345 in 30 patients.", "PMIDs 2222222 and 12345 in 30 patients.", []),
+        ("PMIDs 2222222 & 4444444; PMID 1111111.", "PMIDs 2222222 & 4444444; PMID 1111111.", []),
+        ("PMIDs 2222222 and 4444444 agree; PMID 1111111 does not.",
+         "PMIDs 2222222 and 4444444 agree; does not.", ["1111111"]),
         ("Data from PMID 2222222 and 1000000 records.", "Data from PMID 2222222 and 1000000 records.", []),
         # a citation group: every number is a PMID, whatever its length
         ("Evidence (PMIDs 1234567, 12345).", "Evidence.", ["1234567", "12345"]),
@@ -1217,3 +1224,100 @@ async def test_prompt_fingerprint_is_in_provenance_and_tracks_the_config(efetch_
     assert assessment_mode.prompt_identity("core") == f"{ext.rationale_prompt_version}+{fingerprint}"
     monkeypatch.setattr(assessment_mode.settings, "core_synthesis_abstract_chars", 7)
     assert assessment_mode.prompt_fingerprint("core") != fingerprint
+
+
+# --- free-prose PMIDs lists: never edited; known-unverified ones trigger a retry ---
+
+
+@pytest.mark.parametrize(
+    ("text", "violations"),
+    [
+        ("Across PMIDs 2222222 and 4444444, 30 patients responded.", []),  # verified + unknown
+        ("Across PMIDs 2222222 and 1111111, 30 patients responded.", ["1111111"]),
+        ("PMIDs 1111111, 3333333, and 2222222 agree.", ["1111111", "3333333"]),  # Oxford comma
+        ("PMIDs 2222222 & 4444444; PMID 1111111.", ["1111111"]),
+        ("Evidence (PMIDs 2222222, 12345).", []),  # a bracketed group is scrubbed, not a violation
+        ("PMID 1111111 and 3333333 patients.", []),  # singular: scrubbed, not a list
+    ],
+)
+def test_citation_format_violations(text, violations):
+    known_unverified = {"1111111", "3333333", "12345"}
+    scrubbed, _ = assessment_mode.scrub_inline_pmids(text, {"2222222"})
+    assert assessment_mode.citation_format_violations(scrubbed, {"2222222"}, known_unverified) == violations
+
+
+_ACROSS = "Across PMIDs 90000011 and 90000012, 30 patients responded."
+
+
+async def _annotate_synthgene2(**kwargs):
+    return await assessment_mode.annotate_gene_from_assessment(
+        gene="SYNTHGENE2", fusions=[], assessment=_assessment("SYNTHGENE2"), in_oncokb=False,
+        cancer_type_prevalence=None, gene_identity=None, **kwargs,
+    )
+
+
+async def test_free_prose_pmids_list_of_verified_ids_is_left_byte_identical(efetch_calls, llm):
+    llm.response = {**_GOOD, "citations": ["90000011", "90000012"], "cancer_association_rationale": _ACROSS}
+    annotation = await _annotate_synthgene2()
+    assert annotation.cancer_association_rationale == _ACROSS
+    ext = _ext(annotation)
+    assert (ext.rationale_status, ext.rationale_attempts, ext.removed_inline_pmids) == ("complete", 1, [])
+    assert len(llm.calls) == 1
+
+
+async def test_free_prose_pmids_list_with_only_unknown_numbers_is_not_retried(efetch_calls, llm):
+    text = "Across PMIDs 90000011 and 55555555, 30 patients responded."  # 55555555: never supplied or cited
+    llm.response = {**_GOOD, "citations": ["90000011"], "cancer_association_rationale": text}
+    annotation = await _annotate_synthgene2()
+    assert annotation.cancer_association_rationale == text and len(llm.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"Across PMIDs 90000011 and {_UNKNOWN_PMID}, 30 patients responded.",  # supplied, dropped
+        f"PMIDs 90000011, {_UNKNOWN_PMID}, and 90000012 agree.",  # Oxford comma, unbracketed
+    ],
+)
+async def test_free_prose_list_with_unverified_pmid_retries_once_then_is_incomplete(
+    efetch_calls, llm, text
+):
+    llm.response = {**_GOOD, "citations": ["90000011", "90000012"], "cancer_association_rationale": text}
+    store = FakeStore()
+    annotation = await _annotate_synthgene2()
+    ext = _ext(annotation)
+    assert ext.rationale_status == "citation_format_violation" and ext.rationale_attempts == 2
+    assert len(llm.calls) == 2
+    assert "### Correction" not in llm.calls[0]["user"]
+    assert "### Correction" in llm.calls[1]["user"] and _UNKNOWN_PMID in llm.calls[1]["user"]
+    assert "[PMID:n]" in llm.calls[1]["user"]
+    # verdict + provenance kept, explicitly incomplete, never cached
+    assert annotation.cancer_associated is True and annotation.error
+    assert annotation.cache_status == "bypassed"
+    assert "assessment_rationale_incomplete" in {f.code for f in annotation.quality_flags}
+    await assessment_mode.save_assessment_annotation(store, annotation, _assessment("SYNTHGENE2"), None,
+                                                     datetime.now(timezone.utc))
+    assert store.assessment_saved == []
+
+
+async def test_bracketed_oxford_comma_list_is_scrubbed_without_a_retry(efetch_calls, llm):
+    text = f"Shown before (PMIDs 90000011, {_UNKNOWN_PMID}, and 90000012)."
+    llm.response = {**_GOOD, "citations": ["90000011", "90000012"], "cancer_association_rationale": text}
+    annotation = await _annotate_synthgene2()
+    assert annotation.cancer_association_rationale == "Shown before (PMIDs 90000011, 90000012)."
+    assert _ext(annotation).removed_inline_pmids == [_UNKNOWN_PMID] and len(llm.calls) == 1
+
+
+async def test_citation_format_retry_that_succeeds_is_complete(efetch_calls, llm):
+    llm.responses = [
+        {**_GOOD, "citations": ["90000011", _UNKNOWN_PMID],
+         "cancer_association_rationale": f"Across PMIDs 90000011 and {_UNKNOWN_PMID}, it recurs."},
+    ]
+    llm.response = {**_GOOD, "citations": ["90000011"],
+                    "cancer_association_rationale": "It recurs [PMID:90000011]."}
+    annotation = await _annotate_synthgene2()
+    ext = _ext(annotation)
+    assert (ext.rationale_status, ext.rationale_attempts) == ("complete", 2)
+    assert annotation.cancer_association_rationale == "It recurs [PMID:90000011]."
+    assert annotation.error is None and annotation.citations == ["90000011"]
+    assert len(llm.calls) == 2

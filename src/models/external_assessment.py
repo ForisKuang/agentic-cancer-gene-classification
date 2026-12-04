@@ -17,6 +17,9 @@ RationaleStatus = Literal[
     "pmid_fetch_failed",    # NCBI error / malformed response: incomplete, never cached
     "rationale_failed",     # LLM call raised: incomplete, never cached
     "rationale_invalid",    # LLM returned empty or malformed output: incomplete, never cached
+    # LLM listed known-unverified PMIDs in a free-text "PMIDs ..." list, also after one
+    # corrective retry: incomplete, never cached
+    "citation_format_violation",
 ]
 
 
@@ -88,6 +91,10 @@ class ExternalAssessment(BaseModel):
     rationale_status: RationaleStatus
     rationale_model: Optional[str] = Field(
         default=None, description="Model that actually served the rationale call (None: no call made)."
+    )
+    rationale_attempts: int = Field(
+        default=0,
+        description="Rationale model calls made: 0 = none, 2 = retried once after a citation-format violation.",
     )
     rationale_prompt_version: str
     rationale_prompt_fingerprint: str = Field(

@@ -65,8 +65,8 @@ from src.pipeline.synthesis import (
 logger = logging.getLogger(__name__)
 
 # Bump when the prompt, tool or post-processing changes: it is part of the cache key.
-ASSESSMENT_PROMPT_VERSION = "assessment-rationale-v4"
-ASSESSMENT_CORE_PROMPT_VERSION = "assessment-rationale-core-v4"
+ASSESSMENT_PROMPT_VERSION = "assessment-rationale-v5"
+ASSESSMENT_CORE_PROMPT_VERSION = "assessment-rationale-core-v5"
 
 # The only inline citation format the rationale prompts allow (both modes). The
 # scrubber below stays as a safety net for anything else the model writes.
@@ -443,15 +443,17 @@ def validate_tool_output(
 # 1. A citation GROUP is a parenthesised/bracketed span that starts with a
 #    PMID label and contains nothing but PMIDs and separators, e.g.
 #    "[PMID:1, PMID:2]", "(PMID 1; 2, 3)", "(PMIDs 1, 2, and 3)". Every number
-#    in it is a PMID.
-# 2. A PLURAL label ("PMIDs") starts a list, in prose or brackets: every
-#    following number joined by separators is a PMID, up to the first token
-#    that is neither ("PMIDs 1, 2, and 3 agree" -> 1, 2, 3).
-# 3. A SINGULAR label ("PMID 1", "PMID:1", "PMID #1", "PMID=1", "PMID-1",
-#    "PMID no. 1") applies only to the next number; a further number counts
-#    only with its own label ("PMID 1234567 and 1000000 records" keeps
-#    1000000).
-# 4. The ID in a PubMed link.
+#    in it is a PMID; unverified ones are removed.
+# 2. A SINGULAR label in free prose ("PMID 1", "PMID:1", "PMID #1", "PMID=1",
+#    "PMID-1", "PMID no. 1") covers only the next number, which is removed if
+#    unverified; a further number counts only with its own label ("PMID
+#    1234567 and 1000000 records" keeps 1000000).
+# 3. The ID in a PubMed link; removed if unverified.
+# 4. A PLURAL list in free prose ("PMIDs 1, 2, and 3 ...", every number
+#    joined by separators) is NEVER edited: where a list ends is ambiguous
+#    ("Across PMIDs 1 and 2, 30 patients responded"). Instead
+#    citation_format_violations() reports any known-unverified PMID in it,
+#    and the caller retries the model once, then gives up (incomplete).
 # Separators: "," ";" "and" ", and" "or" ", or" "&" "/", optional whitespace.
 # Any other number is prose ("a cohort of 90000019 patients", "in 2019").
 _PMID_LABEL = r"\bPMIDs?\s*(?:[:#=\-]|no\.?|nos\.?)?\s*#?\s*"
@@ -463,7 +465,7 @@ _PMID_GROUP = re.compile(
     re.IGNORECASE,
 )
 _PMIDS_PLURAL = re.compile(rf"{_PMIDS_LABEL}{_PMID_LIST}", re.IGNORECASE)
-_PMID_LABELLED = re.compile(rf"{_PMID_LABEL}(\d{{1,10}})(?!\d)", re.IGNORECASE)
+_PMID_SINGULAR = re.compile(r"\bPMID(?!s)\s*(?:[:#=\-]|no\.?)?\s*#?\s*(\d{1,10})(?!\d)", re.IGNORECASE)
 _PAIRS = {"(": ")", "[": "]"}
 # PubMed links: pubmed.ncbi.nlm.nih.gov/<id> and the old www.ncbi.nlm.nih.gov/pubmed/<id>.
 _PUBMED_URL = re.compile(
@@ -477,9 +479,10 @@ def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
     """Remove PMID citations from prose unless they survived the citation checker.
 
     Only explicit citation syntax is touched (see the rules above): groups
-    and plural lists keep their verified IDs and lose the rest; a singular
-    labelled mention or PubMed link to an unverified ID is removed (a
-    markdown link keeps its text). Text with nothing to remove is returned
+    keep their verified IDs and lose the rest; a singular labelled mention
+    or PubMed link to an unverified ID is removed (a markdown link keeps its
+    text). Free-prose "PMIDs ..." lists are never edited (see
+    citation_format_violations). Text with nothing to remove is returned
     exactly as written.
     """
     removed: List[str] = []
@@ -512,12 +515,6 @@ def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
         canonical = re.fullmatch(r"PMID:\d+(?:,\s*PMID:\d+)*", match.group("body").strip()) is not None
         return match.group("open") + relabel(keep, canonical) + match.group("close") if keep else ""
 
-    def plural(match: re.Match) -> str:
-        keep = keep_verified(re.findall(r"\d{1,10}", match.group(0)))
-        if keep is None:
-            return match.group(0)
-        return relabel(keep) if keep else ""
-
     def labelled(match: re.Match) -> str:
         if match.group(1) in verified:
             return match.group(0)
@@ -527,8 +524,11 @@ def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
     out = _PUBMED_URL.sub(url, text)
     out = re.sub(r"\[([^\]]*)\]\(\s*\)", r"\1", out)  # [text]() left by a removed link
     out = _PMID_GROUP.sub(group, out)
-    out = _PMIDS_PLURAL.sub(plural, out)
-    out = _PMID_LABELLED.sub(labelled, out)
+    pieces, last = [], 0
+    for match in _PMIDS_PLURAL.finditer(out):  # free-prose plural lists: never edited
+        pieces += [_PMID_SINGULAR.sub(labelled, out[last:match.start()]), match.group(0)]
+        last = match.end()
+    out = "".join(pieces) + _PMID_SINGULAR.sub(labelled, out[last:])
     if removed:
         for open_, close in _PAIRS.items():
             o, c = re.escape(open_), re.escape(close)
@@ -539,6 +539,27 @@ def scrub_inline_pmids(text: str, verified: Set[str]) -> Tuple[str, List[str]]:
         out = re.sub(r"[ \t]+([.,;:])", r"\1", out).strip()
         out = re.sub(r"(^|[.!?]\s+)[,;:]\s*", r"\1", out)  # separator left at a sentence start
     return out, list(dict.fromkeys(removed))
+
+
+def citation_format_violations(text: str, verified: Set[str], known_unverified: Set[str]) -> List[str]:
+    """Known-unverified PMIDs inside free-prose "PMIDs ..." lists (rule 4); empty: none.
+
+    ``known_unverified``: supplied PMIDs that were dropped, and PMIDs the model
+    cited that the checker rejected. A list of only verified or unknown
+    numbers is not a violation. Run on scrubbed text, where any remaining
+    bracketed group holds only verified IDs.
+    """
+    found: List[str] = []
+    for match in _PMIDS_PLURAL.finditer(text):
+        found += [i for i in re.findall(r"\d{1,10}", match.group(0)) if i in known_unverified and i not in verified]
+    return list(dict.fromkeys(found))
+
+
+CITATION_FORMAT_CORRECTION = (
+    "\n\n### Correction\nYour previous answer listed PMIDs as free text (\"PMIDs 1, 2 and 3\"), "
+    "including PMIDs that could not be verified: {pmids}. Answer again. Cite inline ONLY as [PMID:n] "
+    "or [PMID:n, PMID:m], and only PMIDs from the supplied abstracts."
+)
 
 
 def prose_problem(text: Optional[str]) -> Optional[str]:
@@ -598,6 +619,7 @@ def _external_assessment(
     removed_inline: List[str] = (),
     dropped_fields: List[str] = (),
     model: Optional[str] = None,
+    attempts: int = 0,
     mode: AnnotationMode = "full",
     acgc_cancer_associated: Optional[bool] = None,
     acgc_insufficient: Optional[bool] = None,
@@ -642,6 +664,7 @@ def _external_assessment(
         dropped_output_fields=list(dropped_fields),
         rationale_status=status,
         rationale_model=model,
+        rationale_attempts=attempts,
         rationale_prompt_version=prompt_version(mode),
         rationale_prompt_fingerprint=prompt_fingerprint(mode),
         annotation_mode=mode,
@@ -827,66 +850,107 @@ async def annotate_gene_from_assessment(
         logger.error("Assessment rationale model unavailable for %s: %s", gene, exc)
         return incomplete("rationale_failed", "the rationale model is not available", **fetch_state)
 
-    rationale_start = perf_counter()
-    try:
-        raw = await llm_client.complete_with_tool(
-            model=model,
-            system=system_prompt(mode),
-            user=build_assessment_user_prompt(
-                gene, assessment, records, gene_identity, cancer_type_prevalence, mode=mode
-            ),
-            tool=assessment_tool(mode),
-            max_tokens=max_tokens(mode),
-            local_mode=local_mode,
-            local_backend=local_backend,
-            model_purpose=_model_purpose(model),
-        )
-    except Exception as exc:
-        logger.error("Assessment rationale failed for %s: %s", gene, exc)
-        return incomplete("rationale_failed", "the rationale model call failed", model=used_model, **fetch_state)
-    timings["assessment_rationale"] = _elapsed_ms(rationale_start)
-
-    tool_input, problem = validate_tool_output(raw, mode)
-    dropped_fields = dropped_output_fields(raw, mode)
-    if dropped_fields:
-        logger.warning(
-            "Assessment rationale for %s (%s mode) returned fields its tool does not offer; dropped: %s",
-            gene, mode, ", ".join(dropped_fields),
-        )
-    if tool_input is None:
-        logger.error("Assessment rationale for %s is unusable: %s", gene, problem)
-        return incomplete(
-            "rationale_invalid", f"the rationale model returned unusable output ({problem})",
-            model=used_model, dropped_fields=dropped_fields, **fetch_state,
-        )
-    try:
-        # The normal citation checker, with the fetched records as the retrieved set.
-        tool_input = _postprocess_synthesis_output(
-            gene=gene, tool_input=tool_input, records=records, gene_identity=gene_identity
-        )
-    except Exception as exc:
-        logger.error("Citation check failed for assessment rationale of %s: %s", gene, exc)
-        return incomplete("rationale_invalid", "citation checking failed", model=used_model, **fetch_state)
-    citations = list(tool_input["citations"])
-
-    verified = set(citations)
-    removed_inline: List[str] = []
-    for key in _PROSE_FIELDS:
-        if not isinstance(tool_input.get(key), str):
-            continue
-        tool_input[key], removed = scrub_inline_pmids(tool_input[key], verified)
-        removed_inline.extend(removed)
-        if removed and key in _REQUIRED_TEXT and prose_problem(tool_input[key]):
-            logger.error("Assessment rationale for %s has no %s left after PMID removal", gene, key)
-            return incomplete(
-                "rationale_invalid",
-                f"the rationale's {key} was only unverified PMID citations "
-                f"({prose_problem(tool_input[key])} after removing them)",
-                model=used_model, removed_inline=list(dict.fromkeys(removed_inline)), **fetch_state,
+    user_prompt = build_assessment_user_prompt(
+        gene, assessment, records, gene_identity, cancer_type_prevalence, mode=mode
+    )
+    dropped_pmids = {d.pmid for d in dropped}
+    correction = ""
+    attempts = 0
+    rationale_ms = 0.0
+    while True:  # at most two model calls: one retry after a citation-format violation
+        attempts += 1
+        rationale_start = perf_counter()
+        try:
+            raw = await llm_client.complete_with_tool(
+                model=model,
+                system=system_prompt(mode),
+                user=user_prompt + correction,
+                tool=assessment_tool(mode),
+                max_tokens=max_tokens(mode),
+                local_mode=local_mode,
+                local_backend=local_backend,
+                model_purpose=_model_purpose(model),
             )
-        if removed and not tool_input[key].strip():
-            tool_input[key] = None  # an optional field that was only citations
-    removed_inline = list(dict.fromkeys(removed_inline))
+        except Exception as exc:
+            logger.error("Assessment rationale failed for %s: %s", gene, exc)
+            return incomplete(
+                "rationale_failed", "the rationale model call failed",
+                model=used_model, attempts=attempts, **fetch_state,
+            )
+        finally:
+            rationale_ms += _elapsed_ms(rationale_start)
+        timings["assessment_rationale"] = round(rationale_ms, 2)
+
+        tool_input, problem = validate_tool_output(raw, mode)
+        dropped_fields = dropped_output_fields(raw, mode)
+        if dropped_fields:
+            logger.warning(
+                "Assessment rationale for %s (%s mode) returned fields its tool does not offer; dropped: %s",
+                gene, mode, ", ".join(dropped_fields),
+            )
+        if tool_input is None:
+            logger.error("Assessment rationale for %s is unusable: %s", gene, problem)
+            return incomplete(
+                "rationale_invalid", f"the rationale model returned unusable output ({problem})",
+                model=used_model, attempts=attempts, dropped_fields=dropped_fields, **fetch_state,
+            )
+        emitted = list(tool_input["citations"])
+        try:
+            # The normal citation checker, with the fetched records as the retrieved set.
+            tool_input = _postprocess_synthesis_output(
+                gene=gene, tool_input=tool_input, records=records, gene_identity=gene_identity
+            )
+        except Exception as exc:
+            logger.error("Citation check failed for assessment rationale of %s: %s", gene, exc)
+            return incomplete(
+                "rationale_invalid", "citation checking failed",
+                model=used_model, attempts=attempts, **fetch_state,
+            )
+        citations = list(tool_input["citations"])
+
+        verified = set(citations)
+        known_unverified = dropped_pmids | (set(emitted) - verified)
+        removed_inline: List[str] = []
+        violations: List[str] = []
+        for key in _PROSE_FIELDS:
+            if not isinstance(tool_input.get(key), str):
+                continue
+            tool_input[key], removed = scrub_inline_pmids(tool_input[key], verified)
+            removed_inline.extend(removed)
+            if removed and key in _REQUIRED_TEXT and prose_problem(tool_input[key]):
+                logger.error("Assessment rationale for %s has no %s left after PMID removal", gene, key)
+                return incomplete(
+                    "rationale_invalid",
+                    f"the rationale's {key} was only unverified PMID citations "
+                    f"({prose_problem(tool_input[key])} after removing them)",
+                    model=used_model, attempts=attempts,
+                    removed_inline=list(dict.fromkeys(removed_inline)), **fetch_state,
+                )
+            if removed and not tool_input[key].strip():
+                tool_input[key] = None  # an optional field that was only citations
+            elif tool_input[key] is not None:
+                violations += citation_format_violations(tool_input[key], verified, known_unverified)
+        removed_inline = list(dict.fromkeys(removed_inline))
+        violations = list(dict.fromkeys(violations))
+        if not violations:
+            break
+        if attempts >= 2:
+            logger.error(
+                "Assessment rationale for %s still lists unverified PMIDs as free text after a retry: %s",
+                gene, ", ".join(violations),
+            )
+            return incomplete(
+                "citation_format_violation",
+                "the rationale model listed unverified PMIDs as free text "
+                f"({', '.join(violations)}) even after being asked to use [PMID:n]",
+                model=used_model, attempts=attempts, removed_inline=removed_inline,
+                dropped_fields=dropped_fields, **fetch_state,
+            )
+        logger.warning(
+            "Assessment rationale for %s listed unverified PMIDs as free text (%s); retrying once",
+            gene, ", ".join(violations),
+        )
+        correction = CITATION_FORMAT_CORRECTION.format(pmids=", ".join(violations))
 
     acgc_cancer_associated = tool_input["abstracts_support_cancer_association"]
     acgc_insufficient = tool_input["insufficient_evidence"]
@@ -916,6 +980,7 @@ async def annotate_gene_from_assessment(
         assessment,
         status="complete",
         mode=mode,
+        attempts=attempts,
         dropped_fields=dropped_fields,
         removed_inline=removed_inline,
         model=used_model,
