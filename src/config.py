@@ -203,6 +203,9 @@ class Settings(BaseSettings):
     assessment_mode_max_papers: int = Field(default=15, ge=1, le=100)
     assessment_mode_require_full_blinding: bool = True
     assessment_mode_allow_synthetic: bool = False
+    # Prefix for the gene_assessments / assessment_imports tables
+    # (src/pipeline/assessment_store.py); empty in production.
+    assessment_db_table_prefix: str = ""
 
     mysql_host: str = "localhost"
     mysql_port: int = 3306
