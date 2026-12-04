@@ -29,6 +29,7 @@ dependencies = [
     # version/schema_url keyword-only, so FastAPI's ASGI telemetry raised
     # TypeError on every request; 1.46.1 restored the signature.
     "opentelemetry-api!=1.46.0",
+    "databricks-sdk>=0.172.0",
 ]
 
 [project.optional-dependencies]

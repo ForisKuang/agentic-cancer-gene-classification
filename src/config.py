@@ -207,6 +207,18 @@ class Settings(BaseSettings):
     # (src/pipeline/assessment_store.py); empty in production.
     assessment_db_table_prefix: str = ""
 
+    # OncoTagger export sync (python -m src.pipeline.oncotagger_sync). Default
+    # OFF. Pulls the newest oncotagger_outputs_<YYYYMMDD>.tar.gz from a Unity
+    # Catalog volume through the Databricks Files API (OAuth M2M service
+    # principal) and loads it into gene_assessments.
+    oncotagger_sync_enabled: bool = False
+    oncotagger_export_dir: str = "/Volumes/cdsi_prod/oncotagger/files/runs/exports"
+    # Where the compressed export is spooled while it is converted ("" = system temp).
+    oncotagger_spool_dir: str = ""
+    databricks_host: str = ""
+    databricks_client_id: str = ""
+    databricks_client_secret: str = ""
+
     mysql_host: str = "localhost"
     mysql_port: int = 3306
     mysql_user: str = "acgc"

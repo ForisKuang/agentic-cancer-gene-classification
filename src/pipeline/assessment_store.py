@@ -198,6 +198,31 @@ class AssessmentStore:
             (*values.values(), export_id),
         )
 
+    async def record_failure(self, export_id: str, file_name: str, error: str) -> None:
+        """Record a failure that happened before load_export started (e.g. the download).
+
+        Never touches an export that is already ``done``.
+        """
+        now = _now()
+        message = error[:_ERROR_MAX]
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT status FROM {self.imports_table} WHERE export_id = %s", (export_id,)
+                )
+                row = await cursor.fetchone()
+                if row is None:
+                    await cursor.execute(
+                        f"INSERT INTO {self.imports_table} (export_id, file_name, sha256, "
+                        f"n_records, status, started_at, finished_at, error) "
+                        f"VALUES (%s, %s, %s, NULL, %s, %s, %s, %s)",
+                        (export_id, file_name[:255], "", STATUS_FAILED, now, now, message),
+                    )
+                elif row[0] != STATUS_DONE:
+                    await self._mark(
+                        cursor, export_id, status=STATUS_FAILED, finished_at=now, error=message
+                    )
+
     # --- load -------------------------------------------------------------------
 
     async def load_export(
