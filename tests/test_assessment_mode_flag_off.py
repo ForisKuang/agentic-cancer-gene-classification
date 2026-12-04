@@ -1,0 +1,143 @@
+"""Assessment mode OFF must leave the normal pipeline byte-identical.
+
+The golden file tests/fixtures/assessment_mode/flag_off_golden.json was
+generated from this module's ``run_snapshot`` on the commit BEFORE assessment
+mode existed (origin/main 0d84fbf), so it pins "today's" behaviour: the JSON
+of the AnnotationResult and of the payload written to the gene cache. Only
+wall-clock values (run id, timestamps, timings) are normalised away.
+
+All network and LLM boundaries are faked; nothing here calls NCBI or Claude.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from src.models.schema import LiteratureRecord, ResolvedGene
+from src.pipeline import orchestrator, synthesis
+
+GOLDEN = Path(__file__).parent / "fixtures" / "assessment_mode" / "flag_off_golden.json"
+SYNTHETIC_ASSESSMENTS = (
+    Path(__file__).parent / "fixtures" / "assessment_mode" / "synthetic_assessments.jsonl"
+)
+
+_RECORDS = [
+    LiteratureRecord(
+        pmid="90000001",
+        title="SYNTHGENE1 mutations drive proliferation in a synthetic lung cancer cohort",
+        abstract=(
+            "SYNTHGENE1 somatic mutation was associated with poor survival in a cohort of "
+            "patients with lung adenocarcinoma. Knockdown reduced proliferation."
+        ),
+        journal="Synthetic J Oncol",
+        publication_types=["Journal Article"],
+        publication_year=2024,
+    ),
+    LiteratureRecord(
+        pmid="90000002",
+        title="SYNTHGENE1 expression in synthetic breast tumors",
+        abstract="SYNTHGENE1 overexpression was observed in breast cancer patients and cell lines.",
+        journal="Synthetic Cancer Res",
+        publication_types=["Journal Article"],
+        publication_year=2023,
+    ),
+]
+
+
+class _GeneMap(dict):
+    inputs: dict = {}
+
+
+class _RecordingStore:
+    """Gene-cache store double: no cached rows; records every save."""
+
+    def __init__(self):
+        self.saved = []
+
+    async def get_gene_annotation(self, gene, tumor_type=None):
+        return None
+
+    async def save_gene_annotation(self, annotation, updated_at, tumor_type=None):
+        self.saved.append(
+            {"gene": annotation.gene, "tumor_type": tumor_type, "payload": annotation.model_dump()}
+        )
+
+    async def mark_gene_pubmed_checked(self, *args, **kwargs):
+        return None
+
+    async def get_current_gene_curations(self, *args, **kwargs):
+        return {}
+
+
+_VOLATILE_KEYS = {"run_id", "timestamp", "timings_ms", "cached_at", "last_pubmed_checked_at",
+                  "date_annotated"}
+
+
+def _normalise(value):
+    if isinstance(value, dict):
+        return {
+            key: ("<volatile>" if key in _VOLATILE_KEYS else _normalise(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_normalise(item) for item in value]
+    return value
+
+
+async def run_snapshot(monkeypatch) -> dict:
+    """Run the normal pipeline for one gene with every external boundary faked."""
+
+    async def fake_normalize_fusions(_inputs, **_kwargs):
+        gene_map = _GeneMap()
+        gene_map["SYNTHGENE1"] = (
+            ResolvedGene(
+                input_symbol="SYNTHGENE1",
+                canonical_symbol="SYNTHGENE1",
+                hgnc_id="HGNC:999001",
+                name="synthetic gene one",
+                resolved=True,
+            ),
+            ["SYNTHGENE1"],
+        )
+        return gene_map
+
+    async def fake_retrieve_literature(gene, fusions, **_kwargs):
+        return list(_RECORDS), 1
+
+    async def fake_oncokb(gene, lookup=None):
+        return False
+
+    async def fake_complete_with_tool(**kwargs):
+        return {
+            "cancer_associated": True,
+            "insufficient_evidence": False,
+            "cancer_association_rationale": "Mutation and expression evidence in lung and breast cancer.",
+            "gene_summary": (
+                "SYNTHGENE1 mutation associates with survival in lung adenocarcinoma "
+                "(PMID 90000001) and is overexpressed in breast cancer (PMID 90000002)."
+            ),
+            "citations": ["90000001", "90000002"],
+            "supporting_quotes": [
+                {"pmid": "90000001", "quote": "Knockdown reduced proliferation."}
+            ],
+        }
+
+    monkeypatch.setattr(orchestrator, "normalize_fusions", fake_normalize_fusions)
+    monkeypatch.setattr(orchestrator, "retrieve_literature", fake_retrieve_literature)
+    monkeypatch.setattr(orchestrator, "check_oncokb_membership", fake_oncokb)
+    monkeypatch.setattr(orchestrator, "get_msk_genie_prevalence", lambda gene: None)
+    monkeypatch.setattr(synthesis, "complete_with_tool", fake_complete_with_tool)
+    monkeypatch.setattr(orchestrator.settings, "gene_cache_enabled", True)
+    monkeypatch.setattr(orchestrator.settings, "pmid_distillation_enabled", False)
+    monkeypatch.setattr(orchestrator.settings, "synthesis_model_escalation", False)
+
+    store = _RecordingStore()
+    result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store)
+    return _normalise({"result": result.model_dump(), "result_json": json.loads(
+        result.model_dump_json()), "saved": store.saved})
+
+
+async def test_flag_off_matches_pre_assessment_golden(monkeypatch):
+    snapshot = await run_snapshot(monkeypatch)
+    assert snapshot == json.loads(GOLDEN.read_text())
