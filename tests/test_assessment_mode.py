@@ -715,19 +715,95 @@ async def test_wellformed_pubmed_response_without_the_pmids_drops_them(
     assert llm.calls == []
 
 
+def _fake_cache(monkeypatch, initial=None):
+    """Dict-backed stand-in for cache.cached_call (honours force_refresh)."""
+    store = dict(initial or {})
+
+    async def fake_cached_call(key, compute, ttl_seconds=None, force_refresh=False):
+        if not force_refresh and key in store:
+            return store[key]
+        value = await compute()
+        store[key] = value
+        return value
+
+    monkeypatch.setattr(literature, "cached_call", fake_cached_call)
+    return store
+
+
+_EMPTY_SET = "<?xml version='1.0'?><PubmedArticleSet></PubmedArticleSet>"
+_ARTICLE_SET = (
+    "<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>90000001</PMID><Article>"
+    "<ArticleTitle>t</ArticleTitle><Abstract><AbstractText>a</AbstractText></Abstract>"
+    "</Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<html><body>Service unavailable</body></html>",  # HTTP 200 error page
+        "<eFetchResult><ERROR>Empty ID list; Nothing to do</ERROR></eFetchResult>",
+        "<PubmedArticleSet><ERROR>backend down</ERROR></PubmedArticleSet>",
+    ],
+)
+async def test_strict_fetch_rejects_wellformed_documents_that_are_not_article_sets(monkeypatch, body):
+    store = _fake_cache(monkeypatch)
+    _pubmed(monkeypatch, body)
+    with pytest.raises(literature.NCBIResponseError):
+        await literature._efetch(["90000001"], None, fail_closed=True)
+    assert store == {}  # never cached
+    # Lenient default path unchanged: still "no articles".
+    assert await literature._efetch(["90000001"], None, use_cache=False) == []
+
+
+async def test_strict_fetch_accepts_a_valid_empty_article_set(monkeypatch):
+    store = _fake_cache(monkeypatch)
+    _pubmed(monkeypatch, _EMPTY_SET)
+    assert await literature._efetch(["90000001"], None, fail_closed=True) == []
+    assert store == {"pubmed:efetch:v2:90000001": []}
+
+
+async def test_wrong_root_pubmed_response_is_a_fetch_failure_not_no_fetchable_pmids(
+    assessment_settings, pipeline_fakes, llm, monkeypatch
+):
+    _fake_cache(monkeypatch)
+    _pubmed(monkeypatch, "<html><body>Service unavailable</body></html>")
+    store = FakeStore()
+    result = await orchestrator.run_pipeline(["SYNTHGENE1"], run_store=store)
+    annotation = _annotation(result, "SYNTHGENE1")
+    assert _ext(annotation).rationale_status == "pmid_fetch_failed"
+    assert annotation.error and annotation.cancer_associated is True
+    assert store.assessment_saved == [] and llm.calls == []
+
+
 async def test_strict_fetch_does_not_trust_a_cached_empty_chunk(monkeypatch):
     """A lenient caller may have cached [] for a malformed response under the shared key."""
-    async def poisoned_cache(key, compute, **kwargs):
-        return []
-
-    monkeypatch.setattr(literature, "cached_call", poisoned_cache)
+    key = "pubmed:efetch:v2:90000001"
+    store = _fake_cache(monkeypatch, {key: []})
     posts = _pubmed(monkeypatch, "<PubmedArticleSet><PubmedArticle>")
     with pytest.raises(literature.NCBIResponseError):
         await literature._efetch(["90000001"], None, fail_closed=True)
     assert len(posts) == 1  # re-verified live
+    assert store[key] == []  # the failed recheck wrote nothing
     # The lenient default path is unchanged: cached [] is returned as-is.
     assert await literature._efetch(["90000001"], None) == []
     assert len(posts) == 1
+
+
+async def test_strict_recheck_of_an_empty_cache_hit_replaces_it_with_the_verified_result(monkeypatch):
+    key = "pubmed:efetch:v2:90000001"
+    store = _fake_cache(monkeypatch, {key: []})
+    posts = _pubmed(monkeypatch, _ARTICLE_SET)
+    records = await literature._efetch(["90000001"], None, fail_closed=True)
+    assert [r.pmid for r in records] == ["90000001"] and len(posts) == 1
+    assert [r["pmid"] for r in store[key]] == ["90000001"]
+
+
+async def test_strict_fetch_does_not_recheck_a_fresh_empty_response(monkeypatch):
+    _fake_cache(monkeypatch)
+    posts = _pubmed(monkeypatch, _EMPTY_SET)
+    assert await literature._efetch(["90000001"], None, fail_closed=True) == []
+    assert len(posts) == 1  # cache miss -> one live call, no second "recheck"
 
 
 async def test_strict_fetch_uses_the_shared_cache_for_wellformed_hits(monkeypatch):

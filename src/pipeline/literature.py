@@ -25,7 +25,7 @@ from bisect import bisect_left
 from datetime import datetime, timezone
 from functools import lru_cache
 from time import monotonic
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 import anthropic
 import httpx
@@ -2117,6 +2117,49 @@ def _parse_pub_year(pub_date_el: Optional[ET.Element]) -> Optional[int]:
     return None
 
 
+# Children PubMed efetch may return inside <PubmedArticleSet> (PubMed DTD).
+_PUBMED_ARTICLE_SET_CHILDREN = frozenset({"PubmedArticle", "PubmedBookArticle", "DeleteCitation"})
+
+
+def _check_pubmed_article_set(root: ET.Element) -> None:
+    """fail_closed mode: the response must be a PubmedArticleSet of article elements.
+
+    A well-formed but different document (an HTML error page, an eUtils
+    <ERROR> body) would otherwise parse to "no articles" and be read as
+    "none of these PMIDs exist".
+    """
+    if root.tag != "PubmedArticleSet":
+        raise NCBIResponseError(f"Unexpected PubMed efetch document root <{root.tag}>")
+    unexpected = sorted({child.tag for child in root} - _PUBMED_ARTICLE_SET_CHILDREN)
+    if unexpected:
+        raise NCBIResponseError(
+            "Unexpected PubMed efetch elements: " + ", ".join(f"<{tag}>" for tag in unexpected)
+        )
+
+
+async def _fail_closed_cached_fetch(
+    cache_key: str, fetch: Callable[[], Awaitable[List[dict]]]
+) -> List[dict]:
+    """Shared-cache efetch for fail_closed callers.
+
+    A fresh response (cache miss) was already validated by ``fetch`` and is
+    used as-is. An empty cache HIT may be a lenient caller's malformed
+    response, so only that is re-fetched live (strictly); the verified result
+    replaces the cached one.
+    """
+    fetched_live = False
+
+    async def tracked() -> List[dict]:
+        nonlocal fetched_live
+        fetched_live = True
+        return await fetch()
+
+    records = await cached_call(cache_key, tracked)
+    if not records and not fetched_live:
+        records = await cached_call(cache_key, fetch, force_refresh=True)
+    return records
+
+
 async def _efetch(
     pmids: List[str], client: httpx.AsyncClient, *, filter_retracted: bool = True,
     use_cache: bool = True, strict: bool = False, notes: Optional[List[str]] = None,
@@ -2130,10 +2173,12 @@ async def _efetch(
     that chunk), cached with the short TTL and reported in `notes`.
 
     fail_closed (assessment mode) also raises NCBIResponseError on a malformed
-    response instead of treating it as "no articles", but keeps the shared
-    cache and per-PMID results (a PMID PubMed does not return is simply
-    absent), and never trusts a cached empty chunk (it may be a lenient
-    caller's malformed response).
+    response or one that is not a PubmedArticleSet (e.g. an HTML error page
+    served with HTTP 200) instead of treating it as "no articles", but keeps
+    the shared cache and per-PMID results (a PMID PubMed does not return is
+    simply absent), and re-verifies an empty cache hit live (it may be a
+    lenient caller's malformed response). The default (lenient) path is
+    unchanged.
     """
     records = []
     for start in range(0, len(pmids), 200):
@@ -2170,6 +2215,8 @@ async def _efetch_chunk(
         records: List[dict] = []
         try:
             root = ET.fromstring(resp.text)
+            if fail_closed:
+                _check_pubmed_article_set(root)
             if strict:
                 if root.tag != "PubmedArticleSet" or root.find(".//ERROR") is not None:
                     raise NCBIResponseError("Invalid PubMed article response")
@@ -2250,11 +2297,10 @@ async def _efetch_chunk(
         records = payload["records"]
     else:
         cache_key = f"pubmed:efetch:v2:{','.join(sorted(pmids))}"
-        records = await cached_call(cache_key, _fetch) if use_cache else await _fetch()
-        if fail_closed and use_cache and not records:
-            # Only well-formed responses are trusted from the shared cache; an empty
-            # cached chunk is re-verified live (raises if PubMed is still malformed).
-            records = await _fetch()
+        if fail_closed and use_cache:
+            records = await _fail_closed_cached_fetch(cache_key, _fetch)
+        else:
+            records = await cached_call(cache_key, _fetch) if use_cache else await _fetch()
     parsed_records = [LiteratureRecord(**r) for r in records]
     return _filter_retracted_records(parsed_records) if filter_retracted else parsed_records
 
