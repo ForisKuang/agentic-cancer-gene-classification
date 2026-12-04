@@ -199,34 +199,49 @@ A file that cannot be read or validated is rejected whole (for example a truncat
 file without `record_json`, or an invalid record). Every gene then goes through the normal pipeline,
 and the run carries a warning.
 
-For a gene that has a usable record, in a **full-mode** request (core-mode requests keep the normal
-latency-tuned pipeline):
+For a gene that has a usable record, in either annotation mode:
 
 1. ACGC skips Tier 1/Tier 2 retrieval, ranking, LLM paper selection, its own verdict and Opus
    escalation.
 2. ACGC fetches the supporting PMIDs in decision order: bucket, actionability, then levels strongest
-   first, then any other PMID the producer considered. At most `ASSESSMENT_MODE_MAX_PAPERS` are kept.
+   first, then any other PMID the producer considered. At most `ASSESSMENT_MODE_MAX_PAPERS` are kept
+   (core mode: at most `min(ASSESSMENT_MODE_MAX_PAPERS, CORE_SYNTHESIS_MAX_PAPERS)`).
    The fetch uses ACGC's NCBI batch efetch in **strict** mode:
    - Well-formed responses are shared with normal mode's Redis cache.
-   - A malformed response is a fetch failure, not "no articles".
-   - A cached empty result is re-checked against PubMed.
+   - A malformed response, or a well-formed document that is not a `PubmedArticleSet` of
+     `PubmedArticle` / `PubmedBookArticle` / `DeleteCitation` elements (for example an HTML error
+     page served with HTTP 200), is a fetch failure, not "no articles", and is never cached.
+   - An empty cache **hit** is re-checked against PubMed (it may be a lenient caller's malformed
+     response); a fresh empty response from a cache miss is already validated.
    - PMIDs that PubMed does not return, or that are retracted, are **dropped and reported**. They
      are never trusted.
-3. One rationale call writes the rationale and summary over the fetched records. Its output is
-   validated first:
+3. One rationale call writes the rationale and summary over the fetched records. Full mode uses the
+   full prompt and tool; core mode uses a compact prompt and tool (one-sentence rationale, 1-2
+   sentence summary, no quotes/pathways/class), core token budget and abstract truncation, and
+   produces the core output shape (no evidence cards). Its output is validated first:
    - **Citations:** structured citations go through ACGC's normal citation checker, with the fetched
      records as the retrieved set. There is no bypass, so identity and ambiguity filtering still
      apply.
-   - **Prose:** PMIDs written in the rationale, summary or other text fields that did not survive
-     the checker are removed, and listed in `removed_inline_pmids` with an
-     `unverified_inline_pmids_removed` flag.
+   - **Prose:** PMID *citations* written in the rationale, summary or other text fields that did
+     not survive the checker are removed, and listed in `removed_inline_pmids` with an
+     `unverified_inline_pmids_removed` flag. Only explicit citation syntax is touched: `PMID` /
+     `PMIDs` with any common separator (`PMID 1`, `PMID:1`, `PMID #1`, `PMID=1`, `PMID-1`,
+     `PMID no. 1`), lists (`PMIDs 1, 2 and 3`, `PMID 1; PMID 2`), `[PMID 1]`, and PubMed links
+     (`pubmed.ncbi.nlm.nih.gov/<id>`, `www.ncbi.nlm.nih.gov/pubmed/<id>`). Bare numbers are never
+     removed, even when they equal a rejected PMID ("a cohort of 90000019 patients" stays).
+   - If removing citations leaves the rationale or summary empty or without prose, the result is
+     `rationale_invalid` (see 6). An optional field that was only citations is dropped.
 4. `cancer_associated` is set from `cancer_relevant`. The bucket, levels, `actionable` and
    provenance are carried unchanged in `GeneAnnotation.external_assessment`. They are not mapped onto
    ACGC's own categories, and ACGC's `clinical_actionability` stays ACGC's own assessment.
-5. When ACGC's own reading of the abstracts disagrees with the external verdict (the model judges they
-   do not support it, or no supplied PMID survives the citation check), ACGC sets
-   `external_assessment.disagreement = true`, lists the reasons and adds an
-   `assessment_disagreement` quality flag. It never overrides the verdict silently.
+5. When ACGC's own reading of the abstracts disagrees with the external verdict (for a
+   cancer-relevant verdict: the model judges the abstracts do not support it, or no supplied PMID
+   survives the citation check; for bucket IV: the model reads them as supporting a cancer
+   association), ACGC sets `external_assessment.disagreement = true`, lists the reasons and adds an
+   `assessment_disagreement` quality flag. It never overrides the verdict silently. Disagreement
+   follows ACGC's reading alone; when that reading finds a cancer association but none of its
+   citations was verified, `acgc_association_unverified` is set (with a quality flag of the same
+   name) in addition, never instead.
 6. If the PMID fetch fails, the model call fails, or the model returns empty or malformed output,
    the result still carries the external verdict and provenance, but it is explicitly incomplete:
    - `external_assessment.rationale_status` is `pmid_fetch_failed`, `rationale_failed` or
@@ -239,9 +254,10 @@ latency-tuned pipeline):
    - `assessment_id`, compared exactly, so IDs that differ only in case are different;
    - the **effective** rationale model, meaning the model that actually serves the call after any
      Bedrock mapping;
-   - the prompt version;
+   - the prompt version, which differs per annotation mode (`assessment-rationale-v3`,
+     `assessment-rationale-core-v3`), so core and full results never share a row;
    - the normalized tumor type;
-   - the paper cap.
+   - the effective paper cap.
 
    Rows never collide with normal-mode cache rows.
 
@@ -259,13 +275,17 @@ python -m benchmarks.run_benchmark --assessment-file <file> --no-judge --output 
 
 This runs ACGC's holdout in three arms: normal, assessment mode with the Haiku rationale model, and
 assessment mode with the Opus rationale model. It reports latency next to ACGC's metrics and records
-each arm's effective model.
+each arm's effective model and the export's holdout coverage. `--mode core` is honoured: every arm
+runs core mode.
 
 It refuses these before running anything:
 
+- an export that does not load and validate, has no usable record (with the current blinding and
+  synthetic settings), or covers none of the holdout genes (by symbol or searched alias)
+- an `assessment-haiku` arm not served by a Haiku model, or an `assessment-opus` arm not served by
+  an Opus model, judged on the effective (post-Bedrock) model ID; an ID whose family cannot be
+  told is refused too
 - `--local` (local CLI backends ignore the requested model)
-- `--mode core`
-- arms whose models resolve to the same served model
 - `--results`, `--results-csv` or `--route local`
 
 The standalone benchmark (without `--assessment-file`) always forces assessment mode off, so it
