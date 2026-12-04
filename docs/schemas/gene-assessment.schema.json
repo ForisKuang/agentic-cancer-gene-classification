@@ -96,6 +96,13 @@
     },
     "ChangeTracking": {
       "additionalProperties": false,
+      "if": {
+        "properties": {
+          "previous_assessment_id": {
+            "type": "null"
+          }
+        }
+      },
       "properties": {
         "changes": {
           "items": {
@@ -106,6 +113,7 @@
         },
         "new_pmids_since_previous": {
           "items": {
+            "pattern": "^[1-9][0-9]{0,9}$",
             "type": "string"
           },
           "title": "New Pmids Since Previous",
@@ -125,11 +133,80 @@
           "title": "Previous Assessment Id"
         }
       },
+      "then": {
+        "properties": {
+          "changes": {
+            "maxItems": 0
+          },
+          "new_pmids_since_previous": {
+            "maxItems": 0
+          }
+        }
+      },
       "title": "ChangeTracking",
       "type": "object"
     },
     "EvidenceId": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "pmid"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "id": {
+                "pattern": "^[1-9][0-9]{0,9}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "nct"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "id": {
+                "pattern": "^NCT[0-9]{8}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "url"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "id": {
+                "pattern": "^https?://\\S+$"
+              }
+            }
+          }
+        }
+      ],
       "description": "One typed identifier a decision rests on.",
       "properties": {
         "id": {
@@ -259,6 +336,124 @@
     },
     "LevelDecision": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "sensitivity"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "1",
+                  "2",
+                  "3A",
+                  "3B",
+                  "4"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "resistance"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "R1",
+                  "R2"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "diagnostic"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "Dx1",
+                  "Dx2",
+                  "Dx3"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "prognostic"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "Px1",
+                  "Px2",
+                  "Px3"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "functional"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "F1",
+                  "F2",
+                  "F3"
+                ]
+              }
+            }
+          }
+        }
+      ],
       "description": "The highest level in one category for one cancer type.",
       "properties": {
         "cancer_type": {
@@ -357,6 +552,7 @@
         "pmids_considered": {
           "description": "Every PMID the producer read for this gene, supporting or not.",
           "items": {
+            "pattern": "^[1-9][0-9]{0,9}$",
             "type": "string"
           },
           "title": "Pmids Considered",
@@ -408,6 +604,24 @@
     "RuleDecisions": {
       "additionalProperties": false,
       "description": "Decisions assigned by fixed rules from extracted facts. The only consumable verdicts.",
+      "else": {
+        "properties": {
+          "cancer_relevant": {
+            "const": true
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "bucket": {
+            "properties": {
+              "value": {
+                "const": "IV"
+              }
+            }
+          }
+        }
+      },
       "properties": {
         "actionable": {
           "$ref": "#/$defs/ActionabilityDecision"
@@ -440,6 +654,13 @@
         "cancer_relevant",
         "actionable"
       ],
+      "then": {
+        "properties": {
+          "cancer_relevant": {
+            "const": false
+          }
+        }
+      },
       "title": "RuleDecisions",
       "type": "object"
     }

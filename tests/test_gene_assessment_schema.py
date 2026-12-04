@@ -142,3 +142,69 @@ def test_supporting_pmids_order_bucket_then_strongest_levels():
     second = GeneAssessment.model_validate(_records()[1])
     assert second.supporting_pmids() == ["90000011", "90000019", "90000012"]
     assert [ev.type for ev in second.supporting_ids()].count("fda") == 1  # deduplicated
+
+
+# --- the published JSON Schema enforces what JSON Schema can express ----------
+
+EXTERNAL_SCHEMA_FILE = ROOT / "docs" / "schemas" / "external-assessment.schema.json"
+
+
+def _validator():
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = json.loads(SCHEMA_FILE.read_text())
+    jsonschema.Draft202012Validator.check_schema(schema)
+    return jsonschema.Draft202012Validator(schema)
+
+
+def test_committed_external_assessment_schema_matches_model():
+    from src.models.external_assessment import external_assessment_json_schema
+
+    assert json.loads(EXTERNAL_SCHEMA_FILE.read_text()) == external_assessment_json_schema()
+
+
+def test_fixture_records_validate_against_published_json_schema():
+    validator = _validator()
+    for record in _records():
+        assert not list(validator.iter_errors(record)), record["assessment_id"]
+
+
+def _set(record, path, value):
+    target = record
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    return record
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("decisions", "bucket", "supporting_ids"), [{"type": "pmid", "id": "PMID:1"}]),
+        (("decisions", "bucket", "supporting_ids"), [{"type": "nct", "id": "NCT1"}]),
+        (("decisions", "bucket", "supporting_ids"), [{"type": "url", "id": "ftp://x"}]),
+        (("decisions", "levels", 0, "level"), "R1"),          # not a prognostic level
+        (("decisions", "cancer_relevant"), False),            # bucket II
+        (("provenance", "pmids_considered"), ["PMID1"]),
+        (("change",), {"new_pmids_since_previous": ["90000003"]}),  # no previous_assessment_id
+    ],
+)
+def test_published_json_schema_rejects_what_the_model_rejects(path, value):
+    validator = _validator()
+    record = _set(_valid(), path, value)
+    assert list(validator.iter_errors(record))
+    with pytest.raises(ValidationError):
+        GeneAssessment.model_validate(record)
+
+
+def test_json_schema_bucket_iv_requires_cancer_relevant_false():
+    validator = _validator()
+    record = copy.deepcopy(_records()[2])  # bucket IV
+    assert not list(validator.iter_errors(record))
+    record["decisions"]["cancer_relevant"] = True
+    assert list(validator.iter_errors(record))
+
+
+def test_runtime_only_rules_are_documented():
+    doc = (ROOT / "docs" / "gene-assessment-format.md").read_text()
+    for rule in ("Runtime-only rules", "twice", "own ID", "timezone", "one record per gene"):
+        assert rule in doc

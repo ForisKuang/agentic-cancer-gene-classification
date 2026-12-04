@@ -1,0 +1,288 @@
+{
+  "$defs": {
+    "ExternalAssessmentDroppedPMID": {
+      "properties": {
+        "pmid": {
+          "title": "Pmid",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "not_found_or_no_abstract",
+            "retracted"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pmid",
+        "reason"
+      ],
+      "title": "ExternalAssessmentDroppedPMID",
+      "type": "object"
+    },
+    "ExternalAssessmentEvidence": {
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "title": "ExternalAssessmentEvidence",
+      "type": "object"
+    },
+    "ExternalAssessmentLevel": {
+      "properties": {
+        "cancer_type": {
+          "title": "Cancer Type",
+          "type": "string"
+        },
+        "category": {
+          "title": "Category",
+          "type": "string"
+        },
+        "level": {
+          "title": "Level",
+          "type": "string"
+        },
+        "supporting_ids": {
+          "items": {
+            "$ref": "#/$defs/ExternalAssessmentEvidence"
+          },
+          "title": "Supporting Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "cancer_type",
+        "category",
+        "level"
+      ],
+      "title": "ExternalAssessmentLevel",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Provenance-tagged verdict from an external rule-based assessor.\n\nCarried as-is, never mapped onto ACGC's own categories: only\ncancer_relevant feeds GeneAnnotation.cancer_associated. See\ndocs/gene-assessment-format.md.",
+  "properties": {
+    "acgc_cancer_associated": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "ACGC's own reading of the fetched abstracts (None: not read).",
+      "title": "Acgc Cancer Associated"
+    },
+    "acgc_insufficient_evidence": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Acgc Insufficient Evidence"
+    },
+    "actionable": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Actionable"
+    },
+    "actionable_rule": {
+      "default": "",
+      "title": "Actionable Rule",
+      "type": "string"
+    },
+    "assessment_id": {
+      "title": "Assessment Id",
+      "type": "string"
+    },
+    "blinding_mode": {
+      "title": "Blinding Mode",
+      "type": "string"
+    },
+    "bucket": {
+      "title": "Bucket",
+      "type": "string"
+    },
+    "bucket_rule": {
+      "title": "Bucket Rule",
+      "type": "string"
+    },
+    "cancer_relevant": {
+      "title": "Cancer Relevant",
+      "type": "boolean"
+    },
+    "cancer_type_vocabulary": {
+      "default": "oncotree_level1",
+      "title": "Cancer Type Vocabulary",
+      "type": "string"
+    },
+    "code_version": {
+      "title": "Code Version",
+      "type": "string"
+    },
+    "config_version": {
+      "title": "Config Version",
+      "type": "string"
+    },
+    "disagreement": {
+      "default": false,
+      "title": "Disagreement",
+      "type": "boolean"
+    },
+    "disagreement_reasons": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Disagreement Reasons",
+      "type": "array"
+    },
+    "dropped_pmids": {
+      "items": {
+        "$ref": "#/$defs/ExternalAssessmentDroppedPMID"
+      },
+      "title": "Dropped Pmids",
+      "type": "array"
+    },
+    "fetched_pmids": {
+      "description": "Supplied PMIDs fetched from PubMed: the citation checker's retrieved set.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Fetched Pmids",
+      "type": "array"
+    },
+    "levels": {
+      "items": {
+        "$ref": "#/$defs/ExternalAssessmentLevel"
+      },
+      "title": "Levels",
+      "type": "array"
+    },
+    "literature_cutoff_date": {
+      "title": "Literature Cutoff Date",
+      "type": "string"
+    },
+    "model": {
+      "title": "Model",
+      "type": "string"
+    },
+    "produced_at": {
+      "title": "Produced At",
+      "type": "string"
+    },
+    "producer": {
+      "title": "Producer",
+      "type": "string"
+    },
+    "rationale_model": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Model that actually served the rationale call (None: no call made).",
+      "title": "Rationale Model"
+    },
+    "rationale_prompt_version": {
+      "title": "Rationale Prompt Version",
+      "type": "string"
+    },
+    "rationale_status": {
+      "enum": [
+        "complete",
+        "no_fetchable_pmids",
+        "pmid_fetch_failed",
+        "rationale_failed",
+        "rationale_invalid"
+      ],
+      "title": "Rationale Status",
+      "type": "string"
+    },
+    "removed_inline_pmids": {
+      "description": "PMIDs the rationale model wrote in prose that failed verification and were removed.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Removed Inline Pmids",
+      "type": "array"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source": {
+      "const": "external_assessment",
+      "default": "external_assessment",
+      "title": "Source",
+      "type": "string"
+    },
+    "supplied_pmids": {
+      "description": "Assessment PMIDs ACGC tried to fetch, in decision order.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Supplied Pmids",
+      "type": "array"
+    },
+    "unused_pmids": {
+      "description": "Assessment PMIDs beyond ASSESSMENT_MODE_MAX_PAPERS, not read.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Unused Pmids",
+      "type": "array"
+    }
+  },
+  "required": [
+    "producer",
+    "assessment_id",
+    "schema_version",
+    "run_id",
+    "produced_at",
+    "code_version",
+    "model",
+    "config_version",
+    "blinding_mode",
+    "literature_cutoff_date",
+    "bucket",
+    "bucket_rule",
+    "cancer_relevant",
+    "rationale_status",
+    "rationale_prompt_version"
+  ],
+  "title": "ExternalAssessment",
+  "type": "object"
+}

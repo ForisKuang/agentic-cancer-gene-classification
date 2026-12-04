@@ -41,11 +41,17 @@ LEVEL_LADDERS: Dict[str, List[str]] = {
     "functional": ["F1", "F2", "F3"],
 }
 
-_ID_PATTERNS = {
-    "pmid": re.compile(r"[1-9][0-9]{0,9}"),
-    "nct": re.compile(r"NCT[0-9]{8}"),
-    "url": re.compile(r"https?://\S+"),
+_ID_REGEX = {
+    "pmid": r"[1-9][0-9]{0,9}",
+    "nct": r"NCT[0-9]{8}",
+    "url": r"https?://\S+",
 }
+_ID_PATTERNS = {kind: re.compile(regex) for kind, regex in _ID_REGEX.items()}
+_PMID_ITEMS = {"type": "string", "pattern": f"^{_ID_REGEX['pmid']}$"}
+
+
+def _if_then(prop: str, const: Any, then: dict) -> dict:
+    return {"if": {"properties": {prop: {"const": const}}, "required": [prop]}, "then": then}
 _ASSESSMENT_ID = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
 
 
@@ -55,6 +61,15 @@ class _Strict(BaseModel):
 
 class EvidenceId(_Strict):
     """One typed identifier a decision rests on."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "allOf": [
+                _if_then("type", kind, {"properties": {"id": {"pattern": f"^{regex}$"}}})
+                for kind, regex in _ID_REGEX.items()
+            ]
+        }
+    )
 
     type: EvidenceType = Field(
         description=(
@@ -116,6 +131,7 @@ class Provenance(_Strict):
     pmids_considered: List[str] = Field(
         default_factory=list,
         description="Every PMID the producer read for this gene, supporting or not.",
+        json_schema_extra={"items": _PMID_ITEMS},
     )
 
     @field_validator("produced_at")
@@ -162,6 +178,15 @@ class ActionabilityDecision(_Strict):
 class LevelDecision(_Strict):
     """The highest level in one category for one cancer type."""
 
+    model_config = ConfigDict(
+        json_schema_extra={
+            "allOf": [
+                _if_then("category", category, {"properties": {"level": {"enum": ladder}}})
+                for category, ladder in LEVEL_LADDERS.items()
+            ]
+        }
+    )
+
     cancer_type: str = Field(min_length=1, max_length=128, description="Code in `cancer_type_vocabulary`.")
     category: LevelCategory
     level: str
@@ -179,6 +204,14 @@ class LevelDecision(_Strict):
 
 class RuleDecisions(_Strict):
     """Decisions assigned by fixed rules from extracted facts. The only consumable verdicts."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {"properties": {"bucket": {"properties": {"value": {"const": "IV"}}}}},
+            "then": {"properties": {"cancer_relevant": {"const": False}}},
+            "else": {"properties": {"cancer_relevant": {"const": True}}},
+        }
+    )
 
     bucket: BucketDecision
     cancer_relevant: bool = Field(description="Must equal bucket != IV.")
@@ -222,9 +255,31 @@ class FieldChange(_Strict):
 
 
 class ChangeTracking(_Strict):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {"properties": {"previous_assessment_id": {"type": "null"}}},
+            "then": {
+                "properties": {
+                    "new_pmids_since_previous": {"maxItems": 0},
+                    "changes": {"maxItems": 0},
+                }
+            },
+        }
+    )
+
     previous_assessment_id: Optional[str] = Field(default=None, pattern=_ASSESSMENT_ID)
-    new_pmids_since_previous: List[str] = Field(default_factory=list)
+    new_pmids_since_previous: List[str] = Field(
+        default_factory=list, json_schema_extra={"items": _PMID_ITEMS}
+    )
     changes: List[FieldChange] = Field(default_factory=list)
+
+    @field_validator("new_pmids_since_previous")
+    @classmethod
+    def _numeric_new_pmids(cls, values: List[str]) -> List[str]:
+        bad = [v for v in values if not _ID_PATTERNS["pmid"].fullmatch(v)]
+        if bad:
+            raise ValueError(f"new_pmids_since_previous has malformed PMIDs: {bad[:5]}")
+        return values
 
     @model_validator(mode="after")
     def _first_assessment_has_no_diff(self):

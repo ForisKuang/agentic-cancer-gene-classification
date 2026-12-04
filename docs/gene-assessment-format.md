@@ -9,7 +9,9 @@ meant to store these same records.
 - Pydantic model: [`src/models/gene_assessment.py`](../src/models/gene_assessment.py)
 - JSON Schema (generated from the model, draft 2020-12):
   [`docs/schemas/gene-assessment.schema.json`](schemas/gene-assessment.schema.json).
-  `tests/test_gene_assessment_schema.py` fails if the two drift apart.
+  `tests/test_gene_assessment_schema.py` fails if the two drift apart. It also validates the
+  fixtures against the schema, and checks that the schema rejects what the model rejects wherever
+  JSON Schema can express the rule. See [Runtime-only rules](#runtime-only-rules) for the rest.
 - Synthetic example records: [`tests/fixtures/assessment_mode/synthetic_assessments.jsonl`](../tests/fixtures/assessment_mode/synthetic_assessments.jsonl)
   (invented genes, IDs and PMIDs, **not** OncoTagger output).
 
@@ -122,6 +124,21 @@ belong to its category's ladder (highest first):
 `{name, value, reason: "uses_background_knowledge", consumed: false}`. Producers may include these
 for transparency. `consumed` can only be `false`, and consumers must ignore `value`.
 
+### Runtime-only rules
+
+The JSON Schema encodes the typed-ID patterns, the level ladders, `cancer_relevant == (bucket != IV)`,
+numeric PMID lists, and "no change entries without a `previous_assessment_id`". These rules cannot
+be expressed in JSON Schema, so only the Pydantic model and the ACGC loader enforce them:
+
+- `decisions.levels` must not list the same `(cancer_type, category)` pair twice. Give only the
+  highest level for each pair.
+- `change.previous_assessment_id` must not be the record's own ID.
+- `produced_at` must carry a timezone offset. The schema declares `format: date-time`, but most
+  validators treat `format` as an annotation only.
+- File-level rules: one record per gene (per HGNC ID, or per symbol when `hgnc_id` is null), unique
+  `assessment_id`s, and one `schema_version` per file. A file that breaks any rule is rejected
+  whole.
+
 ### `change`
 
 | Field | Notes |
@@ -171,32 +188,85 @@ Assessment mode is off by default. It is controlled by these settings (environme
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `ASSESSMENT_MODE_ENABLED` | `false` | Master switch. When off, ACGC never reads the file and behaves exactly as before. |
+| `ASSESSMENT_MODE_ENABLED` | `false` | Master switch. When off, ACGC imports no assessment code, reads no file, creates no table, and its API schema and output are identical to before. |
 | `ASSESSMENT_MODE_FILE` | `""` | Path to the versioned `.jsonl` / `.jsonl.gz` / `.parquet` file. |
 | `ASSESSMENT_MODE_RATIONALE_MODEL` | Haiku | Model that writes the rationale and summary. |
 | `ASSESSMENT_MODE_MAX_PAPERS` | `15` | Maximum number of supporting PMIDs fetched and shown to the model. |
 | `ASSESSMENT_MODE_REQUIRE_FULL_BLINDING` | `true` | Ignore records whose `blinding_mode` is not `all_curated_blinded`. |
 | `ASSESSMENT_MODE_ALLOW_SYNTHETIC` | `false` | Ignore `synthetic: true` records (test fixtures) unless this is set. |
 
-For a gene that has a usable record:
+A file that cannot be read or validated is rejected whole (for example a truncated gzip, a Parquet
+file without `record_json`, or an invalid record). Every gene then goes through the normal pipeline,
+and the run carries a warning.
+
+For a gene that has a usable record, in a **full-mode** request (core-mode requests keep the normal
+latency-tuned pipeline):
 
 1. ACGC skips Tier 1/Tier 2 retrieval, ranking, LLM paper selection, its own verdict and Opus
    escalation.
-2. ACGC fetches the supporting PMIDs (decision order: bucket, actionability, then levels
-   strongest first, capped at `ASSESSMENT_MODE_MAX_PAPERS`) with its normal NCBI batch efetch and
-   Redis cache. PMIDs that cannot be fetched, are retracted, or have no abstract are **dropped and
-   reported**. They are never trusted.
-3. The fetched records become the "retrieved set" for ACGC's normal citation checker, with no
-   bypass. The rationale model writes the rationale and summary over those records.
+2. ACGC fetches the supporting PMIDs in decision order: bucket, actionability, then levels strongest
+   first, then any other PMID the producer considered. At most `ASSESSMENT_MODE_MAX_PAPERS` are kept.
+   The fetch uses ACGC's NCBI batch efetch in **strict** mode:
+   - Well-formed responses are shared with normal mode's Redis cache.
+   - A malformed response is a fetch failure, not "no articles".
+   - A cached empty result is re-checked against PubMed.
+   - PMIDs that PubMed does not return, or that are retracted, are **dropped and reported**. They
+     are never trusted.
+3. One rationale call writes the rationale and summary over the fetched records. Its output is
+   validated first:
+   - **Citations:** structured citations go through ACGC's normal citation checker, with the fetched
+     records as the retrieved set. There is no bypass, so identity and ambiguity filtering still
+     apply.
+   - **Prose:** PMIDs written in the rationale, summary or other text fields that did not survive
+     the checker are removed, and listed in `removed_inline_pmids` with an
+     `unverified_inline_pmids_removed` flag.
 4. `cancer_associated` is set from `cancer_relevant`. The bucket, levels, `actionable` and
-   provenance are exposed unchanged in a separate `external_assessment` field. They are not mapped
-   onto ACGC's own categories, and ACGC's `clinical_actionability` stays ACGC's own assessment.
-5. When ACGC's reading of the abstracts disagrees with the external verdict (the model judges they
+   provenance are carried unchanged in `GeneAnnotation.external_assessment`. They are not mapped onto
+   ACGC's own categories, and ACGC's `clinical_actionability` stays ACGC's own assessment.
+5. When ACGC's own reading of the abstracts disagrees with the external verdict (the model judges they
    do not support it, or no supplied PMID survives the citation check), ACGC sets
    `external_assessment.disagreement = true`, lists the reasons and adds an
    `assessment_disagreement` quality flag. It never overrides the verdict silently.
-6. Results are cached in a separate `assessment_gene_annotations` table keyed by gene and
-   `assessment_id|rationale_model|prompt_version`, so they never collide with normal-mode cache
-   rows.
+6. If the PMID fetch fails, the model call fails, or the model returns empty or malformed output,
+   the result still carries the external verdict and provenance, but it is explicitly incomplete:
+   - `external_assessment.rationale_status` is `pmid_fetch_failed`, `rationale_failed` or
+     `rationale_invalid`;
+   - it has an `assessment_rationale_incomplete` critical flag and an `error` asking for a retry;
+   - it is **never cached**.
+7. Complete results are cached in a separate `assessment_gene_annotations` table. The key is
+   everything that changes the result:
+   - gene;
+   - `assessment_id`, compared exactly, so IDs that differ only in case are different;
+   - the **effective** rationale model, meaning the model that actually serves the call after any
+     Bedrock mapping;
+   - the prompt version;
+   - the normalized tumor type;
+   - the paper cap.
+
+   Rows never collide with normal-mode cache rows.
+
+`external_assessment` appears only on assessment-mode results. To keep the API contract identical
+whether assessment mode is on or off, it is left out of the OpenAPI schema. Its shape is published in
+[`docs/schemas/external-assessment.schema.json`](schemas/external-assessment.schema.json).
 
 Genes without a usable record go through the normal pipeline unchanged.
+
+### Benchmark
+
+```
+python -m benchmarks.run_benchmark --assessment-file <file> --no-judge --output assessment_arms.json
+```
+
+This runs ACGC's holdout in three arms: normal, assessment mode with the Haiku rationale model, and
+assessment mode with the Opus rationale model. It reports latency next to ACGC's metrics and records
+each arm's effective model.
+
+It refuses these before running anything:
+
+- `--local` (local CLI backends ignore the requested model)
+- `--mode core`
+- arms whose models resolve to the same served model
+- `--results`, `--results-csv` or `--route local`
+
+The standalone benchmark (without `--assessment-file`) always forces assessment mode off, so it
+stays the independent baseline.
