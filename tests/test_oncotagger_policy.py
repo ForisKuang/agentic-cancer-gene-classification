@@ -457,7 +457,8 @@ async def test_evidence_tier_adds_papers_but_acgc_decides(mysql_mode, pipeline, 
         assert f"PMID: {pmid}" in prompt or f"PMID:{pmid}" in prompt or pmid in prompt
     assert _RETRIEVED_PMID in prompt  # the normal retrieval is still there
     (flag,) = [f for f in annotation.quality_flags if f.code == "oncotagger_evidence_context"]
-    assert "IIIa" in flag.detail and "not adopted" in flag.detail
+    assert "supporting papers fetched" in flag.detail and "0 cited" in flag.detail
+    assert "not adopted" in flag.detail
     assert annotation.external_assessment is None
     # The normal gene cache is neither read nor written for an EVIDENCE gene.
     assert store.normal_reads == [] and store.normal_saved == [] and store.assessment_saved == []
@@ -466,9 +467,33 @@ async def test_evidence_tier_adds_papers_but_acgc_decides(mysql_mode, pipeline, 
 
 
 def assessment_mode_candidates(record):
-    from src.pipeline import assessment_mode
+    return record.supporting_pmids()
 
-    return assessment_mode.candidate_pmids(record)
+
+async def test_evidence_fetches_only_supporting_pmids_and_respects_cap(
+    mysql_mode, pipeline, monkeypatch, classed
+):
+    record = classed[1]
+    supporting = record.supporting_pmids()
+    assert supporting
+    provenance = record.provenance.model_copy(
+        update={"pmids_considered": [*record.provenance.pmids_considered, "91999999"]}
+    )
+    record = record.model_copy(update={"provenance": provenance})
+    monkeypatch.setattr(mysql_mode, "assessment_mode_max_papers", 1)
+    papers, error = await orchestrator._oncotagger_evidence_records(record)
+    assert error is None
+    assert len(papers) <= 1
+    assert pipeline["efetched"][0] == supporting[:2]
+    assert "91999999" not in pipeline["efetched"][0]
+
+
+async def test_evidence_papers_obey_synthesis_limit(mysql_mode, pipeline, monkeypatch):
+    monkeypatch.setattr(mysql_mode, "max_papers_for_synthesis", 1)
+    await orchestrator.run_pipeline(["SYNTHOT2"])
+    prompt = pipeline["prompts"][0]
+    all_pmids = {_RETRIEVED_PMID, *assessment_mode_candidates(FakeDBStore.records[1])}
+    assert sum(pmid in prompt for pmid in all_pmids) <= 1
 
 
 async def test_evidence_fetch_failure_falls_back_to_the_plain_pipeline(

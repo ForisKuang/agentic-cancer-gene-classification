@@ -651,14 +651,13 @@ async def _oncotagger_evidence_records(
     assessment: "GeneAssessment",
 ) -> Tuple[List[LiteratureRecord], Optional[str]]:
     """(papers, error) for an EVIDENCE-tier record: its decision-supporting PMIDs
-    first, then the other PMIDs it considered, fetched like assessment mode
-    does (strict efetch; retracted / unknown / abstract-less PMIDs dropped),
+    fetched like assessment mode does (strict efetch; retracted / unknown / abstract-less PMIDs dropped),
     up to ASSESSMENT_MODE_MAX_PAPERS. A fetch failure is reported, not raised:
     the gene then gets the plain normal pipeline."""
     from src.pipeline import assessment_mode
     from src.pipeline.oncotagger_policy import EVIDENCE_QUERY_TIER
 
-    pmids = assessment_mode.candidate_pmids(assessment)
+    pmids = assessment.supporting_pmids()
     if not pmids:
         return [], None
     try:
@@ -677,23 +676,21 @@ async def _oncotagger_evidence_records(
 
 
 def _oncotagger_evidence_flag(
-    assessment: "GeneAssessment", added: List[LiteratureRecord], error: Optional[str]
+    assessment: "GeneAssessment", added: List[LiteratureRecord], error: Optional[str],
+    citations: List[str],
 ) -> QualityFlag:
-    from src.pipeline.oncotagger_policy import headline
-
-    source = (
-        f"OncoTagger class {headline(assessment)} ({assessment.provenance.run_id.split(':')[0]})"
-    )
+    source = f"OncoTagger ({assessment.provenance.run_id.split(':')[0]})"
     if error is not None:
         detail = f"{source}: its papers could not be fetched ({error}); normal pipeline only."
     else:
+        cited = len({record.pmid for record in added} & set(citations))
         detail = (
-            f"{source}: {len(added)} of its papers joined the candidate pool. ACGC ranked, "
-            "selected and classified on its own; OncoTagger's class was not adopted."
+            f"{source}: {len(added)} supporting papers fetched, {cited} cited in the final annotation. "
+            "ACGC ranked, selected and classified on its own; OncoTagger's class was not adopted."
         )
     return QualityFlag(
         code="oncotagger_evidence_context",
-        label="OncoTagger papers used as evidence",
+        label="OncoTagger evidence context",
         severity="info",
         detail=detail,
     )
@@ -954,7 +951,7 @@ async def run_pipeline(
                         annotation.quality_flags = [
                             *annotation.quality_flags,
                             _oncotagger_evidence_flag(
-                                evidence_assessment, extra_records or [], evidence_error
+                                evidence_assessment, extra_records or [], evidence_error, annotation.citations
                             ),
                         ]
                         annotation.cache_status = "bypassed"
