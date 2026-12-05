@@ -561,5 +561,11 @@ async def test_non_oncotagger_producer_in_mysql_is_reused_whatever_its_class(
     monkeypatch.setattr(
         mysql_mode, "assessment_mode_allow_unknown_blinding_producers", "other-assessor"
     )
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)
     await orchestrator.run_pipeline(["SYNTHOT4"])  # class IV, but not OncoTagger
     assert pipeline["from_assessment"] == ["SYNTHOT4"]
+    assert FakeDBStore.score_reads == 0
+    index = await assessments.get_db_assessment_index("other-assessor")
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.8)
+    assert await assessments.get_db_assessment_index("other-assessor") is index
+    assert FakeDBStore.score_reads == 0

@@ -194,6 +194,30 @@ async def test_oncotagger_class_policy_on_imported_rows(store, tmp_path, monkeyp
         assert tiers == {"SYNTHOT1": "reuse", "SYNTHOT2": "evidence", "SYNTHOT4": "reuse"}
         assert index.ignored == {"oncotagger_ignored:IV": 1}
 
+        # The column wins over a conflicting JSON headline, with the score from
+        # the same stored row and its export identity.
+        async with store._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    f"UPDATE {store.table} SET final_class = %s WHERE gene = %s",
+                    ("IIIa", "SYNTHOT1"),
+                )
+        assessments._DB_INDEX_CACHE.clear()
+        rows = await store.fetch_oncotagger_rows("oncotagger")
+        record, final_class, export_id, score = next(row for row in rows if row[0].gene.symbol == "SYNTHOT1")
+        assert (record.decisions.bucket.subtypes[0], final_class, export_id, score) == (
+            "Ib", "IIIa", info.export_id, 0.93456789
+        )
+        index, _ = await assessments.load_assessment_index_for_run_async()
+        assert index.tier(index.by_symbol["SYNTHOT1"]) == "evidence"
+        async with store._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    f"UPDATE {store.table} SET final_class = %s WHERE gene = %s",
+                    ("Ib", "SYNTHOT1"),
+                )
+        assessments._DB_INDEX_CACHE.clear()
+
         # The score filter reads central_score from the table (0.4721 for SYNTHOT2).
         monkeypatch.setattr(s, "oncotagger_evidence_min_score", 0.5)
         index, _ = await assessments.load_assessment_index_for_run_async()
