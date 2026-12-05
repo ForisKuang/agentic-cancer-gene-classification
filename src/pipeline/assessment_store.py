@@ -869,6 +869,21 @@ class AssessmentStore:
                 rows = await cursor.fetchall()
         return {assessment_id: score for assessment_id, score in rows}
 
+    async def fetch_oncotagger_rows(self, producer: str) -> list:
+        """Read records and policy metadata together in one database snapshot."""
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT record_json, final_class, export_id, central_score FROM {self.table} "
+                    "WHERE producer = %s ORDER BY assessment_id", (producer,),
+                )
+                rows = await cursor.fetchall()
+        return [
+            (GeneAssessment.model_validate(json.loads(value) if isinstance(value, (str, bytes)) else value),
+             final_class, export_id, score)
+            for value, final_class, export_id, score in rows
+        ]
+
     async def fetch_records(self, producer: str) -> List[GeneAssessment]:
         """Every stored record of ``producer``, validated."""
         async with self._pool.acquire() as conn:

@@ -251,15 +251,15 @@ def _policy_settings() -> tuple:
 
 
 def apply_oncotagger_policy(
-    index: AssessmentIndex, central_scores: Optional[Dict[str, Optional[float]]] = None
+    index: AssessmentIndex, metadata: Dict[str, tuple[str, str, Optional[float]]]
 ) -> AssessmentIndex:
     """Tier every OncoTagger record of ``index`` (src/pipeline/oncotagger_policy.py).
 
     IGNORE records are removed (counted as ``oncotagger_ignored:<class>``, or
     ``oncotagger_ignored:<class>:score`` when only the score filter excluded
     them); EVIDENCE records stay, tagged in ``tiers``. Records of other
-    producers are left exactly as they are. ``central_scores`` (assessment_id
-    -> score) is needed only when ONCOTAGGER_EVIDENCE_MIN_SCORE is set.
+    producers are left exactly as they are. Metadata contains the stored class,
+    export ID and score, keyed by assessment ID.
     """
     from src.pipeline import oncotagger_policy as policy
 
@@ -269,8 +269,11 @@ def apply_oncotagger_policy(
     for record in list(index.by_symbol.values()):
         if record.provenance.producer != policy.PRODUCER:
             continue
-        final_class = policy.headline(record)
-        score = (central_scores or {}).get(record.assessment_id)
+        final_class, export_id, score = metadata[record.assessment_id]
+        headline = policy.headline(record)
+        if headline != final_class:
+            logger.warning("OncoTagger assessment %s export %s: record headline %r differs from final_class %r",
+                           record.assessment_id, export_id, headline, final_class)
         tier = policy.tier(
             final_class,
             score,
@@ -321,7 +324,7 @@ async def get_db_assessment_index(producer: str) -> AssessmentIndex:
             signature = (
                 *await store.snapshot_signature(producer),
                 *_index_settings().values(),
-                *_policy_settings(),
+                *(_policy_settings() if producer == "oncotagger" else ()),
             )
         except Exception as exc:
             raise AssessmentFileError(f"{source}: unreadable ({type(exc).__name__})") from exc
@@ -331,18 +334,23 @@ async def get_db_assessment_index(producer: str) -> AssessmentIndex:
         if cached is not None and cached[0] == signature:
             return cached[1]
         try:
-            records = await store.fetch_records(producer)
-            # Scores are read only when the score filter is on.
-            scores = None
-            if settings.oncotagger_evidence_min_score is not None:
-                scores = await store.fetch_central_scores(producer)
+            metadata = {}
+            if producer == "oncotagger":
+                rows = await store.fetch_oncotagger_rows(producer)
+                records = [row[0] for row in rows]
+                metadata = {record.assessment_id: (final_class, export_id, score)
+                            for record, final_class, export_id, score in rows}
+            else:
+                records = await store.fetch_records(producer)
         except ValidationError as exc:
             raise AssessmentFileError(f"{source}: a stored record is not a valid gene assessment") from exc
         except Exception as exc:
             raise AssessmentFileError(f"{source}: unreadable ({type(exc).__name__})") from exc
     finally:
         await store.close()
-    index = apply_oncotagger_policy(build_index(records, path=source, **_index_settings()), scores)
+    index = build_index(records, path=source, **_index_settings())
+    if producer == "oncotagger":
+        index = apply_oncotagger_policy(index, metadata)
     logger.info(
         "Loaded %d usable gene assessment(s) from %s (ignored: %s)", len(index), source, index.ignored or "none"
     )

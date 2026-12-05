@@ -204,8 +204,13 @@ def policy_settings(monkeypatch):
     return s
 
 
+def _metadata(records, scores=None):
+    return {r.assessment_id: (r.decisions.bucket.subtypes[0], "export", (scores or {}).get(r.assessment_id))
+            for r in records}
+
+
 def test_policy_tiers_the_index_and_drops_ignored_records(classed, policy_settings):
-    index = assessments.apply_oncotagger_policy(build_index(classed, require_full_blinding=False))
+    index = assessments.apply_oncotagger_policy(build_index(classed, require_full_blinding=False), _metadata(classed))
     assert sorted(index.by_symbol) == ["SYNTHOT1", "SYNTHOT2"]
     assert index.tier(index.by_symbol["SYNTHOT1"]) == "reuse"
     assert index.tier(index.by_symbol["SYNTHOT2"]) == "evidence"
@@ -213,16 +218,29 @@ def test_policy_tiers_the_index_and_drops_ignored_records(classed, policy_settin
     assert "HGNC:999103" not in index.by_hgnc  # SYNTHOT3 gone by HGNC ID too
 
 
+def test_policy_uses_stored_class_and_warns_on_mismatch(classed, policy_settings, caplog):
+    metadata = _metadata(classed)
+    metadata[classed[0].assessment_id] = ("IV", "new-export", 0.9)
+    metadata[classed[2].assessment_id] = ("IIIa", "new-export", 0.8)
+    index = assessments.apply_oncotagger_policy(
+        build_index(classed, require_full_blinding=False), metadata
+    )
+    assert "SYNTHOT1" not in index.by_symbol
+    assert index.tier(index.by_symbol["SYNTHOT3"]) == "evidence"
+    assert "differs from final_class" in caplog.text
+    assert "new-export" in caplog.text
+
+
 def test_policy_score_filter_reads_scores(classed, policy_settings, monkeypatch):
     monkeypatch.setattr(policy_settings, "oncotagger_evidence_min_score", 0.5)
     two = classed[1].assessment_id
     low = assessments.apply_oncotagger_policy(
-        build_index(classed, require_full_blinding=False), {two: 0.47}
+        build_index(classed, require_full_blinding=False), _metadata(classed, {two: 0.47})
     )
     assert sorted(low.by_symbol) == ["SYNTHOT1"]
     assert low.ignored["oncotagger_ignored:IIIa:score"] == 1
     high = assessments.apply_oncotagger_policy(
-        build_index(classed, require_full_blinding=False), {two: 0.5}
+        build_index(classed, require_full_blinding=False), _metadata(classed, {two: 0.5})
     )
     assert high.tier(high.by_symbol["SYNTHOT2"]) == "evidence"
 
@@ -232,7 +250,7 @@ def test_policy_leaves_other_producers_alone(classed, policy_settings):
         _as_class(r, r.decisions.bucket.subtypes[0], producer="other-assessor") for r in classed
     ]
     index = build_index(other)
-    tiered = assessments.apply_oncotagger_policy(index)
+    tiered = assessments.apply_oncotagger_policy(index, {})
     assert tiered.by_symbol == index.by_symbol and tiered.tiers == {}
     assert all(tiered.tier(r) == "reuse" for r in tiered.by_symbol.values())
 
@@ -256,9 +274,10 @@ class FakeDBStore:
     async def fetch_records(self, producer):
         return [r for r in FakeDBStore.records if r.provenance.producer == producer]
 
-    async def fetch_central_scores(self, producer):
+    async def fetch_oncotagger_rows(self, producer):
         FakeDBStore.score_reads += 1
-        return dict(FakeDBStore.scores)
+        return [(r, r.decisions.bucket.subtypes[0], "export", FakeDBStore.scores.get(r.assessment_id))
+                for r in FakeDBStore.records if r.provenance.producer == producer]
 
     async def close(self):
         pass
@@ -288,11 +307,11 @@ async def test_db_index_applies_the_policy_and_reads_scores_only_when_asked(
 ):
     index, warning = await assessments.load_assessment_index_for_run_async()
     assert warning is None and sorted(index.by_symbol) == ["SYNTHOT1", "SYNTHOT2"]
-    assert FakeDBStore.score_reads == 0  # no score option: the column is never read
+    assert FakeDBStore.score_reads == 1
     monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)
     FakeDBStore.scores = {FakeDBStore.records[1].assessment_id: 0.4}
     index, _ = await assessments.load_assessment_index_for_run_async()  # new cache signature
-    assert FakeDBStore.score_reads == 1 and sorted(index.by_symbol) == ["SYNTHOT1"]
+    assert FakeDBStore.score_reads == 2 and sorted(index.by_symbol) == ["SYNTHOT1"]
 
 
 async def test_file_mode_is_untouched_by_the_policy(mysql_mode, monkeypatch, tmp_path):

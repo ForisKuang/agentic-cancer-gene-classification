@@ -3,7 +3,7 @@
 Applies only to producer "oncotagger" records read from gene_assessments
 (ASSESSMENT_MODE_SOURCE=mysql); file mode and other producers are untouched.
 Each record's tier comes from its exact final class (the triage.tsv headline,
-``decisions.bucket.subtypes[0]``, = gene_assessments.final_class):
+``gene_assessments.final_class``):
 
 - REUSE: at or above ONCOTAGGER_REUSE_MIN_CLASS (default IIb). Assessment
   mode as before: ACGC adopts the verdict and writes only the rationale
