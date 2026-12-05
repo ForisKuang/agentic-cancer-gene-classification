@@ -302,7 +302,7 @@ def mysql_mode(monkeypatch, policy_settings, classed):
     assessments._INDEX_CACHE.clear()
 
 
-async def test_db_index_applies_the_policy_and_reads_scores_only_when_asked(
+async def test_db_index_applies_policy_and_reads_scores_in_each_snapshot(
     mysql_mode, monkeypatch
 ):
     index, warning = await assessments.load_assessment_index_for_run_async()
@@ -459,6 +459,7 @@ async def test_evidence_tier_adds_papers_but_acgc_decides(mysql_mode, pipeline, 
     (flag,) = [f for f in annotation.quality_flags if f.code == "oncotagger_evidence_context"]
     assert "supporting papers fetched" in flag.detail and "0 cited" in flag.detail
     assert "not adopted" in flag.detail
+    assert "IIIa" not in flag.detail
     assert annotation.external_assessment is None
     # The normal gene cache is neither read nor written for an EVIDENCE gene.
     assert store.normal_reads == [] and store.normal_saved == [] and store.assessment_saved == []
@@ -490,7 +491,15 @@ async def test_evidence_fetches_only_supporting_pmids_and_respects_cap(
 
 async def test_evidence_papers_obey_synthesis_limit(mysql_mode, pipeline, monkeypatch):
     monkeypatch.setattr(mysql_mode, "max_papers_for_synthesis", 1)
+    selection_limits = []
+
+    async def select_papers(gene, records, max_papers, **kwargs):
+        selection_limits.append(max_papers)
+        return records[:max_papers]
+
+    monkeypatch.setattr(orchestrator, "select_papers_for_synthesis", select_papers)
     await orchestrator.run_pipeline(["SYNTHOT2"])
+    assert selection_limits == [1]
     prompt = pipeline["prompts"][0]
     all_pmids = {_RETRIEVED_PMID, *assessment_mode_candidates(FakeDBStore.records[1])}
     assert sum(pmid in prompt for pmid in all_pmids) <= 1

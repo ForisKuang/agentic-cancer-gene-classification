@@ -853,21 +853,6 @@ class AssessmentStore:
                 )
                 return tuple(await cursor.fetchone())
 
-    async def fetch_central_scores(self, producer: str) -> Dict[str, Optional[float]]:
-        """assessment_id -> central_score (None when NULL) for ``producer``'s rows.
-
-        One row per gene, all from the live export, so the scores are only
-        ever compared within that export.
-        """
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await cursor.execute(
-                    f"SELECT assessment_id, central_score FROM {self.table} WHERE producer = %s",
-                    (producer,),
-                )
-                rows = await cursor.fetchall()
-        return {assessment_id: score for assessment_id, score in rows}
-
     async def fetch_oncotagger_rows(self, producer: str) -> list:
         """Read records and policy metadata together in one database snapshot."""
         async with self._pool.acquire() as conn:

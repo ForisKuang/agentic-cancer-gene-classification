@@ -1144,9 +1144,10 @@ Pieces:
   `export_id`.** Each class sits in its own score band (in the Dec-3 export:
   I 0.8–1.0, II 0.6–0.8, IIIa/IIIb 0.4–0.6, IIIc 0.2–0.4, IV 0–0.1), so the class
   (`final_class`) is the primary filter and the score only adds information
-  within IIIa/IIIb. The only reader is the optional evidence-tier score
+  within IIIa/IIIb. Assessment mode always reads `central_score` together with
+  the record, class and export ID in one query; the optional evidence-tier score
   filter (`ONCOTAGGER_EVIDENCE_MIN_SCORE`, see "Using OncoTagger records in
-  assessment mode"); `central_score` is not read unless it is set. Existing tables are
+  assessment mode") uses it when set. Existing tables are
   upgraded in place (columns added, and the index added or rebuilt if its
   columns differ) the first time the importer or sync job runs, while holding
   the same MySQL named lock as a load, so the upgrade never overlaps a load.

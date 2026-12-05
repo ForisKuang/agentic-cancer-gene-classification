@@ -226,7 +226,7 @@ async def test_oncotagger_class_policy_on_imported_rows(store, tmp_path, monkeyp
         monkeypatch.setattr(s, "oncotagger_evidence_min_score", 0.47)
         index, _ = await assessments.load_assessment_index_for_run_async()
         assert index.tier(index.by_symbol["SYNTHOT2"]) == "evidence"
-        assert await store.fetch_central_scores("oncotagger") == {
+        assert {record.assessment_id: score for record, _, _, score in await store.fetch_oncotagger_rows("oncotagger")} == {
             "oncotagger:20261101:HGNC:999101": 0.93456789,
             "oncotagger:20261101:HGNC:999102": 0.4721,
             "oncotagger:20261101:HGNC:999103": 0.0312,
