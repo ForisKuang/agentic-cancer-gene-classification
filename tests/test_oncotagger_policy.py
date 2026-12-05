@@ -510,12 +510,27 @@ async def test_evidence_fetch_failure_falls_back_to_the_plain_pipeline(
 
 @pytest.mark.parametrize("gene", ["SYNTHOT3", "SYNTHOT4"])  # IIIc, IV
 async def test_ignore_tier_changes_nothing(mysql_mode, pipeline, monkeypatch, gene):
-    with_record = _comparable(_one(await orchestrator.run_pipeline([gene])))
-    prompts_with = list(pipeline["prompts"])
+    from datetime import datetime, timezone
+    from src.models.schema import GeneAnnotation
+
+    class SeededStore(_RunStore):
+        async def get_gene_annotation(self, requested_gene, tumor_type=None):
+            self.normal_reads.append(requested_gene)
+            return {"annotation": GeneAnnotation(gene=gene, cancer_associated=True).model_dump(),
+                    "updated_at": seeded_at}
+
+    seeded_at = datetime.now(timezone.utc)
+    with_store, without_store = SeededStore(), SeededStore()
+    with_result = await orchestrator.run_pipeline([gene], run_store=with_store)
     monkeypatch.setattr(mysql_mode, "assessment_mode_enabled", False)
-    without = _comparable(_one(await orchestrator.run_pipeline([gene])))
-    assert with_record == without
-    assert prompts_with == pipeline["prompts"][len(prompts_with) :]  # identical LLM input
+    without_result = await orchestrator.run_pipeline([gene], run_store=without_store)
+    assert _comparable(_one(with_result)) == _comparable(_one(without_result))
+    assert with_result.model_dump(exclude={"run_id", "timestamp", "timings_ms", "annotations"}) == (
+        without_result.model_dump(exclude={"run_id", "timestamp", "timings_ms", "annotations"})
+    )
+    assert _one(with_result).cache_status == "reused"
+    assert with_store.normal_reads == without_store.normal_reads == [gene]
+    assert pipeline["prompts"] == []
     assert pipeline["from_assessment"] == [] and pipeline["efetched"] == []
 
 
