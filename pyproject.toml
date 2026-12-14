@@ -25,6 +25,10 @@ dependencies = [
     "cryptography>=41.0.0",
     "redis>=5.0.0",
     "datadog>=0.55.0",
+    # Transitive (anthropic, fastapi telemetry). 1.46.0 made get_logger's
+    # version/schema_url keyword-only, so FastAPI's ASGI telemetry raised
+    # TypeError on every request; 1.46.1 restored the signature.
+    "opentelemetry-api!=1.46.0",
 ]
 
 [project.optional-dependencies]
