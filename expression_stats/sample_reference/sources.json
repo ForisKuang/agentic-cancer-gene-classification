@@ -1,0 +1,18 @@
+{
+  "expression": {
+    "name": "UCSC Xena Toil recompute: TCGA gene expression RSEM TPM (tcga_RSEM_gene_tpm)",
+    "url": "https://toil.xenahubs.net/download/tcga_RSEM_gene_tpm.gz",
+    "sha256": "2ac7215f35fbe2cdc671c03c2b40b934ac1a0c908757f05f6b8267e5ba0a1b6d",
+    "bytes": 740772247,
+    "values": "log2(TPM+0.001)",
+    "annotation": "GENCODE v23",
+    "citation": "Vivian et al. 2017, Nat Biotechnol 35:314 (Toil); Goldman et al. 2020, Nat Biotechnol 38:675 (UCSC Xena)"
+  },
+  "probemap": {
+    "name": "UCSC Xena Toil probe map: GENCODE v23 gene annotation",
+    "url": "https://toil.xenahubs.net/download/probeMap/gencode.v23.annotation.gene.probemap",
+    "sha256": "6783ea58791ae876efb697889a042cc7be8e32e40fc01191c622ef25d9416931",
+    "bytes": 3244244
+  },
+  "case_list": "cases_RNA_Seq_v2_mRNA.txt"
+}
