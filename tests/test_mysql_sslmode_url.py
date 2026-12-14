@@ -492,7 +492,7 @@ def test_smuggled_parameters_fail_startup(monkeypatch, db_url, match):
         _mysql_connection_kwargs()
 
 
-@pytest.mark.parametrize("db_url,match", [
+SECRET_INPUTS = [
     ("mysql://svc:demo-secret@db:3306/acgc?password=another-secret", "unsupported scheme"),
     ("jdbc:mysql://svc:demo-secret@db:3306/acgc", "DB_USERNAME/DB_PASSWORD"),
     ("jdbc:mysql://svc@db:3306/acgc?password=demo-secret", "DB_USERNAME/DB_PASSWORD"),
@@ -509,7 +509,30 @@ def test_smuggled_parameters_fail_startup(monkeypatch, db_url, match):
     ("jdbc:mysql://db:3306/acgc?sslMode=REQUIRED&sslMode=demo-secret", "more than once"),
     ("jdbc:mysql://db:demo-secret/acgc", "invalid port"),
     ("jdbc:mysql://db:3306/acgc?sslCa=demo-secret", "sslca"),
-])
+]
+
+# Round-3 review inputs: decoded/encoded names, encoded userinfo, non-ASCII
+# case folding, newline injection.
+SECRET_INPUTS_R3 = [
+    ("jdbc:mysql://db:3306/acgc?password%3Ddemo-secret=x", "malformed query parameter name"),
+    ("jdbc:mysql://db:3306/acgc?pass%77ord=demo-secret", "malformed query parameter name"),
+    ("jdbc:mysql://db:3306/acgc?x%0AFORGED=1", "malformed query parameter name"),
+    ("jdbc:mysql://db:3306/acgc?x%0AFORGED%3Ddemo-secret=1", "malformed query parameter name"),
+    ("jdbc:mysql://db:3306/acgc?demo-secret.\u017f=1", "non-ASCII"),
+    ("jdbc:mysql://svc:demo-secret%40db:3306/acgc", "invalid host"),
+    ("jdbc:mysql://demo-secret%2Edb:3306/acgc", "invalid host"),
+    ("jdbc:mysql://db\ndemo-secret:3306/acgc", "control"),
+    ("jdbc:mysql://db:3306/demo-secret%2Facgc", "invalid database path"),
+    ("jdbc:mysql://db:3306/acgc/demo-secret", "invalid database path"),
+    ("jdbc:mysql://db:3306/acgc?sslMode=DI\u017fABLED", "non-ASCII"),
+    ("jdbc:mysql://db:3306/acgc?sslMode=DI%C5%BFABLED&x=demo-secret", "non-ASCII"),
+    ("jdbc:mysql://db:3306/acgc?useSSL=fal%C5%BFe", "non-ASCII"),
+    ("jdbc:mysql://db:3306/acgc?useUnicode=fal%C5%BFe", "unexpected shape"),
+    ("jdbc:mysql://db:3306/acgc?sslMode=REQUIRED&sslMode=demo-secret%0A", "more than once"),
+]
+
+
+@pytest.mark.parametrize("db_url,match", SECRET_INPUTS + SECRET_INPUTS_R3)
 def test_errors_and_logs_never_contain_url_values_or_userinfo(monkeypatch, caplog, db_url, match):
     _configure(monkeypatch, db_url=db_url)
     with caplog.at_level(logging.DEBUG):
@@ -590,7 +613,7 @@ def test_host_parsing(db_url, host):
 
 @pytest.mark.parametrize("db_url,match", [
     ("jdbc:mysql://:3306/acgc", "missing a host"),
-    ("jdbc:mysql://[]:3306/acgc", "missing a host"),
+    ("jdbc:mysql://[]:3306/acgc", "invalid bracketed IPv6"),
     ("jdbc:mysql://h1:3306,h2:3306/acgc", "single host"),
     ("jdbc:mysql://db:0/acgc", "invalid port"),
     ("jdbc:mysql://db:70000/acgc", "invalid port"),
@@ -599,3 +622,154 @@ def test_host_parsing(db_url, host):
 def test_bad_host_or_port_fails(db_url, match):
     with pytest.raises(MySQLURLError, match=match):
         parse_jdbc_mysql_url(db_url)
+
+
+# --- round 3: every secret-bearing input through every entry point ---------------
+
+
+def _texts_of(exc: BaseException) -> list:
+    import traceback
+
+    return ["".join(traceback.format_exception(exc)), str(exc), repr(exc)]
+
+
+def _check_diagnostics(texts, records=()):
+    for text in texts:
+        for secret in SECRETS:
+            assert secret not in text, text
+        assert "FORGED" not in text, text
+    for record in records:
+        message = record.getMessage()
+        assert "\n" not in message and "\r" not in message, message
+
+
+def _sync_entry_points():
+    from src.expression_context import store as expression_store
+    from src.pipeline import run_store
+
+    return {
+        "parse+validate": lambda url: db_url_tls_request(parse_jdbc_mysql_url(url).params),
+        "run_store._parse_jdbc_mysql_host_port": run_store._parse_jdbc_mysql_host_port,
+        "mysql_tls.mysql_connection_kwargs": lambda url: mysql_connection_kwargs(settings),
+        "run_store._mysql_connection_kwargs": lambda url: run_store._mysql_connection_kwargs(),
+        "expression_store.mysql_connection_kwargs":
+            lambda url: expression_store.mysql_connection_kwargs(settings),
+        "resolve_mysql_tls": lambda url: resolve_mysql_tls("", url),
+    }
+
+
+@pytest.mark.parametrize("db_url,match", SECRET_INPUTS + SECRET_INPUTS_R3)
+async def test_secret_inputs_never_leak_from_any_entry_point(
+    monkeypatch, caplog, capsys, default_ca, db_url, match,
+):
+    from src.expression_context.store import MySQLExpressionContextStore
+    from src.scripts import migrate_users_to_mysql as script
+
+    _configure(monkeypatch, db_url=db_url)
+    reached = []
+
+    async def fake_pool(**kwargs):
+        reached.append(kwargs)
+        raise AssertionError("a pool must never be created for a rejected DB_URL")
+
+    monkeypatch.setattr("src.pipeline.run_store.create_mysql_pool", fake_pool)
+    monkeypatch.setattr("src.mysql_tls.create_mysql_pool", fake_pool)
+
+    with caplog.at_level(logging.DEBUG):
+        for name, entry in _sync_entry_points().items():
+            resolve_mysql_tls.cache_clear()
+            try:
+                result = entry(db_url)
+            except MySQLURLError as exc:
+                assert "\n" not in str(exc), name
+                _check_diagnostics(_texts_of(exc))
+            else:
+                # Only the parse-only entry point may accept a URL whose
+                # problem is in a parameter value; its output must not leak.
+                assert name == "run_store._parse_jdbc_mysql_host_port", name
+                _check_diagnostics([repr(result), str(result)])
+                _check_diagnostics([repr(parse_jdbc_mysql_url(db_url))])
+
+        for create in (RunStore.create, MySQLExpressionContextStore.create):
+            resolve_mysql_tls.cache_clear()
+            with pytest.raises(MySQLURLError, match=match) as excinfo:
+                await create()
+            _check_diagnostics(_texts_of(excinfo.value))
+
+        resolve_mysql_tls.cache_clear()
+        assert await script._run(script.parse_args([])) == 2
+
+    err = capsys.readouterr().err
+    assert err.startswith("Cannot connect to MySQL: DB_URL ")
+    assert err.count("\n") == 1  # one diagnostic line, nothing injected
+    _check_diagnostics([err, caplog.text], caplog.records)
+    assert reached == []
+
+
+@pytest.mark.parametrize("db_url", [
+    "jdbc:mysql://db:3306/acgc?pass%77ord=demo-secret",
+    "jdbc:mysql://db:3306/acgc?password%3Ddemo-secret=x",
+])
+def test_percent_encoded_names_are_never_decoded_into_credentials(db_url):
+    with pytest.raises(MySQLURLError) as excinfo:
+        parse_jdbc_mysql_url(db_url)
+    assert str(excinfo.value) == "DB_URL has a malformed query parameter name"
+
+
+def test_parsed_url_repr_and_str_redact_values():
+    parsed = parse_jdbc_mysql_url(
+        "jdbc:mysql://db:3306/acgc?sslMode=demo-secret&serverTimezone=another-secret"
+    )
+    for text in (repr(parsed), str(parsed), f"{parsed}", repr([parsed])):
+        assert "demo-secret" not in text and "another-secret" not in text
+        assert "sslmode" in text and "servertimezone" in text and "'db'" in text
+    # Other parsed objects hold only canonical, validated text.
+    req = db_url_tls_request(parse_jdbc_mysql_url(f"{BASE}?useSSL=true").params)
+    assert repr(req) == (
+        "DbUrlTLSRequest(enabled=True, reason='DB_URL useSSL=true', public_key_retrieval=False)"
+    )
+
+
+@pytest.mark.parametrize("value", ["DIſABLED", "DI%C5%BFABLED", "diſabled"])
+def test_sslmode_matching_is_ascii_only(value):
+    url = f"{BASE}?sslMode={value}"
+    with pytest.raises(MySQLURLError, match="non-ASCII") as excinfo:
+        db_url_tls_request(parse_jdbc_mysql_url(url).params)
+    assert "ſ" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("db_url,host,port,database", [
+    ("jdbc:mysql://host:3306/db", "host", 3306, "db"),
+    ("jdbc:mysql://host:3306/db?", "host", 3306, "db"),
+    ("jdbc:mysql://host:3306", "host", 3306, ""),
+    ("jdbc:mysql://host:3306/", "host", 3306, ""),
+    ("jdbc:mysql://host:3306/db?sslMode=VERIFY_IDENTITY", "host", 3306, "db"),
+    ("jdbc:mysql://acgc-prod.abc123xyz.us-east-1.rds.amazonaws.com:3306/acgc?sslMode=VERIFY_IDENTITY",
+     "acgc-prod.abc123xyz.us-east-1.rds.amazonaws.com", 3306, "acgc"),
+    ("jdbc:mysql://10.0.12.7:3307/acgc_test", "10.0.12.7", 3307, "acgc_test"),
+    ("jdbc:mysql://[2001:db8::5]:3306/acgc", "2001:db8::5", 3306, "acgc"),
+    ("jdbc:mysql://localhost.:3306/acgc", "localhost.", 3306, "acgc"),
+])
+def test_plain_urls_still_parse(db_url, host, port, database):
+    parsed = parse_jdbc_mysql_url(db_url)
+    assert (parsed.host, parsed.port, parsed.database) == (host, port, database)
+
+
+@pytest.mark.parametrize("db_url", [
+    "jdbc:mysql://db%2Eexample:3306/acgc",
+    "jdbc:mysql://db_example:3306/acgc",
+    "jdbc:mysql://-db:3306/acgc",
+    "jdbc:mysql://db..example:3306/acgc",
+    "jdbc:mysql://::1:3306/acgc",
+    "jdbc:mysql://[::1%25eth0]:3306/acgc",
+    "jdbc:mysql://[not-ipv6]:3306/acgc",
+    "jdbc:mysql://db :3306/acgc",
+    "jdbc:mysql://db:+3306/acgc",
+    "jdbc:mysql://db:3306/acgc%20x",
+    "jdbc:mysql://db:3306/ac gc",
+])
+def test_strict_authority_and_database_rejections(db_url):
+    with pytest.raises(MySQLURLError) as excinfo:
+        parse_jdbc_mysql_url(db_url)
+    message = str(excinfo.value)
+    assert db_url not in message and "\n" not in message

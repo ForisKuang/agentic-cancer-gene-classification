@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import ipaddress
 import logging
 import re
 import ssl
@@ -119,7 +120,8 @@ _FALSE = frozenset({"false", "no"})
 
 # Shapes for the values of ignored parameters, so a value can never smuggle in
 # another parameter (no ';', '&', '=', '#', spaces...).
-_BOOL_VALUE = re.compile(r"(?i)true|false|yes|no")
+# re.ASCII: without it, IGNORECASE would let e.g. U+017F (long s) match "s".
+_BOOL_VALUE = re.compile(r"true|false|yes|no", re.IGNORECASE | re.ASCII)
 _INT_VALUE = re.compile(r"[0-9]{1,9}")
 _TOKEN_VALUE = re.compile(r"[A-Za-z0-9_+\-/.:]{1,64}")
 
@@ -156,35 +158,90 @@ def _is_security_param(key: str) -> bool:
     )
 
 
+# Strict, ASCII-only syntax for everything taken from DB_URL. Anything else is
+# rejected with a fixed message that echoes nothing (DB_URL may embed secrets,
+# and a decoded key could carry a newline into the logs).
+_PARAM_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", re.ASCII)
+_DNS_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOSTNAME = re.compile(rf"{_DNS_LABEL}(?:\.{_DNS_LABEL})*\.?", re.ASCII)
+_IPV6_CHARS = re.compile(r"[0-9A-Fa-f:.]{2,45}", re.ASCII)
+_PORT = re.compile(r"[0-9]{1,5}", re.ASCII)
+_DATABASE = re.compile(r"[A-Za-z0-9_$-]{0,64}", re.ASCII)
+
+
+def _ascii_lower(value: str) -> str:
+    """Lower-case over ASCII only; non-ASCII text is refused (never echoed)."""
+    if not value.isascii():
+        raise _url_error("has a parameter value with non-ASCII characters")
+    return value.lower()
+
+
 @dataclass(frozen=True)
 class JdbcMySQLUrl:
     host: str
     port: int
-    # (lower-cased key, value) pairs from the query string, percent-decoded.
+    database: str
+    # (lower-cased key, value) pairs from the query string; values are
+    # percent-decoded, keys are syntax-checked and never percent-encoded.
     params: Tuple[Tuple[str, str], ...]
+
+    def __repr__(self) -> str:
+        # Values are redacted: they may be secrets (e.g. a stray password=).
+        names = ", ".join(key for key, _ in self.params)
+        return (
+            f"JdbcMySQLUrl(host={self.host!r}, port={self.port}, "
+            f"database={self.database!r}, params=[{names}] (values redacted))"
+        )
+
+    __str__ = __repr__
 
 
 def _url_error(problem: str) -> MySQLURLError:
     # Never include the URL, a parameter value or userinfo: DB_URL may embed
-    # credentials, and these messages end up in logs.
+    # credentials, and these messages end up in logs. Only fixed text and
+    # syntax-checked parameter names may be interpolated.
     return MySQLURLError(f"DB_URL {problem}")
 
 
-def parse_jdbc_mysql_url(url: str) -> JdbcMySQLUrl:
-    """Split ``jdbc:mysql://host:port[/db][?k=v&...]`` into host, port and params.
+def _parse_host(host: str) -> str:
+    if host.startswith("[") and host.endswith("]"):
+        # Hex digits, ':' and '.' only: IPv6Address would accept a "%scope".
+        if not _IPV6_CHARS.fullmatch(host[1:-1]):
+            raise _url_error("has an invalid bracketed IPv6 host")
+        try:
+            return str(ipaddress.IPv6Address(host[1:-1]))
+        except ValueError:
+            raise _url_error("has an invalid bracketed IPv6 host") from None
+    if not host:
+        raise _url_error("is missing a host: expected jdbc:mysql://host:port")
+    if len(host) > 253 or not _HOSTNAME.fullmatch(host):
+        raise _url_error(
+            "has an invalid host: expected a DNS hostname, an IPv4 address or a "
+            "bracketed IPv6 address (no percent-encoding)"
+        )
+    return host
 
-    Rejects (with messages that never echo the URL or any value): another
-    scheme, userinfo (``user:pass@``), a fragment (``#``), ``;`` in the query,
-    several hosts, a missing host or a bad port, and query segments that are
-    not ``name=value``. A bracketed IPv6 literal (``[::1]``) is unbracketed.
+
+def parse_jdbc_mysql_url(url: str) -> JdbcMySQLUrl:
+    """Split ``jdbc:mysql://host:port[/db][?k=v&...]`` into host, port, db and params.
+
+    Strict and ASCII-only. Rejects (with fixed messages that never echo the
+    URL, a value or userinfo): another scheme; whitespace, control or
+    non-ASCII characters; userinfo (``user:pass@``); a fragment (``#``); ``;``
+    in the query; several hosts; a host that isn't a DNS name, IPv4 address or
+    bracketed IPv6 address; a bad port or database name; query segments that
+    are not ``name=value``; and parameter names that are percent-encoded or
+    not ``[A-Za-z][A-Za-z0-9_.-]*``. A bracketed IPv6 literal is unbracketed.
     Which params are acceptable is ``db_url_tls_request``'s job.
     """
     if not url.startswith(_JDBC_PREFIX):
         raise _url_error("has an unsupported scheme. Expected a jdbc:mysql:// URL")
+    if not url.isascii() or any(c.isspace() or not c.isprintable() for c in url):
+        raise _url_error("contains whitespace, control or non-ASCII characters")
     if "#" in url:
         raise _url_error("must not contain a fragment ('#')")
     rest, _, query = url[len(_JDBC_PREFIX):].partition("?")
-    authority = rest.split("/", 1)[0]
+    authority, _, database = rest.partition("/")
     if "@" in authority:
         raise _url_error(
             "must not contain credentials (user[:password]@); set DB_USERNAME/DB_PASSWORD "
@@ -195,12 +252,15 @@ def parse_jdbc_mysql_url(url: str) -> JdbcMySQLUrl:
     host, sep, port = authority.rpartition(":")
     if not sep:
         raise _url_error("is missing port: expected jdbc:mysql://host:port")
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
-    if not host:
-        raise _url_error("is missing a host: expected jdbc:mysql://host:port")
-    if not port.isascii() or not port.isdigit() or not 0 < int(port) < 65536:
+    if not host.startswith("[") and ":" in host:
+        raise _url_error("has an invalid host: an IPv6 address must be in brackets")
+    host = _parse_host(host)
+    if not _PORT.fullmatch(port) or not 0 < int(port) < 65536:
         raise _url_error("has an invalid port: expected 1-65535")
+    if not _DATABASE.fullmatch(database):
+        raise _url_error(
+            "has an invalid database path: expected letters, digits, '_', '$' or '-'"
+        )
     if ";" in query:
         raise _url_error(
             "query must not contain ';' (separate parameters with '&')"
@@ -210,15 +270,18 @@ def parse_jdbc_mysql_url(url: str) -> JdbcMySQLUrl:
         if not segment:
             continue
         key, eq, value = segment.partition("=")
-        key = unquote(key).strip()
         if not eq or not key:
             raise _url_error("has a query parameter that is not of the form name=value")
-        params.append((key.lower(), unquote(value).strip()))
-    return JdbcMySQLUrl(host=host, port=int(port), params=tuple(params))
+        # Checked before the name is used or echoed anywhere. No
+        # percent-decoding of names: "password%3Dx" must not become a new name.
+        if not _PARAM_NAME.fullmatch(key):
+            raise _url_error("has a malformed query parameter name")
+        params.append((key.lower(), unquote(value)))
+    return JdbcMySQLUrl(host=host, port=int(port), database=database, params=tuple(params))
 
 
 def _bool_param(name: str, value: str) -> bool:
-    lowered = value.lower()
+    lowered = _ascii_lower(value)
     if lowered in _TRUE:
         return True
     if lowered in _FALSE:
@@ -265,7 +328,7 @@ def db_url_tls_request(params: Tuple[Tuple[str, str], ...]) -> DbUrlTLSRequest:
     """
     seen: Dict[str, str] = {}
     for key, value in params:
-        if key in seen and seen[key].lower() != value.lower():
+        if key in seen and _ascii_lower(seen[key]) != _ascii_lower(value):
             raise _url_error(f"sets {key!r} more than once with different values")
         seen[key] = value
 
@@ -282,7 +345,7 @@ def db_url_tls_request(params: Tuple[Tuple[str, str], ...]) -> DbUrlTLSRequest:
     public_key_retrieval = False
     for key, value in seen.items():
         if key == "sslmode":
-            mode = value.upper()
+            mode = _ascii_lower(value).upper()
             if mode not in _SSL_MODES:
                 raise _url_error(
                     f"sslMode has an unsupported value; expected one of {', '.join(_SSL_MODES)}"
