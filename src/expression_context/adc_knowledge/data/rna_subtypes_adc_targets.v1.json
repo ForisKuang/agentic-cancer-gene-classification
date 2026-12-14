@@ -8578,7 +8578,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "late_stage",
-      "status_basis": "Phase 3 RAINFOL-02 development.",
+      "status_basis": "Phase 3 RAINFOL-02 in platinum-resistant ovarian cancer (NCT06619236).",
       "indications": [],
       "notes": [
         "Raludotatug deruxtecan (CDH6): activity; luveltamab tazevibulin and Rina-S (FR-alpha): activity; anetumab ravtansine (MSLN): no benefit"
@@ -8776,7 +8776,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "late_stage",
-      "status_basis": "Phase 2/3 AndroMETa-Lung-713 in NSCLC (NCT07155187).",
+      "status_basis": "Phase 3 AndroMETa-CRC (M24-560, NCT07525206). ClinicalTrials.gov lists AndroMETa-CRC-064 (NCT06614192) as phase 2 dose optimization.",
       "indications": [],
       "notes": [
         "Telisotuzumab adizutecan (MET): ORR 37.5% in c-Met-high mCRC (phase 1), randomized trial ongoing; indusatumab vedotin (GUCY2C): modest"
@@ -8884,7 +8884,7 @@
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
-      "status_basis": "Phase 3 SigVie-002 in NSCLC. The DMT note provides bladder context without identifying a trial or NMIBC indication.",
+      "status_basis": "Phase 3 Be6A Lung-01 in NSCLC (NCT06012435). The DMT note provides bladder context without identifying a trial or NMIBC indication.",
       "notes": [
         "ADC used in NMIBC"
       ],
@@ -8895,7 +8895,7 @@
         },
         {
           "source": "curated_override",
-          "detail": "ITGB6 mapping from cross-review; phase 3 confirmed by Pfizer SigVie-002 (NCT06012435)."
+          "detail": "ITGB6 mapping from cross-review; phase 3 confirmed by the ClinicalTrials.gov Be6A Lung-01 record (NCT06012435)."
         }
       ]
     }

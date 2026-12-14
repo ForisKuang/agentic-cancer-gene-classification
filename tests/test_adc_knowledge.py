@@ -236,3 +236,12 @@ def test_provenance_and_workbook_checksum_rejection(tmp_path):
     corrupted.write_bytes((DATA / WORKBOOK).read_bytes() + b"invalid")
     with pytest.raises(ValueError, match="Workbook SHA-256 mismatch"):
         convert(corrupted)
+
+
+def test_all_adc_programs_have_known_status():
+    kb = load_knowledge()
+    unknown_adcs = [
+        program.name for program in (*kb.adcs, *kb.other_programs)
+        if program.modality == "adc" and program.status == "unknown"
+    ]
+    assert not unknown_adcs

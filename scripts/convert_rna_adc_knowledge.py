@@ -156,8 +156,6 @@ def parse_token(token, raw, removed):
             removed.append((raw, match[0].strip()))
             return ""
         return re.sub(pattern, record, value)
-
-
     if token in GENOMIC_CLAUSES:
         for symbol in GENOMIC_CLAUSES[token]:
             yield symbol, "genomic"
@@ -319,7 +317,7 @@ PROGRAMS = {
     "Luveltamab tazevibulin": ("FOLR1", "clinical_activity",
         "Workbook reports ovarian cancer activity."),
     "Rina-S": ("FOLR1", "late_stage",
-        "Phase 3 RAINFOL-02 development."),
+        "Phase 3 RAINFOL-02 in platinum-resistant ovarian cancer (NCT06619236)."),
     "Anetumab ravtansine": ("MSLN", "discontinued",
         "Workbook reports inactivity or no benefit."),
     "TORL-1-23": ("CLDN6", "clinical_activity",
@@ -335,7 +333,8 @@ PROGRAMS = {
     "AMT-676": ("CDH17", "clinical_activity",
         "Workbook reports phase 1 responses."),
     "Telisotuzumab adizutecan": ("MET", "late_stage",
-        "Phase 2/3 AndroMETa-Lung-713 in NSCLC (NCT07155187)."),
+        "Phase 3 AndroMETa-CRC (M24-560, NCT07525206). ClinicalTrials.gov lists "
+        "AndroMETa-CRC-064 (NCT06614192) as phase 2 dose optimization."),
     "Indusatumab vedotin": ("GUCY2C", "discontinued",
         "Workbook reports modest activity without later-stage evidence."),
     "ARX517": ("FOLH1", "clinical_activity",

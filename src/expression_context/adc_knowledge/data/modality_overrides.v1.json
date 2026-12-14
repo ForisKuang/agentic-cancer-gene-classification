@@ -119,9 +119,9 @@
     "status": "late_stage",
     "provenance": {
       "source": "curated_override",
-      "detail": "ITGB6 mapping from cross-review; phase 3 confirmed by Pfizer SigVie-002 (NCT06012435)."
+      "detail": "ITGB6 mapping from cross-review; phase 3 confirmed by the ClinicalTrials.gov Be6A Lung-01 record (NCT06012435)."
     },
     "dmt_note": "ADC used in NMIBC",
-    "status_basis": "Phase 3 SigVie-002 in NSCLC. The DMT note provides bladder context without identifying a trial or NMIBC indication."
+    "status_basis": "Phase 3 Be6A Lung-01 in NSCLC (NCT06012435). The DMT note provides bladder context without identifying a trial or NMIBC indication."
   }
 ]
