@@ -50,6 +50,7 @@ def test_pipeline_and_application_imports_are_isolated():
             {
                 "expression_stats",
                 "gene_expression_relevance",
+                "sample_reference",
             },
         ),
     ]:
