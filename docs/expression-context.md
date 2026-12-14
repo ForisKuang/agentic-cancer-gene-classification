@@ -422,6 +422,14 @@ All created by the module, only when enabled; dropped on removal.
   `next_check_after`, `last_error`, `last_error_at`, and the single-loader
   lease `loader_owner`, `loader_expires_at`.
 
+- `expression_context_sample_runs` — only with sample uploads enabled (see
+  "Sample uploads"): one row per uploaded sample: `id` (PK), `owner`,
+  `sample_id`, `cancer_type_raw`, `cancer_type_resolved`, `assay`, `notes`,
+  `gene_id_type`, `value_column`, `n_genes`, `n_unmapped`, `warnings_json`,
+  `report_json`, `status` (`uploaded|analyzing|done|failed`),
+  `original_filename`, `original_path`, `normalized_path`, `sha256`,
+  `normalized_sha256`, `size_bytes`, `created_at`, `updated_at`.
+
 ## Settings
 
 | Env var | Default | Meaning |
@@ -436,9 +444,82 @@ All created by the module, only when enabled; dropped on removal.
 | `EXPRESSION_CONTEXT_BUNDLE_PRUNE_GRACE` | `PT1H` | How long a retired bundle stays readable before deletion. |
 | `EXPRESSION_CONTEXT_REDIS_URL` | ACGC's Redis | Redis for the module's leases. |
 | `EXPRESSION_CONTEXT_JUDGE_MODEL` | ACGC's `SELECTION_MODEL` | Model for the tumor-specific literature judgement. |
+| `EXPRESSION_CONTEXT_SAMPLES_ENABLED` | `false` | Turns on curator sample uploads (needs `EXPRESSION_CONTEXT_ENABLED`). |
+| `EXPRESSION_SAMPLES_DIR` (or `EXPRESSION_CONTEXT_SAMPLES_DIR`) | unset | Private directory for uploaded files; required when samples are enabled. |
+| `EXPRESSION_CONTEXT_SAMPLES_MAX_UPLOAD_BYTES` | `52428800` (50 MB) | Largest accepted upload, as uploaded. |
+| `EXPRESSION_CONTEXT_SAMPLES_MAX_DECOMPRESSED_BYTES` | `268435456` (256 MB) | Largest gunzipped size of a `.gz` upload. |
+| `EXPRESSION_CONTEXT_SAMPLES_RETENTION_DAYS` | `0` (keep) | Runs older than this are purged (rows and files), checked hourly. |
 
 Further tuning knobs (timeouts, size limits, batch size, lease timings, pool
 size) are documented in `src/expression_context/settings.py`.
+
+## Sample uploads (curators)
+
+Off unless `EXPRESSION_CONTEXT_SAMPLES_ENABLED=true` (and the module itself is
+enabled); then `EXPRESSION_SAMPLES_DIR` must point at a private, persistent
+directory (a volume in k8s). Code: `src/expression_context/sample_runs/`.
+Curators and admins upload one sample's gene-level RNA-seq expression; the
+file is validated, normalized to `{HGNC symbol → TPM}` and stored. **Analysis
+is a later change**: runs stay `uploaded`, and
+`sample_runs.service.enqueue_analysis(run_id)` is a documented no-op hook the
+analysis change will implement (moving runs to `analyzing` → `done|failed`).
+
+API (all routes require the curator or admin role, `require_curator`; a run is
+visible to its owner and to admins, anyone else gets 404):
+
+| Method | Path | |
+|---|---|---|
+| `POST` | `/v1/expression-context/samples` | `multipart/form-data`: `file` (`.tsv`/`.csv`/`.txt`, optionally `.gz`), `sample_id` (e.g. `P-0095866-T05-TG1`), `cancer_type`, optional `assay`, `notes`. `201` with the run and its validation report; `422` with `{message, report}` if the file is rejected (nothing stored); `413` over the size limit. |
+| `GET` | `/v1/expression-context/samples` | Own runs, newest first (`limit` ≤ 200); admins add `all=true` for everyone's. |
+| `GET` | `/v1/expression-context/samples/cancer-types` | Cohort codes and names a cancer type can resolve to. |
+| `GET` | `/v1/expression-context/samples/{run_id}` | Run detail with the stored validation report. |
+| `DELETE` | `/v1/expression-context/samples/{run_id}` | Owner or admin; removes the row and both files. |
+| `GET` | `/v1/expression-context/samples/{run_id}/normalized.tsv.gz` | Owner or admin; `hugo_symbol<TAB>tpm`, gzipped. |
+
+Browser (cookie) writes need same-origin evidence (`Sec-Fetch-Site` or a
+matching `Origin`/`Referer`), as the batch endpoints do; API keys are exempt.
+The module adds no dependency: the multipart body is read by a small
+stdlib reader with a hard size cap.
+
+**Cancer type.** Stored as typed (`cancer_type_raw`) and resolved to one of the
+32 TCGA cohort codes (`cancer_type_resolved`) using the names the module
+already ships (`sheet_cancer_names.json`, `tumor_aliases.COHORT_NAMES`):
+codes (`BRCA`, `TCGA-BRCA`, `COAD`/`READ` → `COADREAD`), display names and
+curated phrases/abbreviations, case-insensitive. Unknown or ambiguous names
+(e.g. `NSCLC`) are rejected.
+
+**Parsing and validation** (`sample_runs/parser.py`):
+
+- Delimiter (tab, comma, whitespace) and header row are detected; `#` lines
+  are skipped.
+- Gene column: HGNC symbol, Ensembl gene id (version stripped; `_PAR_Y` rows
+  skipped) or Entrez id, detected from the values and recorded
+  (`gene_id_type`). A symbol column wins when several are present.
+- Value column: the one column whose header contains `TPM`, else the single
+  numeric column (warning if it is not labelled TPM). Several candidates →
+  rejected as ambiguous.
+- Rejected: non-numeric, missing, infinite or negative values; fewer than
+  10,000 distinct genes; unsupported file types; broken gzip.
+- Warnings: duplicate genes (summed, with a count); TPM sum outside
+  0.5e6–1.5e6 (FPKM or counts?); maximum below 30 (log scale?); invalid gene
+  ids skipped; unmapped genes.
+- Normalization uses the active bundle's gene map (symbols, aliases, Entrez
+  ids). Unmapped genes are counted (`n_unmapped`) and left out of the
+  normalized table. The bundle has **no Ensembl ids**, so an Ensembl-only file
+  is accepted with every gene unmapped and a warning asking for a symbol
+  column; with no bundle loaded, symbols are kept unvalidated.
+
+**Storage.** `<EXPRESSION_SAMPLES_DIR>/<run_id>/original.<ext>[.gz]` (as
+uploaded) and `normalized.tsv.gz`, directories 0700 and files 0600, with the
+upload's SHA-256 recorded. Nothing there is served statically; the
+normalized file is only returned by the owner/admin download route.
+`EXPRESSION_CONTEXT_SAMPLES_RETENTION_DAYS > 0` purges older runs hourly
+(`SampleRunService.purge_expired`).
+
+**Page.** The Expression stats page gets a "Samples" tab (upload form,
+validation report, list of the caller's runs with download and delete). The
+tab only appears when `GET /samples` answers 200, i.e. the feature is on and
+the user is a curator or admin. `?tab=samples` opens it directly.
 
 ## Later
 

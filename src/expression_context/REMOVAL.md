@@ -20,6 +20,8 @@ own removal notes in that directory.
    `/v1/expression-context/batches/{id}/golden-set.csv`,
    `/v1/expression-context/batches/{id}/curator-sheet.csv`):
    `git rm -r src/expression_context/`
+   This includes the sample uploads (`src/expression_context/sample_runs/`,
+   the page's "Samples" tab and `/v1/expression-context/samples*`).
    This includes `dmt_adc_index.json`, its read-only loader, and the page's
    DMT index and alteration-PMID controls. Also remove the standalone
    scripts: `git rm scripts/generate_dmt_adc_index.py scripts/expression_context_batch.py`.
@@ -29,7 +31,7 @@ own removal notes in that directory.
 3. **Delete the tests and their fixtures**:
    ```sh
    git rm tests/test_expression_context_*.py tests/expression_context_helpers.py
-   git rm tests/frontend/test_expression_context_page.js
+   git rm tests/frontend/test_expression_context_page.js tests/frontend/test_expression_context_samples.js
    git rm -r tests/fixtures/expression_context/
    ```
    (`test_expression_context_api.py`, `..._boundary.py`, `..._bundle.py`,
@@ -51,7 +53,10 @@ own removal notes in that directory.
    DROP TABLE IF EXISTS expression_context_aliases;
    DROP TABLE IF EXISTS expression_context_bundles;
    DROP TABLE IF EXISTS expression_context_state;
+   DROP TABLE IF EXISTS expression_context_sample_runs;
    ```
+   If sample uploads were enabled, also delete the `EXPRESSION_SAMPLES_DIR`
+   directory (uploaded and normalized sample files).
 6. **Remove the env** from the ArgoCD-managed k8s manifests / Helm values /
    `.env`: every `EXPRESSION_CONTEXT_*` variable — at least
    `EXPRESSION_CONTEXT_ENABLED`, `EXPRESSION_CONTEXT_NAV_TAB_ENABLED`, and any
@@ -62,7 +67,12 @@ own removal notes in that directory.
    `EXPRESSION_CONTEXT_BUNDLE_PRUNE_GRACE`, `EXPRESSION_CONTEXT_REDIS_URL`,
    `EXPRESSION_CONTEXT_JUDGE_MODEL`, `EXPRESSION_CONTEXT_JUDGE_MAX_PAPERS`,
    `EXPRESSION_CONTEXT_JUDGE_ABSTRACT_CHARS` that were set.
-   This includes `EXPRESSION_CONTEXT_VERDICT_TTL_DAYS` if configured.
+   This includes `EXPRESSION_CONTEXT_VERDICT_TTL_DAYS` if configured, and the
+   sample-upload settings `EXPRESSION_CONTEXT_SAMPLES_ENABLED`,
+   `EXPRESSION_SAMPLES_DIR` (or `EXPRESSION_CONTEXT_SAMPLES_DIR`),
+   `EXPRESSION_CONTEXT_SAMPLES_MAX_UPLOAD_BYTES`,
+   `EXPRESSION_CONTEXT_SAMPLES_MAX_DECOMPRESSED_BYTES`,
+   `EXPRESSION_CONTEXT_SAMPLES_RETENTION_DAYS`, and the volume mounted there.
 7. Optional Redis cleanup (entries expire on their own TTLs):
    `expression_context:lease:*` keys and `job:expression_context:*` job
    snapshots.
