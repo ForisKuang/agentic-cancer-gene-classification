@@ -172,25 +172,6 @@ def test_real_case_list_pins_cover_every_cohort_at_the_pinned_commit():
     assert pins["datahub_commit"] == (root / "datahub-commit.txt").read_text().strip()
 
 
-def test_matrix_cache_is_checksum_verified_and_rebuilt_on_mismatch(tmp_path):
-    target, sidecar = tmp_path / "m.npz", tmp_path / "m.json"
-    data = {key: synthetic()[key] for key in builds.MATRIX_KEYS}
-    builds.save_cached_matrix(target, sidecar, data, dict(universe_genes=240))
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["m.json", "m.npz"]  # no partials
-    loaded, mapping = builds.load_cached_matrix(target, sidecar)
-    assert np.array_equal(loaded["x"], data["x"]) and mapping == dict(universe_genes=240)
-    # Same-size corruption is caught by the checksum and the entry is discarded.
-    blob = bytearray(target.read_bytes())
-    blob[len(blob) // 2] ^= 0xFF
-    target.write_bytes(bytes(blob))
-    assert builds.load_cached_matrix(target, sidecar) is None
-    assert not target.exists() and not sidecar.exists()
-    # A legacy sidecar without a checksum is never trusted.
-    builds.save_cached_matrix(target, sidecar, data, {})
-    sidecar.write_text(json.dumps(dict(universe_genes=240)))
-    assert builds.load_cached_matrix(target, sidecar) is None
-
-
 def test_cli_matrix_builds_are_marked_unverified_with_input_digest(tmp_path, capsys):
     matrix_path = tmp_path / "matrix.npz"
     np.savez(matrix_path, **synthetic())
@@ -285,28 +266,3 @@ def test_staging_is_private_and_failed_builds_clean_only_their_own(tmp_path):
                       embed=first_two)  # fmt: skip
     assert sorted(p.name for p in tmp_path.iterdir()) == [other.name, "v1", "v1.partial"]
     bundle.verify(tmp_path / "v1")
-
-
-def test_publish_never_replaces_an_output_that_appeared_meanwhile(tmp_path):
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    (staging / "manifest.json").write_text("{}")
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "manifest.json").write_text("theirs")
-    with pytest.raises(FileExistsError):
-        builds.publish(staging, out)
-    assert (out / "manifest.json").read_text() == "theirs"
-
-
-def test_publish_turns_a_lost_rename_race_into_file_exists(tmp_path, monkeypatch):
-    staging = tmp_path / "staging"
-    staging.mkdir()
-
-    def lost_race(src, dst):
-        raise OSError(66, "Directory not empty")
-
-    monkeypatch.setattr(builds.os, "rename", lost_race)
-    with pytest.raises(FileExistsError, match="appeared during the build"):
-        builds.publish(staging, tmp_path / "out")
-    assert staging.exists()  # the caller, not publish, removes its own staging

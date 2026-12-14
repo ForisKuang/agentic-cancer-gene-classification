@@ -52,7 +52,8 @@ def describe(directory, layouts):
 
 # Fields that legitimately differ between byte-identical rebuilds; everything else in
 # the manifest (sources, units, params, mapping, counts, qc, code, files) is identity.
-VOLATILE = ("bundle_id", "generated_at", "build_seconds")
+# ``timings`` holds every wall-clock measurement (parse, build) and nothing else.
+VOLATILE = ("bundle_id", "generated_at", "timings")
 
 
 def bundle_id(manifest):

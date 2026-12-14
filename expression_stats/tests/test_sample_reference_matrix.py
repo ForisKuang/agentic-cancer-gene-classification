@@ -131,7 +131,9 @@ def test_prepare_matrix_end_to_end_and_cache(tmp_path, hgnc_file, monkeypatch):
         "fetch_case_lists",
         lambda commit, cache: {c: ("sha-" + c, text) for c, text in lists.items()},
     )
-    data, inputs, mapping = build.prepare_matrix(tmp_path / "cache", "a" * 40)
+    data, inputs, mapping, timings = build.prepare_matrix(tmp_path / "cache", "a" * 40)
+    assert timings["matrix_cache"] == "miss" and timings["parse_seconds"] >= 0
+    assert "parse_seconds" not in mapping  # timing never enters hashed provenance
     assert data["genes"].tolist() == ["CD99", "ERBB2", "GATA3", "NKX2-1"]
     assert data["sample_ids"].tolist() == [samples[0], samples[1], samples[3]]
     assert [COHORTS[i] for i in data["labels"]] == ["BRCA", "BRCA", "LAML"]
@@ -140,10 +142,11 @@ def test_prepare_matrix_end_to_end_and_cache(tmp_path, hgnc_file, monkeypatch):
     assert mapping["universe_genes"] == 4 and mapping["par_y"] == 1
     # Second call is served from the parsed-matrix cache without re-reading Toil.
     monkeypatch.setattr(matrix, "read_toil", lambda *a, **k: pytest.fail("not cached"))
-    again, _, mapping_again = build.prepare_matrix(tmp_path / "cache", "a" * 40)
+    again, _, mapping_again, timings_again = build.prepare_matrix(tmp_path / "cache", "a" * 40)
     assert np.array_equal(again["x"], data["x"]) and mapping_again == json.loads(
         json.dumps(mapping)
     )
+    assert timings_again == dict(matrix_cache="hit", parse_seconds=timings["parse_seconds"])
 
 
 def test_pinned_sources_are_reviewed():

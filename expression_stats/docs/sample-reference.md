@@ -23,20 +23,35 @@ python -m sample_reference place ~/.cache/acgc-sample-reference/bundle-v1 sample
 `--cache` defaults to `expression_stats/.cache/sample_reference` (git-ignored).
 
 - **Inputs** (Toil matrix, probe map, HGNC, the 32 case lists) are checked against
-  their SHA-256 pins on every run, whether cached or freshly downloaded; a bad cached
-  file is re-downloaded and a bad download fails the build.
-- **Parsed matrix cache** is keyed by every input digest, the matrix/normalisation code
-  and the normalisation parameters, and stored with a sidecar recording its SHA-256 and
-  size. A cache entry that fails that check (or predates it) is discarded and rebuilt.
-  A rebuild with new projection parameters skips the download and parse.
+  their SHA-256 pins on every run, whether cached or freshly downloaded. A missing or
+  corrupt cached file is re-downloaded in the same run (all four sources behave the
+  same); only a fresh download that still mismatches its pin fails the build.
+- **Parsed matrix cache**: one entry per key (every input digest, the
+  matrix/normalisation code and the normalisation parameters), stored as a single
+  directory `matrix/<key>/` holding `matrix.npz` and `meta.json` (its SHA-256 and size,
+  the gene-mapping counts and the parse time). The pair is written to a private staging
+  directory and published with one exclusive rename, so readers see a complete entry or
+  none. A per-key `flock` (`matrix/<key>.lock`) serialises validate/discard/parse/publish,
+  so a concurrent build waits and then reuses the entry. Any defect (missing file,
+  checksum mismatch, malformed or incomplete metadata, unreadable archive, or the older
+  sidecar format) is a cache miss: the entry and any staging left by a killed writer are
+  removed and the matrix is re-parsed. A rebuild with new projection parameters skips
+  the download and parse.
 - **`--matrix FILE.npz`** builds from a caller-prepared matrix (arrays `x`, `genes`,
   `sample_ids`, `labels`, `cohorts`). Its provenance cannot be verified, so the manifest
   records `sources.verified: false` with the file's name, SHA-256 and size instead of
   the TCGA pins (pinned builds record `sources.verified: true`).
 - **Output**: the destination must not exist. Each build stages into its own unique
   `.<out>.<random>.partial` directory beside the destination, verifies it, then publishes
-  with one atomic rename that refuses an output that appeared meanwhile. A failed build
-  removes only its own staging directory, so concurrent builds cannot clobber each other.
+  with an **exclusive** rename (`sample_reference/atomic.py`): macOS
+  `renamex_np(RENAME_EXCL)`, Linux `renameat2(RENAME_NOREPLACE)`. Unlike `os.rename`, it
+  never replaces anything at the destination, not even an empty directory that appears
+  after the existence checks; the build then fails and leaves it untouched. Where the
+  kernel or filesystem lacks an exclusive rename, the fallback claims the destination
+  with an exclusive `os.mkdir` and moves the files in with `manifest.json` last (a
+  reader that requires the manifest, as `verify` does, never accepts a partial
+  directory). Other rename errors propagate. A failed build removes only its own
+  staging directory, so concurrent builds cannot clobber each other.
 - **`place`** verifies the whole bundle (digests, layouts, `bundle_id`) before loading
   the model. Nothing is published: no workflow or release uses this package yet.
 
@@ -98,11 +113,12 @@ the `cohorts` array (the 32 codes in alphabetical order); `float32` unless noted
 | Key | Meaning |
 | --- | --- |
 | `schema_version`, `method_version` | contract and method versions (strings) |
-| `bundle_id` | SHA-256 of the canonical JSON manifest **without** `bundle_id`, `generated_at` and `build_seconds`: covers every file digest and every provenance/interpretation field (`sources`, `units`, `params`, `gene_mapping`, `counts`, `qc`, `code`) |
+| `bundle_id` | SHA-256 of the canonical JSON manifest **without** `bundle_id`, `generated_at` and `timings`: covers every file digest and every provenance/interpretation field (`sources`, `units`, `params`, `gene_mapping`, `counts`, `qc`, `code`) |
 | `units` | `"log2(TPM+1)"` |
 | `params` | every parameter (below) |
 | `sources` | `verified` (true for pinned builds), Toil + probe map pins, HGNC URL/SHA-256, datahub commit, case-list name and per-cohort SHA-256 |
-| `gene_mapping` | row counts per mapping path, kept rows, universe size, Toil and selected sample counts |
+| `gene_mapping` | row counts per mapping path, kept rows, universe size, Toil and selected sample counts (content only, no timings) |
+| `timings` | wall-clock facts of this run, excluded from `bundle_id`: `build_seconds`, and for pinned builds `matrix_cache` (`hit`/`miss`) and `parse_seconds` (of the run that parsed the cached matrix) |
 | `code` | SHA-256 of this package's code and `sources.json`; numpy/openTSNE/scikit-learn versions |
 | `counts` | genes, samples, cohorts, `samples_per_cohort`, panel genes present/missing, subsample size, PCA genes and components |
 | `qc` | leave-one-out kNN accuracy (overall, per cohort with top confusions) with its `protocol` (below), kNN mean-distance quantiles, PCA explained variance |
@@ -231,6 +247,7 @@ pca_fit: "full_reference", held_out: "neighbour_vote_only", description}`.
 > non-zero; counts and sample selection are identical. Statistics are therefore
 > unchanged to float32 precision, but the bundle bytes, `bundle_id` and (chaotic)
 > t-SNE coordinates of a rebuild will differ and the LOO figures may move slightly.
+> Its manifest also predates `timings` (it carried `parse_seconds` in `gene_mapping`).
 > The bundle has not been rebuilt since.
 
 Built locally with the command above (`--n-jobs 4`, Apple silicon, 16 GB RAM, under

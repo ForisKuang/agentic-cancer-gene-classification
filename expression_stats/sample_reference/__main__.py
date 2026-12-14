@@ -78,7 +78,7 @@ def main(argv=None):
     if args.matrix:
         # A caller-supplied matrix has no verifiable source chain: record that and the
         # exact input file instead of claiming the pinned TCGA provenance.
-        data, mapping = load_matrix(args.matrix), None
+        data, mapping, timings = load_matrix(args.matrix), None, None
         inputs = dict(
             verified=False,
             kind="prepared_matrix",
@@ -88,10 +88,11 @@ def main(argv=None):
         )
     else:
         commit = args.datahub_commit or (ROOT / "datahub-commit.txt").read_text().strip()
-        data, inputs, mapping = prepare_matrix(args.cache, commit, params)
+        data, inputs, mapping, timings = prepare_matrix(args.cache, commit, params)
     manifest = build_from_matrix(
-        data, args.out, params=params, inputs=inputs, mapping=mapping, n_jobs=args.n_jobs
-    )
+        data, args.out, params=params, inputs=inputs, mapping=mapping, n_jobs=args.n_jobs,
+        timings=timings,
+    )  # fmt: skip
     print(json.dumps(dict(bundle_id=manifest["bundle_id"], counts=manifest["counts"],
                           qc=manifest["qc"]["leave_one_out_knn"]["overall"])))  # fmt: skip
     return 0

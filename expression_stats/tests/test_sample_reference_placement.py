@@ -128,7 +128,7 @@ def test_bundle_contents_and_manifest(built):
         assert np.bincount(data["sample_cohort_index"]).tolist() == [10, 10, 10, 10]
     # The bundle id is content-derived and excludes only volatile fields.
     assert manifest["bundle_id"] == bundle.bundle_id(
-        dict(manifest, generated_at="later", build_seconds=1e9)
+        dict(manifest, generated_at="later", timings=dict(build_seconds=1e9))
     )
     assert manifest["sources"]["verified"] is False  # in-memory matrix: no source chain
     protocol = manifest["qc"]["leave_one_out_knn"]["protocol"]

@@ -34,14 +34,21 @@ def fetch_pinned(name, cache):
 
 
 def fetch_hgnc(cache):
-    """Pinned HGNC complete set shared with the Expression Context producer."""
+    """Pinned HGNC complete set shared with the Expression Context producer.
+
+    A missing or corrupt cached copy is re-downloaded in the same run; only a fresh
+    download that still mismatches the pin fails the build.
+    """
     pin = hgnc_pin()
     target = hgnc_path(Path(cache))
-    if not target.exists():
-        http.download(pin["url"], target)
+    if target.exists() and fetch.digest(target) == pin["sha256"]:
+        return target, pin
+    target.unlink(missing_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    http.download(pin["url"], target)
     if fetch.digest(target) != pin["sha256"]:
         target.unlink(missing_ok=True)
-        raise ValueError("HGNC snapshot SHA-256 mismatch")
+        raise ValueError("HGNC snapshot SHA-256 mismatch: update the reviewed pin deliberately")
     return target, pin
 
 
