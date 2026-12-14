@@ -179,14 +179,75 @@ neighbours (index, sample id, cohort, distance), coverage and the distance perce
 The build's leave-one-out QC uses exactly this rule with each sample excluded from its
 own neighbours.
 
+## Reference build (2026-12-14, not published)
+
+Built locally with the command above (`--n-jobs 4`, Apple silicon, 16 GB RAM, under
+memory pressure from other processes): **~17 min wall clock** (1,040 s, of which the
+Toil parse was 257 s), **~5.1 GB peak memory**. `bundle_id`
+`cddb2eac41212aede4c87a92502775d5189b6e7a02f5df268f5ef6a37e0c9437`; `verify` passes.
+
+| Item | Value |
+| --- | --- |
+| Toil rows / mapped (HGNC Ensembl xref / GENCODE name) | 60,498 / 19,192 (19,080 / 112) |
+| Universe genes (protein-coding symbols) | 19,112 |
+| Toil samples / selected (one primary per patient) | 10,535 / 9,064 |
+| Cohorts | 32 |
+| Panel genes present / missing | 84 / 0 |
+| Panel subsample | 4,087 samples |
+| PCA | 5,000 genes, 50 components, 76.2% variance |
+| Leave-one-out mean kNN distance P50 / P90 / P99 | 36.9 / 50.2 / 63.7 |
+| `genome_stats.npz` / `panel.npz` / `projection.npz` | 49.4 MB / 2.0 MB / 2.9 MB |
+
+Leave-one-out kNN (k=15, PCA space, the placement rule): **overall 0.9276**.
+
+| Cohort | n | Accuracy | Top confusions |
+| --- | --- | --- | --- |
+| ACC | 76 | 0.974 | BLCA 1, SARC 1 |
+| BLCA | 406 | 0.857 | CESC 16, HNSC 14, LUSC 10 |
+| BRCA | 1078 | 0.992 | SARC 5, BLCA 2, CESC 1 |
+| CESC | 294 | 0.844 | UCEC 14, HNSC 13, LUSC 6 |
+| CHOL | 36 | 0.667 | LIHC 7, PAAD 2, STAD 2 |
+| COADREAD | 366 | 0.970 | STAD 8, PAAD 2, LUSC 1 |
+| DLBC | 47 | 1.000 | — |
+| ESCA | 178 | 0.365 | STAD 61, HNSC 31, LUSC 13 |
+| GBM | 151 | 0.854 | LGG 18, SARC 4 |
+| HNSC | 513 | 0.879 | LUSC 31, CESC 21, BLCA 5 |
+| KICH | 65 | 0.969 | SARC 2 |
+| KIRC | 507 | 0.931 | KICH 15, KIRP 15, SARC 4 |
+| KIRP | 281 | 0.940 | KIRC 8, BLCA 4, KICH 4 |
+| LAML | 167 | 1.000 | — |
+| LGG | 507 | 0.929 | GBM 35, THCA 1 |
+| LIHC | 364 | 0.967 | CHOL 8, SARC 4 |
+| LUAD | 507 | 0.955 | LUSC 11, BLCA 2, PAAD 2 |
+| LUSC | 481 | 0.844 | LUAD 31, HNSC 21, BLCA 7 |
+| MESO | 87 | 0.908 | SARC 7, LUAD 1 |
+| OV | 298 | 0.970 | UCS 4, UCEC 3, ACC 1 |
+| PAAD | 177 | 0.932 | COADREAD 3, STAD 3, BLCA 2 |
+| PCPG | 176 | 0.989 | ACC 1, PAAD 1 |
+| PRAD | 491 | 1.000 | — |
+| SARC | 252 | 0.972 | UCS 4, GBM 1, SKCM 1 |
+| SKCM | 75 | 0.893 | UVM 6, HNSC 1, SARC 1 |
+| STAD | 410 | 0.917 | ESCA 14, COADREAD 10, BLCA 2 |
+| TGCT | 147 | 0.966 | BLCA 1, COADREAD 1, HNSC 1 |
+| THCA | 496 | 1.000 | — |
+| THYM | 118 | 0.932 | CESC 3, LUSC 2, DLBC 1 |
+| UCEC | 177 | 0.921 | OV 8, UCS 3, BLCA 1 |
+| UCS | 57 | 0.754 | UCEC 11, SARC 2, OV 1 |
+| UVM | 79 | 1.000 | — |
+
+The weak cohorts are the expected biological overlaps: ESCA (0.365; mostly STAD and
+HNSC, i.e. adenocarcinoma vs squamous histology), CHOL (0.667, LIHC), UCS (0.754, UCEC),
+and the squamous group (LUSC/HNSC/CESC/BLCA, 0.84–0.88). Consumers should show the vote
+fractions, not only the decision, for these.
+
 ## Limitations
 
 - **Toil coverage.** Of 9,696 one-per-patient primary samples in the PanCan RNA-seq
   case lists, 9,064 have Toil TPM. Almost all of the gap is two cohorts: COADREAD
   keeps 366 of 592 and UCEC 177 of 527; every other cohort loses 0–7. Most of the
   missing patients are absent from Toil entirely (cause not confirmed here; likely the
-  older Illumina GA-sequenced UCEC/COAD/READ libraries that Toil did not recompute). Filling the gap
-  from DataHub RSEM would mix units, so it is not done; `counts.samples_per_cohort`
+  older Illumina GA-sequenced UCEC/COAD/READ libraries that Toil did not recompute).
+  Filling the gap from DataHub RSEM would mix units, so it is not done; `counts.samples_per_cohort`
   records the real n.
 - TCGA is tumour-only, bulk, mostly fresh-frozen, polyA RNA-seq; uploads from FFPE,
   total-RNA or targeted panels can sit far from every cohort (watch
