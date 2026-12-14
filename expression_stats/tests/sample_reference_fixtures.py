@@ -31,7 +31,7 @@ def synthetic(per_cohort=(30, 24, 18, 12), seed=7):
         labels.extend([cohort] * n)
     tpm = np.concatenate(blocks, axis=1)
     return dict(
-        x=matrix.normalize(tpm, 1e6),
+        x=matrix.normalize(tpm, 1e6, 1e-4),
         genes=gene_names(),
         sample_ids=np.asarray([f"TCGA-ZZ-{i:04d}-01" for i in range(tpm.shape[1])]),
         labels=np.asarray(labels, np.int16),

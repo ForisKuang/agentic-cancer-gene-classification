@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import shutil
+import tempfile
 import time
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
@@ -45,6 +47,50 @@ def load_matrix(path):
         return {key: data[key] for key in MATRIX_KEYS}
 
 
+def load_cached_matrix(target, sidecar):
+    """(matrix, mapping) if the cache entry matches its recorded checksum, else None.
+
+    A missing, corrupt or unrecorded entry is deleted so the caller rebuilds it.
+    """
+    try:
+        record = json.loads(sidecar.read_text())
+        valid = (
+            target.stat().st_size == record["matrix_bytes"]
+            and bundles.sha256(target) == record["matrix_sha256"]
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        valid = False
+    if not valid:
+        if target.exists() or sidecar.exists():
+            print(f"Discarding unverifiable cached matrix {target}", flush=True)
+        target.unlink(missing_ok=True)
+        sidecar.unlink(missing_ok=True)
+        return None
+    return load_matrix(target), record["mapping"]
+
+
+def save_cached_matrix(target, sidecar, result, mapping):
+    """Write matrix then checksum sidecar via unique temporary files and renames."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, partial = tempfile.mkstemp(prefix=f".{target.stem}.", suffix=".npz", dir=target.parent)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            np.savez(stream, **result)
+        record = dict(
+            matrix_sha256=bundles.sha256(partial),
+            matrix_bytes=os.path.getsize(partial),
+            mapping=mapping,
+        )
+        os.replace(partial, target)
+        handle, partial = tempfile.mkstemp(prefix=f".{sidecar.stem}.", suffix=".json",
+                                           dir=target.parent)  # fmt: skip
+        with os.fdopen(handle, "w") as stream:
+            json.dump(record, stream, indent=2)
+        os.replace(partial, sidecar)
+    finally:
+        Path(partial).unlink(missing_ok=True)
+
+
 def prepare_matrix(cache, commit, params=PARAMS):
     """Download (cached) and parse the Toil matrix; cache the parsed result by inputs."""
     cache = Path(cache)
@@ -53,6 +99,7 @@ def prepare_matrix(cache, commit, params=PARAMS):
     hgnc, hgnc_pin = sources.fetch_hgnc(cache)
     case_lists = sources.fetch_case_lists(commit, cache)
     inputs = dict(
+        verified=True,
         expression=dict(sources.SOURCES["expression"]),
         probemap=dict(sources.SOURCES["probemap"]),
         hgnc=dict(url=hgnc_pin["url"], sha256=hgnc_pin["sha256"]),
@@ -67,7 +114,10 @@ def prepare_matrix(cache, commit, params=PARAMS):
             dict(
                 inputs=inputs,
                 method=METHOD_VERSION,
-                code=hashlib.sha256((PACKAGE / "matrix.py").read_bytes()).hexdigest(),
+                code=[
+                    hashlib.sha256((PACKAGE / name).read_bytes()).hexdigest()
+                    for name in ("matrix.py", "placement.py", "sources.py")
+                ],
                 zero=params["zero_tpm_threshold"],
                 total=params["renormalize_total"],
             ),
@@ -75,10 +125,11 @@ def prepare_matrix(cache, commit, params=PARAMS):
         ).encode()
     ).hexdigest()
     target = cache / "matrix" / f"{key}.npz"
-    mapping_path = target.with_suffix(".json")
-    if target.exists() and mapping_path.exists():
-        print(f"Using cached matrix {target}", flush=True)
-        return load_matrix(target), inputs, json.loads(mapping_path.read_text())
+    sidecar = target.with_suffix(".json")
+    cached = load_cached_matrix(target, sidecar)
+    if cached is not None:
+        print(f"Using verified cached matrix {target}", flush=True)
+        return cached[0], inputs, cached[1]
 
     started = time.monotonic()
     columns = matrices.toil_header(toil)[1:]
@@ -91,11 +142,9 @@ def prepare_matrix(cache, commit, params=PARAMS):
     symbol_of = {row: symbol for row, symbol in zip(probe[:, 0], symbols, strict=True) if symbol}
     print(f"Parsing Toil matrix: {len(samples)} samples, {len(symbol_of)} rows", flush=True)
     raw, ids = matrices.read_toil(toil, set(symbol_of), indices)
-    genes, tpm = matrices.aggregate(
-        matrices.toil_to_tpm(raw, params["zero_tpm_threshold"]), [symbol_of[i] for i in ids]
-    )
+    genes, tpm = matrices.aggregate(matrices.toil_to_tpm(raw), [symbol_of[i] for i in ids])
     del raw
-    x = matrices.normalize(tpm, params["renormalize_total"])
+    x = matrices.normalize(tpm, params["renormalize_total"], params["zero_tpm_threshold"])
     del tpm
     mapping.update(
         toil_rows_kept=len(ids),
@@ -108,12 +157,7 @@ def prepare_matrix(cache, commit, params=PARAMS):
         x=x, genes=genes.astype(str), sample_ids=np.asarray(samples, dtype=str),
         labels=labels, cohorts=np.asarray(COHORTS, dtype=str),
     )  # fmt: skip
-    target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_suffix(".partial.npz")
-    with partial.open("wb") as stream:
-        np.savez(stream, **result)
-    partial.replace(target)
-    mapping_path.write_text(json.dumps(mapping, indent=2))
+    save_cached_matrix(target, sidecar, result, mapping)
     return result, inputs, mapping
 
 
@@ -133,12 +177,41 @@ def build_from_matrix(
     if len(set(genes)) != len(genes) or len(set(sample_ids)) != len(sample_ids):
         raise ValueError("Gene symbols and sample ids must be unique")
     panel = load_panel() if panel is None else list(panel)
-    out = Path(out)
+    out = Path(out).absolute()
     if out.exists():
         raise FileExistsError(f"{out} exists; choose a new output directory")
-    staging = out.with_name(out.name + ".partial")
-    shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Unique per build, beside the destination (same filesystem, so the final rename is
+    # atomic); only this build's own staging directory is ever removed.
+    staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", suffix=".partial", dir=out.parent))
+    try:
+        manifest = _write_bundle(
+            staging, x, genes, cohorts, labels, sample_ids, panel, params, inputs, mapping,
+            embed, n_jobs, started,
+        )  # fmt: skip
+        publish(staging, out)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return manifest
+
+
+def publish(staging, out):
+    """Atomically rename ``staging`` to ``out``; never replace an existing output."""
+    if out.exists():
+        raise FileExistsError(f"{out} exists; choose a new output directory")
+    try:
+        # os.rename refuses a non-empty destination directory; the guard above covers
+        # files and the race leaves at worst an empty directory created by someone else.
+        os.rename(staging, out)
+    except OSError as error:
+        raise FileExistsError(f"{out} appeared during the build; not replacing it") from error
+
+
+def _write_bundle(
+    staging, x, genes, cohorts, labels, sample_ids, panel, params, inputs, mapping, embed,
+    n_jobs, started,
+):  # fmt: skip
     layouts = {}
 
     print("Genome-wide cohort statistics", flush=True)
@@ -189,7 +262,20 @@ def build_from_matrix(
     predicted, knn_distance = projection.leave_one_out(coords, labels, len(cohorts), k)
     qc = dict(
         leave_one_out_knn=dict(
-            k=k, space="pca", **projection.accuracy_by_cohort(labels, predicted, cohorts)
+            k=k,
+            space="pca",
+            protocol=dict(
+                feature_selection="full_reference",
+                pca_fit="full_reference",
+                held_out="neighbour_vote_only",
+                description=(
+                    "Top-variable genes and the PCA are fitted on all reference samples, "
+                    "including the held-out one; only the held-out sample's own vote is "
+                    "removed from its neighbours. Optimistic relative to a fully nested "
+                    "cross-validation."
+                ),
+            ),
+            **projection.accuracy_by_cohort(labels, predicted, cohorts),
         ),
         knn_mean_distance_quantiles={
             str(q): round(float(np.quantile(knn_distance, q)), 4)
@@ -215,6 +301,8 @@ def build_from_matrix(
             knn_k=np.int32(k),
             zero_tpm_threshold=np.float64(params["zero_tpm_threshold"]),
             renormalize_total=np.float64(params["renormalize_total"]),
+            min_gene_coverage=np.float64(params["min_gene_coverage"]),
+            min_pca_gene_coverage=np.float64(params["min_pca_gene_coverage"]),
         ),
     )
 
@@ -225,7 +313,7 @@ def build_from_matrix(
         generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
         units=params["units"],
         params=params,
-        sources=inputs or dict(note="built from a prepared matrix; no source provenance"),
+        sources=inputs or dict(verified=False, note="matrix supplied by the caller"),
         gene_mapping=mapping or {},
         code=dict(sha256=code_sha256(), versions=versions()),
         counts=dict(
@@ -247,5 +335,4 @@ def build_from_matrix(
     manifest["build_seconds"] = round(time.monotonic() - started, 1)
     (staging / bundles.MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
     bundles.verify(staging)
-    staging.replace(out)
     return manifest

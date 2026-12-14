@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import PARAMS
 from .build import build_from_matrix, load_matrix, prepare_matrix
-from .bundle import verify
+from .bundle import sha256, verify
 from .placement import load_model, place
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -59,6 +59,7 @@ def main(argv=None):
         print(json.dumps(dict(bundle_id=manifest["bundle_id"], counts=manifest["counts"])))
         return 0
     if args.command == "place":
+        verify(args.bundle)  # refuse a tampered or incomplete bundle before placing
         model = load_model(args.bundle / "projection.npz")
         result = place(*read_sample(args.sample), model, k=args.k)
         result.pop("pca")
@@ -75,7 +76,16 @@ def main(argv=None):
         tsne_seed=args.seed,
     )
     if args.matrix:
-        data, inputs, mapping = load_matrix(args.matrix), None, None
+        # A caller-supplied matrix has no verifiable source chain: record that and the
+        # exact input file instead of claiming the pinned TCGA provenance.
+        data, mapping = load_matrix(args.matrix), None
+        inputs = dict(
+            verified=False,
+            kind="prepared_matrix",
+            matrix_file=args.matrix.name,
+            matrix_sha256=sha256(args.matrix),
+            matrix_bytes=args.matrix.stat().st_size,
+        )
     else:
         commit = args.datahub_commit or (ROOT / "datahub-commit.txt").read_text().strip()
         data, inputs, mapping = prepare_matrix(args.cache, commit, params)

@@ -30,6 +30,10 @@ PARAMS = dict(
     pca_top_variable_genes=5000,
     pca_components=50,
     knn_k=15,
+    # Placement withholds a cohort call when the upload covers less than these fractions
+    # of the reference universe / of the PCA genes (missing PCA genes are mean-imputed).
+    min_gene_coverage=0.5,
+    min_pca_gene_coverage=0.8,
     tsne_perplexity=30.0,
     tsne_seed=20261214,
 )

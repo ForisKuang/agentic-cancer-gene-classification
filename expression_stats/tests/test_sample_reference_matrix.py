@@ -96,18 +96,18 @@ def test_read_toil_to_tpm_aggregate_and_normalize(tmp_path):
     raw, ids = matrix.read_toil(path, keep, [2, 0], chunksize=2)
     assert ids == ["ENSG00000141736.13", "ENSG00000107485.15", "ENSG00000888888.2"]
     assert raw.dtype == np.float32 and raw.shape == (3, 2)
-    linear = matrix.toil_to_tpm(raw, 1e-4)
+    linear = matrix.toil_to_tpm(raw)
     assert linear[0].tolist() == pytest.approx([5.0, 100.0], rel=1e-3)
-    assert linear[1, 0] == 0.0  # log2(0 + 0.001) rounds back to exactly zero TPM
+    assert abs(linear[1, 0]) < 1e-6  # log2(0 + 0.001): only rounding noise is left
     genes, summed = matrix.aggregate(linear, ["ERBB2", "GATA3", "ERBB2"])
     assert genes.tolist() == ["ERBB2", "GATA3"]
     assert summed[0].tolist() == pytest.approx([10.0, 110.0], rel=1e-3)
-    x = matrix.normalize(summed, 1e6)
+    x = matrix.normalize(summed, 1e6, 1e-4)
     assert x.dtype == np.float32
     assert np.allclose((np.exp2(x.astype(np.float64)) - 1).sum(axis=0), 1e6, rtol=1e-5)
     assert x[1, 0] == 0
     with pytest.raises(ValueError, match="no expression"):
-        matrix.normalize(np.zeros((2, 1)), 1e6)
+        matrix.normalize(np.zeros((2, 1)), 1e6, 1e-4)
 
 
 def test_prepare_matrix_end_to_end_and_cache(tmp_path, hgnc_file, monkeypatch):

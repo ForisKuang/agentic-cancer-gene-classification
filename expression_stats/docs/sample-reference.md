@@ -20,13 +20,25 @@ python -m sample_reference verify ~/.cache/acgc-sample-reference/bundle-v1
 python -m sample_reference place ~/.cache/acgc-sample-reference/bundle-v1 sample.tsv
 ```
 
-`--cache` defaults to `expression_stats/.cache/sample_reference` (git-ignored). Inputs
-are content-addressed by SHA-256 and verified on every run; the parsed matrix is cached
-by the hash of every input, the matrix code and the normalisation parameters, so a
-rebuild with new projection parameters skips the download and parse. `--matrix FILE.npz`
-builds from a prepared matrix (arrays `x`, `genes`, `sample_ids`, `labels`, `cohorts`).
-The output directory must not exist; the bundle is staged in `<out>.partial`, verified,
-then renamed. Nothing is published: no workflow or release uses this package yet.
+`--cache` defaults to `expression_stats/.cache/sample_reference` (git-ignored).
+
+- **Inputs** (Toil matrix, probe map, HGNC, the 32 case lists) are checked against
+  their SHA-256 pins on every run, whether cached or freshly downloaded; a bad cached
+  file is re-downloaded and a bad download fails the build.
+- **Parsed matrix cache** is keyed by every input digest, the matrix/normalisation code
+  and the normalisation parameters, and stored with a sidecar recording its SHA-256 and
+  size. A cache entry that fails that check (or predates it) is discarded and rebuilt.
+  A rebuild with new projection parameters skips the download and parse.
+- **`--matrix FILE.npz`** builds from a caller-prepared matrix (arrays `x`, `genes`,
+  `sample_ids`, `labels`, `cohorts`). Its provenance cannot be verified, so the manifest
+  records `sources.verified: false` with the file's name, SHA-256 and size instead of
+  the TCGA pins (pinned builds record `sources.verified: true`).
+- **Output**: the destination must not exist. Each build stages into its own unique
+  `.<out>.<random>.partial` directory beside the destination, verifies it, then publishes
+  with one atomic rename that refuses an output that appeared meanwhile. A failed build
+  removes only its own staging directory, so concurrent builds cannot clobber each other.
+- **`place`** verifies the whole bundle (digests, layouts, `bundle_id`) before loading
+  the model. Nothing is published: no workflow or release uses this package yet.
 
 ## Source choice: real TPM from the UCSC Xena Toil recompute
 
@@ -36,19 +48,24 @@ then renamed. Nothing is published: no workflow or release uses this package yet
 | cBioPortal DataHub PanCan Atlas `data_mrna_seq_v2_rsem.txt` rescaled to sum 1e6 | RSEM "scaled estimate" x 1e6 after batch correction (EB++) | Upper-quartile/batch-normalised expected counts are *not* length-normalised; rescaling to 1e6 gives TPM-like totals but different gene-to-gene ratios, so an uploaded TPM would be systematically biased for long and short genes. Rejected because real TPM was obtainable. |
 
 Pins (`sample_reference/sources.json`): URL, SHA-256 and byte size of the Toil matrix and
-its GENCODE v23 probe map. A changed upstream file fails the integrity check instead of
+its GENCODE v23 probe map, and the SHA-256 of each study's case list at the pinned
+datahub commit (cross-checked against GitHub's git blob SHAs when pinned; another commit
+is refused until re-pinned). A changed upstream file fails the integrity check instead of
 silently changing the reference; updating a pin is a reviewed change. Cite Vivian et al.
 2017 (Toil) and Goldman et al. 2020 (UCSC Xena).
 
 ### Units and normalisation
 
-1. Toil value `v = log2(TPM + 0.001)` -> `TPM = 2^v - 0.001`; values below
-   `zero_tpm_threshold` (1e-4, the source's 4-decimal precision near zero) become exactly 0.
-2. Rows are mapped to HGNC symbols (below); rows sharing a symbol are summed (TPM is additive).
-3. Each sample is rescaled so its **protein-coding universe sums to 1e6**, then
+1. Toil value `v = log2(TPM + 0.001)` -> `TPM = 2^v - 0.001` (no thresholding yet).
+2. Rows are mapped to HGNC symbols (below); rows sharing a symbol are **summed first**
+   (TPM is additive).
+3. `placement.normalize_tpm`, the single function shared with placement: summed TPM
+   below `zero_tpm_threshold` (1e-4, the source's 4-decimal precision near zero) becomes
+   exactly 0; each sample is rescaled so its **protein-coding universe sums to 1e6**; then
    `x = log2(TPM + 1)`. Every stored expression value is in these units.
 
-Placement applies the identical steps to an uploaded sample, so differences in
+Placement runs the identical code in the identical order on an uploaded sample (sum
+duplicate symbols, then threshold, then rescale), so differences in
 non-coding content between pipelines do not shift the scale. Remaining cross-pipeline
 effects (aligner, annotation, library prep, FFPE) are **not** corrected; the placement
 result reports `distance_percentile` so the app can flag samples unlike any TCGA sample.
@@ -81,18 +98,20 @@ the `cohorts` array (the 32 codes in alphabetical order); `float32` unless noted
 | Key | Meaning |
 | --- | --- |
 | `schema_version`, `method_version` | contract and method versions (strings) |
-| `bundle_id` | SHA-256 over schema, method, params, code SHA and every file SHA-256 (not `generated_at`) |
+| `bundle_id` | SHA-256 of the canonical JSON manifest **without** `bundle_id`, `generated_at` and `build_seconds`: covers every file digest and every provenance/interpretation field (`sources`, `units`, `params`, `gene_mapping`, `counts`, `qc`, `code`) |
 | `units` | `"log2(TPM+1)"` |
 | `params` | every parameter (below) |
-| `sources` | Toil + probe map pins, HGNC URL/SHA-256, datahub commit, case-list name and per-cohort SHA-256 |
+| `sources` | `verified` (true for pinned builds), Toil + probe map pins, HGNC URL/SHA-256, datahub commit, case-list name and per-cohort SHA-256 |
 | `gene_mapping` | row counts per mapping path, kept rows, universe size, Toil and selected sample counts |
 | `code` | SHA-256 of this package's code and `sources.json`; numpy/openTSNE/scikit-learn versions |
 | `counts` | genes, samples, cohorts, `samples_per_cohort`, panel genes present/missing, subsample size, PCA genes and components |
-| `qc` | leave-one-out kNN accuracy (overall, per cohort with top confusions), kNN mean-distance quantiles, PCA explained variance |
+| `qc` | leave-one-out kNN accuracy (overall, per cohort with top confusions) with its `protocol` (below), kNN mean-distance quantiles, PCA explained variance |
 | `files` | per file: `sha256`, `bytes`, and each array's `shape` and `dtype` |
 
-`python -m sample_reference verify` (or `bundle.verify`) checks digests, sizes, array
-presence and shapes, pickle-free loading and `bundle_id`.
+`python -m sample_reference verify` (or `bundle.verify`) recomputes `bundle_id` (so a
+manifest-only edit fails), checks each file's size and SHA-256, requires each file's
+layout to list every required array and exactly the arrays in the file, and checks each
+array's shape and dtype, loading without pickles.
 
 ### `genome_stats.npz` — every universe gene x cohort
 
@@ -138,6 +157,7 @@ are listed in `manifest.counts.panel_genes_missing`.
 | `ref_knn_mean_distance_sorted` | (S,) | each reference sample's leave-one-out mean kNN distance, sorted |
 | `knn_k` | () int32 | default k |
 | `zero_tpm_threshold`, `renormalize_total` | () float64 | normalisation constants |
+| `min_gene_coverage`, `min_pca_gene_coverage` | () float64 | placement coverage gate |
 
 ## Method (`params`)
 
@@ -149,7 +169,9 @@ are listed in `manifest.counts.panel_genes_missing`.
 | `panel_subsample_per_cohort`, `seed` | 150, 20261214 | plot subsample |
 | `pca_top_variable_genes` | 5000 | N_g |
 | `pca_components` | 50 | N_pc, centred PCA by SVD |
-| `knn_k` | 15 | neighbours |
+| `knn_k` | 15 | neighbours (the k the distance percentile is calibrated for) |
+| `min_gene_coverage` | 0.5 | minimum present fraction of `universe_genes` for a cohort call |
+| `min_pca_gene_coverage` | 0.8 | minimum present fraction of `pca_genes` for a cohort call |
 | `tsne_perplexity`, `tsne_seed` | 30, 20261214 | openTSNE (PCA init, Euclidean, default gradient method) |
 
 t-SNE is seeded but its exact coordinates can differ across platforms and thread
@@ -159,27 +181,57 @@ counts; the stored `ref_tsne` is the artifact, and placement never re-runs t-SNE
 
 The module imports only NumPy (enforced by a test) so the app can port it directly.
 
-1. **Normalise** the upload exactly as the reference: keep genes in `universe_genes`
-   (symbols upper-cased; duplicates summed), TPM < `zero_tpm_threshold` -> 0, rescale the
-   kept genes to `renormalize_total`, `x = log2(TPM + 1)`. Universe genes absent from the
-   upload are *missing* (not zero); `gene_coverage` reports the present fraction.
-2. **Project**: `pc = (x[pca_gene_index] - pca_mean) @ pca_components.T`; missing PCA genes
-   take `pca_mean` (`pca_gene_coverage` reports coverage).
-3. **kNN**: Euclidean distance to every `ref_pca` row; the `k` nearest ordered by
-   (distance, reference index).
-4. **Vote**: `fraction[c] = count[c] / k`. The decision is the most-voted cohort; ties
+1. **Align**: keep genes in `universe_genes` (symbols upper-cased) and sum duplicate
+   symbols. Universe genes absent from the upload are *missing* (not zero).
+2. **Coverage gate**: `gene_coverage` = present fraction of `universe_genes`,
+   `pca_gene_coverage` = present fraction of `pca_genes`. If either is below
+   `min_gene_coverage` (0.5) or `min_pca_gene_coverage` (0.8) (thresholds inclusive),
+   return `status: "insufficient_coverage"` with **no cohort call**: `cohort`,
+   `vote_fractions`, `tsne`, `pca`, `mean_neighbor_distance` and `distance_percentile`
+   are null and `neighbors` is empty. Without this gate a targeted panel would be
+   mean-imputed towards the PCA origin and could still get a confident vote.
+3. **Normalise** with `normalize_tpm` (the build's own function, same order): summed TPM
+   < `zero_tpm_threshold` -> 0, rescale to `renormalize_total`, `x = log2(TPM + 1)`.
+4. **Project**: `pc = (x[pca_gene_index] - pca_mean) @ pca_components.T`; missing PCA genes
+   take `pca_mean`.
+5. **kNN**: Euclidean distance to every `ref_pca` row; the `k` nearest ordered by
+   (distance, reference index). `k` defaults to `knn_k` and may be overridden.
+6. **Vote**: `fraction[c] = count[c] / k`. The decision is the most-voted cohort; ties
    go to the smaller mean neighbour distance, then the lower cohort index.
-5. **t-SNE position**: `sum(w_i * ref_tsne[i]) / sum(w_i)` over neighbours with
+7. **t-SNE position**: `sum(w_i * ref_tsne[i]) / sum(w_i)` over neighbours with
    `w_i = 1 / max(d_i, 1e-9)` (an exact duplicate lands on its twin).
-6. **Out-of-distribution signal**: `distance_percentile` = share of reference samples
+8. **Out-of-distribution signal**: `distance_percentile` = share of reference samples
    whose leave-one-out mean kNN distance is <= the upload's mean neighbour distance.
+   `ref_knn_mean_distance_sorted` is computed with `knn_k` only, so for any other `k`
+   the percentile is null with `distance_percentile_status: "uncalibrated_k"`
+   (otherwise `"ok"`).
 
-`place()` returns the decision, vote fractions, t-SNE position, PCA coordinates, the
-neighbours (index, sample id, cohort, distance), coverage and the distance percentile.
-The build's leave-one-out QC uses exactly this rule with each sample excluded from its
-own neighbours.
+`place()` returns `status`, the decision, vote fractions, t-SNE position, PCA
+coordinates, the neighbours (index, sample id, cohort, distance), `k`, coverage and the
+thresholds, and the distance percentile with its status.
+
+### Leave-one-out QC protocol
+
+The build's leave-one-out accuracy uses exactly the placement kNN/vote rule with each
+sample excluded **from its own neighbours only**. The top-variable gene selection and the
+PCA are fitted once on the **full** reference, including the held-out sample, so the
+held-out sample has influenced the feature space it is scored in. The estimate is
+therefore somewhat optimistic relative to a fully nested cross-validation (refitting
+selection and PCA without the sample), and it does not include cross-pipeline effects
+of a real upload. The manifest records this as
+`qc.leave_one_out_knn.protocol = {feature_selection: "full_reference",
+pca_fit: "full_reference", held_out: "neighbour_vote_only", description}`.
 
 ## Reference build (2026-12-14, not published)
+
+> **These numbers predate the review fixes** (shared normalisation order, coverage
+> gate, k calibration, whole-manifest `bundle_id`). Re-parsing Toil with the fixed
+> normalisation changes 42,807 of 173,231,168 matrix values (169 genes), by at most
+> 9.5e-7 log2 units (float32 rounding), with no value changing between zero and
+> non-zero; counts and sample selection are identical. Statistics are therefore
+> unchanged to float32 precision, but the bundle bytes, `bundle_id` and (chaotic)
+> t-SNE coordinates of a rebuild will differ and the LOO figures may move slightly.
+> The bundle has not been rebuilt since.
 
 Built locally with the command above (`--n-jobs 4`, Apple silicon, 16 GB RAM, under
 memory pressure from other processes): **~17 min wall clock** (1,040 s, of which the
@@ -198,7 +250,7 @@ Toil parse was 257 s), **~5.1 GB peak memory**. `bundle_id`
 | Leave-one-out mean kNN distance P50 / P90 / P99 | 36.9 / 50.2 / 63.7 |
 | `genome_stats.npz` / `panel.npz` / `projection.npz` | 49.4 MB / 2.0 MB / 2.9 MB |
 
-Leave-one-out kNN (k=15, PCA space, the placement rule): **overall 0.9276**.
+Leave-one-out kNN (k=15, PCA space, the placement rule; protocol above: features and PCA fitted on the full reference, neighbour vote held out): **overall 0.9276**.
 
 | Cohort | n | Accuracy | Top confusions |
 | --- | --- | --- | --- |

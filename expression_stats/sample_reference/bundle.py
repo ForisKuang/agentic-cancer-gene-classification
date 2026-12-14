@@ -50,38 +50,50 @@ def describe(directory, layouts):
     }  # fmt: skip
 
 
+# Fields that legitimately differ between byte-identical rebuilds; everything else in
+# the manifest (sources, units, params, mapping, counts, qc, code, files) is identity.
+VOLATILE = ("bundle_id", "generated_at", "build_seconds")
+
+
 def bundle_id(manifest):
-    """Content identity: schema, method, params, code and every file digest."""
-    payload = dict(
-        schema_version=manifest["schema_version"],
-        method_version=manifest["method_version"],
-        params=manifest["params"],
-        code_sha256=manifest["code"]["sha256"],
-        files={name: entry["sha256"] for name, entry in manifest["files"].items()},
-    )
+    """Content identity: SHA-256 of the canonical manifest minus volatile fields.
+
+    It covers every file digest and every provenance/interpretation field, so editing
+    e.g. ``sources`` or ``units`` in the manifest alone fails verification.
+    """
+    payload = {key: value for key, value in manifest.items() if key not in VOLATILE}
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
 def verify(directory):
-    """Check digests, sizes, required arrays and pickle-free loading; return manifest."""
+    """Check identity, digests, sizes and every array's presence, dtype and shape.
+
+    Each file's manifest layout must list exactly the arrays in the file, including all
+    required ones; arrays load without pickles. Returns the manifest.
+    """
     directory = Path(directory)
     manifest = json.loads((directory / MANIFEST).read_text())
     if manifest.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"Unsupported schema_version {manifest.get('schema_version')!r}")
-    if set(manifest["files"]) != set(REQUIRED):
-        raise ValueError(f"Bundle files {sorted(manifest['files'])} != {sorted(REQUIRED)}")
-    for name, entry in manifest["files"].items():
+    if bundle_id(manifest) != manifest.get("bundle_id"):
+        raise ValueError("bundle_id does not match the manifest contents")
+    files = manifest.get("files") or {}
+    if set(files) != set(REQUIRED):
+        raise ValueError(f"Bundle files {sorted(files)} != {sorted(REQUIRED)}")
+    for name, entry in files.items():
         path = directory / name
         if path.stat().st_size != entry["bytes"] or sha256(path) != entry["sha256"]:
             raise ValueError(f"Integrity failure: {name}")
+        layout = entry.get("arrays") or {}
+        missing = set(REQUIRED[name]) - set(layout)
+        if missing:
+            raise ValueError(f"{name} manifest layout lacks required arrays {sorted(missing)}")
         with np.load(path, allow_pickle=False) as data:
-            missing = set(REQUIRED[name]) - set(data.files)
-            if missing:
-                raise ValueError(f"{name} is missing arrays {sorted(missing)}")
-            for array, layout in entry["arrays"].items():
-                if list(data[array].shape) != layout["shape"]:
-                    raise ValueError(f"{name}:{array} shape differs from the manifest")
-    if bundle_id(manifest) != manifest["bundle_id"]:
-        raise ValueError("bundle_id does not match the bundle contents")
+            if set(data.files) != set(layout):
+                raise ValueError(f"{name} arrays differ from the manifest layout")
+            for array, spec in layout.items():
+                value = data[array]
+                if list(value.shape) != spec["shape"] or value.dtype.str != spec["dtype"]:
+                    raise ValueError(f"{name}:{array} shape/dtype differs from the manifest")
     return manifest

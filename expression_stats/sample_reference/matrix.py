@@ -10,6 +10,7 @@ from gene_expression_relevance.alterations import parse_case_list
 from gene_expression_relevance.stats import primary_indices
 
 from . import COHORTS
+from .placement import normalize_tpm
 
 ENSEMBL = re.compile(r"(ENSG\d{11})\.\d+")
 PROTEIN_CODING = "protein-coding gene"
@@ -103,11 +104,14 @@ def read_toil(path, keep_rows, columns, chunksize=4000):
     return np.concatenate(blocks), ids
 
 
-def toil_to_tpm(raw, zero_threshold):
-    """log2(TPM+0.001) -> linear TPM; values below the source precision become 0."""
-    tpm = np.exp2(raw.astype(np.float64)) - 0.001
-    tpm[tpm < zero_threshold] = 0.0
-    return tpm
+def toil_to_tpm(raw):
+    """log2(TPM+0.001) -> linear TPM (rounding can leave tiny negatives).
+
+    No threshold here: rows are summed per symbol first and the shared
+    :func:`placement.normalize_tpm` zeroes small values afterwards, exactly as for an
+    uploaded sample.
+    """
+    return np.exp2(raw.astype(np.float64)) - 0.001
 
 
 def aggregate(tpm, symbols):
@@ -119,9 +123,8 @@ def aggregate(tpm, symbols):
     return universe, np.add.reduceat(tpm[order], starts, axis=0)
 
 
-def normalize(tpm, total):
-    """Rescale every sample (column) to ``total`` over the universe, then log2(x+1)."""
-    sums = tpm.sum(axis=0)
-    if np.any(sums <= 0):
-        raise ValueError("A sample has no expression over the reference genes")
-    return np.log2(tpm * (total / sums) + 1.0).astype(np.float32)
+def normalize(tpm, total, zero_tpm_threshold):
+    """Shared normalisation (:func:`placement.normalize_tpm`) stored as float32."""
+    return normalize_tpm(tpm, zero_tpm_threshold=zero_tpm_threshold, total=total).astype(
+        np.float32
+    )

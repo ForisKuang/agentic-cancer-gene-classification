@@ -126,8 +126,14 @@ def test_bundle_contents_and_manifest(built):
         assert data["quantiles"].shape == (3, 4, 101)
         assert data["values"].shape == (3, 40)
         assert np.bincount(data["sample_cohort_index"]).tolist() == [10, 10, 10, 10]
-    # The bundle id is content-derived and excludes generated_at.
-    assert manifest["bundle_id"] == bundle.bundle_id(dict(manifest, generated_at="later"))
+    # The bundle id is content-derived and excludes only volatile fields.
+    assert manifest["bundle_id"] == bundle.bundle_id(
+        dict(manifest, generated_at="later", build_seconds=1e9)
+    )
+    assert manifest["sources"]["verified"] is False  # in-memory matrix: no source chain
+    protocol = manifest["qc"]["leave_one_out_knn"]["protocol"]
+    assert protocol["feature_selection"] == protocol["pca_fit"] == "full_reference"
+    assert protocol["held_out"] == "neighbour_vote_only"
 
 
 def test_bundle_verification_detects_tampering(built, tmp_path):
@@ -162,7 +168,9 @@ def test_new_sample_from_cohort_is_voted_into_it(built, cohort):
     assert sum(result["vote_fractions"].values()) == pytest.approx(1.0)
     assert len(result["neighbors"]) == SMALL_PARAMS["knn_k"]
     assert result["gene_coverage"] == 1.0 and result["pca_gene_coverage"] == 1.0
+    assert result["status"] == "ok" and result["k"] == SMALL_PARAMS["knn_k"]
     assert 0 <= result["distance_percentile"] <= 1
+    assert result["distance_percentile_status"] == "ok"
     # The t-SNE position lies within the neighbours' bounding box.
     neighbours = model["ref_tsne"][[n["index"] for n in result["neighbors"]]]
     assert np.all(result["tsne"] >= neighbours.min(axis=0) - 1e-6)
@@ -185,10 +193,10 @@ def test_missing_genes_are_reported_and_imputed(built):
     out, _ = built
     model = placement.load_model(out / "projection.npz")
     tpm = draw_tpm(np.random.default_rng(5), 2, 1)[:, 0]
-    keep = np.arange(len(tpm)) % 4 != 0
+    keep = np.arange(len(tpm)) % 10 != 0  # 90% coverage: above both thresholds
     genes = np.asarray([f"G{i:04d}" for i in range(len(tpm))])
     result = placement.place(genes[keep], tpm[keep], model)
-    assert result["cohort"] == "CCC"
+    assert result["status"] == "ok" and result["cohort"] == "CCC"
     assert result["gene_coverage"] == pytest.approx(keep.mean())
     assert result["pca_gene_coverage"] < 1
 

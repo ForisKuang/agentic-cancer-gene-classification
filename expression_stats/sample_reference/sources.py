@@ -1,5 +1,6 @@
 """Pinned, integrity-verified inputs with a local content-addressed cache."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -45,14 +46,30 @@ def fetch_hgnc(cache):
 
 
 def fetch_case_lists(commit, cache):
-    """{cohort: (sha256, text)} of the pinned datahub RNA-seq case list per study."""
+    """{cohort: (sha256, text)} of the pinned datahub RNA-seq case list per study.
+
+    Every file, cached or freshly downloaded, must match its SHA-256 pin in
+    ``sources.json``; a corrupt cache entry is re-downloaded once, and a commit other
+    than the pinned one is refused (re-pin deliberately).
+    """
     fetch.validate_commit(commit)
+    pins = SOURCES["case_lists"]
+    if commit != pins["datahub_commit"]:
+        raise ValueError(
+            f"Case lists are pinned for datahub commit {pins['datahub_commit']}, not {commit}; "
+            "re-pin sources.json deliberately"
+        )
     result = {}
     for cohort in COHORTS:
+        expected = pins["sha256"][cohort]
         relative = f"public/{study_id(cohort)}/case_lists/{SOURCES['case_list']}"
         target = Path(cache) / "case_lists" / commit / study_id(cohort) / SOURCES["case_list"]
-        if not target.exists():
+        data = target.read_bytes() if target.exists() else None
+        if data is None or hashlib.sha256(data).hexdigest() != expected:
+            data = fetch.pinned_bytes(commit, relative)
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"Case-list integrity failure for {cohort}")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(fetch.pinned_bytes(commit, relative))
-        result[cohort] = (fetch.digest(target), target.read_text())
+            target.write_bytes(data)
+        result[cohort] = (expected, data.decode())
     return result
