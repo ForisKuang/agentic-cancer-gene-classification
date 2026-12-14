@@ -173,12 +173,12 @@ def test_duplicate_param_with_different_values_fails():
 # --- unknown / allowlisted / security-relevant params -------------------------
 
 
-def test_unknown_params_rejected_listing_names_but_not_values():
-    with pytest.raises(MySQLURLError) as excinfo:
+def test_unknown_params_rejected_without_echoing_names_or_values():
+    with pytest.raises(MySQLURLError, match="unsupported or malformed query parameter") as excinfo:
         _request("sslMode=REQUIRED&zeroDateTimeBehavior=CONVERT_TO_NULL&rewriteBatchedStatements=true")
-    message = str(excinfo.value)
-    assert "zerodatetimebehavior" in message and "rewritebatchedstatements" in message
-    assert "CONVERT_TO_NULL" not in message
+    message = str(excinfo.value).lower()
+    assert "zerodatetimebehavior" not in message and "rewritebatchedstatements" not in message
+    assert "convert_to_null" not in message
 
 
 @pytest.mark.parametrize("query", [
@@ -459,14 +459,27 @@ async def test_migrate_script_refuses_unencrypted_session(monkeypatch, default_c
 
 # --- review fixes: smuggling, secrets, no-effect security params ----------------
 
-SECRETS = ("demo-secret", "another-secret")
+# "aabbccddeeff" is the invalid IPv6 literal from the round-4 review: an
+# AddressValueError quoting it must not ride along in the exception chain.
+SECRETS = ("demo-secret", "another-secret", "aabbccddeeff")
+
+
+def _exception_chain(exc: BaseException) -> list:
+    """Every exception reachable through __cause__ AND __context__, recursively."""
+    found, stack = [], [exc]
+    while stack:
+        current = stack.pop()
+        if current is None or any(current is seen for seen in found):
+            continue
+        found.append(current)
+        stack += [current.__cause__, current.__context__]
+    return found
 
 
 def _assert_no_secret(exc: BaseException, *texts: str) -> None:
     chain = []
-    while exc is not None:
-        chain += [str(exc), repr(exc)]
-        exc = exc.__cause__ or exc.__context__
+    for link in _exception_chain(exc):
+        chain += [str(link), repr(link)]
     for text in chain + list(texts):
         for secret in SECRETS:
             assert secret not in text, text
@@ -508,16 +521,16 @@ SECRET_INPUTS = [
     ("jdbc:mysql://db:3306/acgc?useUnicode=demo-secret", "useunicode"),
     ("jdbc:mysql://db:3306/acgc?sslMode=REQUIRED&sslMode=demo-secret", "more than once"),
     ("jdbc:mysql://db:demo-secret/acgc", "invalid port"),
-    ("jdbc:mysql://db:3306/acgc?sslCa=demo-secret", "sslca"),
+    ("jdbc:mysql://db:3306/acgc?sslCa=demo-secret", "security-relevant"),
 ]
 
 # Round-3 review inputs: decoded/encoded names, encoded userinfo, non-ASCII
 # case folding, newline injection.
 SECRET_INPUTS_R3 = [
-    ("jdbc:mysql://db:3306/acgc?password%3Ddemo-secret=x", "malformed query parameter name"),
-    ("jdbc:mysql://db:3306/acgc?pass%77ord=demo-secret", "malformed query parameter name"),
-    ("jdbc:mysql://db:3306/acgc?x%0AFORGED=1", "malformed query parameter name"),
-    ("jdbc:mysql://db:3306/acgc?x%0AFORGED%3Ddemo-secret=1", "malformed query parameter name"),
+    ("jdbc:mysql://db:3306/acgc?password%3Ddemo-secret=x", "unsupported or malformed query parameter"),
+    ("jdbc:mysql://db:3306/acgc?pass%77ord=demo-secret", "unsupported or malformed query parameter"),
+    ("jdbc:mysql://db:3306/acgc?x%0AFORGED=1", "unsupported or malformed query parameter"),
+    ("jdbc:mysql://db:3306/acgc?x%0AFORGED%3Ddemo-secret=1", "unsupported or malformed query parameter"),
     ("jdbc:mysql://db:3306/acgc?demo-secret.\u017f=1", "non-ASCII"),
     ("jdbc:mysql://svc:demo-secret%40db:3306/acgc", "invalid host"),
     ("jdbc:mysql://demo-secret%2Edb:3306/acgc", "invalid host"),
@@ -527,12 +540,28 @@ SECRET_INPUTS_R3 = [
     ("jdbc:mysql://db:3306/acgc?sslMode=DI\u017fABLED", "non-ASCII"),
     ("jdbc:mysql://db:3306/acgc?sslMode=DI%C5%BFABLED&x=demo-secret", "non-ASCII"),
     ("jdbc:mysql://db:3306/acgc?useSSL=fal%C5%BFe", "non-ASCII"),
-    ("jdbc:mysql://db:3306/acgc?useUnicode=fal%C5%BFe", "unexpected shape"),
-    ("jdbc:mysql://db:3306/acgc?sslMode=REQUIRED&sslMode=demo-secret%0A", "more than once"),
+    ("jdbc:mysql://db:3306/acgc?useUnicode=fal%C5%BFe", "non-ASCII"),
+    ("jdbc:mysql://db:3306/acgc?sslMode=REQUIRED&sslMode=demo-secret%0A", "control characters"),
 ]
 
+# Round-4 review inputs: punctuation in unrecognised names (echoed before),
+# and an invalid IPv6 literal whose AddressValueError was left in __context__.
+SECRET_INPUTS_R4 = [
+    ("jdbc:mysql://db:3306/acgc?demo-secret=x", "unsupported or malformed query parameter"),
+    ("jdbc:mysql://db:3306/acgc?sslMode=REQUIRED&demo-secret=x", "unsupported or malformed"),
+    ("jdbc:mysql://db:3306/acgc?demo-secret.a.b=1", "unsupported or malformed query parameter"),
+    ("jdbc:mysql://db:3306/acgc?x_y.demo-secret=1", "unsupported or malformed query parameter"),
+    ("jdbc:mysql://db:3306/acgc?demo-secret=x&demo-secret=y", "unsupported or malformed"),
+    ("jdbc:mysql://db:3306/acgc?sslDemo-secret=1", "unsupported or malformed query parameter"),
+    ("jdbc:mysql://[aabbccddeeff::1]:3306/acgc", "invalid bracketed IPv6 host"),
+    ("jdbc:mysql://[aabbccddeeff::1]:3306/acgc?sslMode=VERIFY_IDENTITY", "invalid bracketed IPv6"),
+    ("jdbc:mysql://db:3306/acgc?sslMode=DI%C5%BFABLED", "non-ASCII"),
+]
 
-@pytest.mark.parametrize("db_url,match", SECRET_INPUTS + SECRET_INPUTS_R3)
+ALL_SECRET_INPUTS = SECRET_INPUTS + SECRET_INPUTS_R3 + SECRET_INPUTS_R4
+
+
+@pytest.mark.parametrize("db_url,match", ALL_SECRET_INPUTS)
 def test_errors_and_logs_never_contain_url_values_or_userinfo(monkeypatch, caplog, db_url, match):
     _configure(monkeypatch, db_url=db_url)
     with caplog.at_level(logging.DEBUG):
@@ -628,9 +657,14 @@ def test_bad_host_or_port_fails(db_url, match):
 
 
 def _texts_of(exc: BaseException) -> list:
+    """The full traceback text plus str/repr of every exception in the chain
+    (both __cause__ and __context__, recursively)."""
     import traceback
 
-    return ["".join(traceback.format_exception(exc)), str(exc), repr(exc)]
+    texts = ["".join(traceback.format_exception(exc))]
+    for link in _exception_chain(exc):
+        texts += [str(link), repr(link)]
+    return texts
 
 
 def _check_diagnostics(texts, records=()):
@@ -658,7 +692,7 @@ def _sync_entry_points():
     }
 
 
-@pytest.mark.parametrize("db_url,match", SECRET_INPUTS + SECRET_INPUTS_R3)
+@pytest.mark.parametrize("db_url,match", ALL_SECRET_INPUTS)
 async def test_secret_inputs_never_leak_from_any_entry_point(
     monkeypatch, caplog, capsys, default_ca, db_url, match,
 ):
@@ -682,6 +716,7 @@ async def test_secret_inputs_never_leak_from_any_entry_point(
                 result = entry(db_url)
             except MySQLURLError as exc:
                 assert "\n" not in str(exc), name
+                assert _exception_chain(exc) == [exc], name  # nothing chained
                 _check_diagnostics(_texts_of(exc))
             else:
                 # Only the parse-only entry point may accept a URL whose
@@ -694,6 +729,7 @@ async def test_secret_inputs_never_leak_from_any_entry_point(
             resolve_mysql_tls.cache_clear()
             with pytest.raises(MySQLURLError, match=match) as excinfo:
                 await create()
+            assert _exception_chain(excinfo.value) == [excinfo.value]
             _check_diagnostics(_texts_of(excinfo.value))
 
         resolve_mysql_tls.cache_clear()
@@ -713,7 +749,10 @@ async def test_secret_inputs_never_leak_from_any_entry_point(
 def test_percent_encoded_names_are_never_decoded_into_credentials(db_url):
     with pytest.raises(MySQLURLError) as excinfo:
         parse_jdbc_mysql_url(db_url)
-    assert str(excinfo.value) == "DB_URL has a malformed query parameter name"
+    assert str(excinfo.value).startswith(
+        "DB_URL contains an unsupported or malformed query parameter."
+    )
+    assert "password" not in str(excinfo.value).split(".")[0]
 
 
 def test_parsed_url_repr_and_str_redact_values():
@@ -773,3 +812,84 @@ def test_strict_authority_and_database_rejections(db_url):
         parse_jdbc_mysql_url(db_url)
     message = str(excinfo.value)
     assert db_url not in message and "\n" not in message
+
+
+# --- round 4: only recognised names are ever echoed; nothing chained ------------
+
+
+@pytest.mark.parametrize("name", [
+    "a.b", "x_y", "demo-secret", "zeroDateTimeBehavior", "rewriteBatchedStatements",
+    "sslCa", "trustStore", "Ab1", "a" * 64,
+])
+def test_unrecognised_names_are_rejected_without_echo(monkeypatch, caplog, name):
+    url = f"{BASE}?sslMode=VERIFY_IDENTITY&{name}=1"
+    _configure(monkeypatch, db_url=url)
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(MySQLURLError, match="unsupported or malformed query parameter") as excinfo:
+            _mysql_connection_kwargs()
+    texts = _texts_of(excinfo.value) + [caplog.text]
+    for text in texts:
+        assert name not in text and name.lower() not in text, text
+    assert _exception_chain(excinfo.value) == [excinfo.value]
+
+
+def test_known_names_are_the_only_ones_echoed():
+    from src.mysql_tls import KNOWN_DB_URL_PARAMS
+
+    assert KNOWN_DB_URL_PARAMS == {
+        "sslmode", "usessl", "requiressl", "verifyservercertificate",
+        "allowpublickeyretrieval", "user", "password", "password1", "password2",
+        "password3", "characterencoding", "useunicode", "servertimezone",
+        "connecttimeout", "autoreconnect",
+    }
+    assert all(name.isalnum() and name.isascii() for name in KNOWN_DB_URL_PARAMS)
+
+
+def test_db_url_tls_request_direct_callers_never_see_unknown_names_echoed():
+    with pytest.raises(MySQLURLError) as excinfo:
+        db_url_tls_request((("demo-secret", "x"), ("demo-secret", "y")))
+    assert "demo-secret" not in str(excinfo.value)
+    assert "more than once" not in str(excinfo.value)
+
+
+def test_hand_built_parsed_url_repr_hides_unrecognised_names():
+    from src.mysql_tls import JdbcMySQLUrl
+
+    parsed = JdbcMySQLUrl(
+        host="db", port=3306, database="acgc",
+        params=(("sslmode", "demo-secret"), ("demo-secret", "another-secret")),
+    )
+    for text in (repr(parsed), str(parsed)):
+        _check_diagnostics([text])
+        assert "sslmode" in text and "1 unrecognised" in text
+
+
+def test_invalid_ipv6_leaves_no_exception_context():
+    with pytest.raises(MySQLURLError, match="invalid bracketed IPv6 host") as excinfo:
+        parse_jdbc_mysql_url("jdbc:mysql://[aabbccddeeff::1]:3306/acgc")
+    assert excinfo.value.__cause__ is None and excinfo.value.__context__ is None
+    assert not excinfo.value.__suppress_context__  # not hidden: absent
+
+
+@pytest.mark.parametrize("value", ["DI%C5%BFABLED", "x%0Ay", "a%00b", "caf%C3%A9"])
+def test_parse_rejects_non_ascii_or_control_decoded_values(value):
+    with pytest.raises(MySQLURLError, match="non-ASCII or control characters"):
+        parse_jdbc_mysql_url(f"{BASE}?serverTimezone={value}")
+
+
+def test_mysql_tls_raises_are_never_inside_except_blocks():
+    """Static audit: every MySQLURLError is raised outside an except handler,
+    so no caught exception (which could quote the URL) is chained to it."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(mysql_tls))
+    offenders = []
+    for handler in ast.walk(tree):
+        if isinstance(handler, ast.ExceptHandler):
+            for node in ast.walk(handler):
+                if isinstance(node, ast.Raise) and node.exc is not None:
+                    source = ast.unparse(node.exc)
+                    if "_url_error" in source or "MySQLURLError" in source:
+                        offenders.append(source)
+    assert offenders == []

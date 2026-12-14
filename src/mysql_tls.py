@@ -158,10 +158,18 @@ def _is_security_param(key: str) -> bool:
     )
 
 
+# Every parameter name ACGC recognises (lower-cased). Only these may ever appear
+# in a message, log line or repr: any other name could be (part of) a secret,
+# e.g. "?demo-secret=x", so it is rejected with fixed text that repeats nothing.
+KNOWN_DB_URL_PARAMS = frozenset(
+    _TLS_PARAMS | {_PUBLIC_KEY_RETRIEVAL} | _CREDENTIAL_PARAMS | set(IGNORED_DB_URL_PARAMS)
+)
+
 # Strict, ASCII-only syntax for everything taken from DB_URL. Anything else is
 # rejected with a fixed message that echoes nothing (DB_URL may embed secrets,
-# and a decoded key could carry a newline into the logs).
-_PARAM_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", re.ASCII)
+# and a decoded key could carry a newline into the logs). Names are ASCII
+# letters/digits only, never percent-decoded.
+_PARAM_NAME = re.compile(r"[A-Za-z][A-Za-z0-9]{0,63}", re.ASCII)
 _DNS_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _HOSTNAME = re.compile(rf"{_DNS_LABEL}(?:\.{_DNS_LABEL})*\.?", re.ASCII)
 _IPV6_CHARS = re.compile(r"[0-9A-Fa-f:.]{2,45}", re.ASCII)
@@ -187,7 +195,11 @@ class JdbcMySQLUrl:
 
     def __repr__(self) -> str:
         # Values are redacted: they may be secrets (e.g. a stray password=).
-        names = ", ".join(key for key, _ in self.params)
+        # Only recognised names are shown; parse_jdbc_mysql_url never builds
+        # one with other names, but a hand-built instance must not leak either.
+        known = [key for key, _ in self.params if key in KNOWN_DB_URL_PARAMS]
+        other = len(self.params) - len(known)
+        names = ", ".join(known + ([f"{other} unrecognised"] if other else []))
         return (
             f"JdbcMySQLUrl(host={self.host!r}, port={self.port}, "
             f"database={self.database!r}, params=[{names}] (values redacted))"
@@ -197,10 +209,31 @@ class JdbcMySQLUrl:
 
 
 def _url_error(problem: str) -> MySQLURLError:
-    # Never include the URL, a parameter value or userinfo: DB_URL may embed
-    # credentials, and these messages end up in logs. Only fixed text and
-    # syntax-checked parameter names may be interpolated.
+    # Never include the URL, a parameter value, userinfo or an unrecognised
+    # parameter name: DB_URL may embed credentials, and these messages end up
+    # in logs. Only fixed text and names from KNOWN_DB_URL_PARAMS may be
+    # interpolated. Never raise one inside an ``except`` block either: the
+    # caught exception (which may quote the input) would ride along as
+    # __context__.
     return MySQLURLError(f"DB_URL {problem}")
+
+
+def _unsupported_params_error(names) -> MySQLURLError:
+    """Fixed text for unrecognised/malformed names; ``names`` are not echoed."""
+    security = any(_PARAM_NAME.fullmatch(name) and _is_security_param(name.lower())
+                   for name in names)
+    hint = (
+        " (it looks like a TLS/certificate option ACGC does not support: TLS is set "
+        "with sslMode, and a custom CA bundle with MYSQL_SSL_CA; security-relevant "
+        "options are never ignored)"
+        if security else ""
+    )
+    return _url_error(
+        f"contains an unsupported or malformed query parameter{hint}. Supported: "
+        "sslMode, useSSL, requireSSL, verifyServerCertificate=true, "
+        "allowPublicKeyRetrieval (with TLS on); ignored: "
+        f"{', '.join(sorted(IGNORED_DB_URL_PARAMS))}"
+    )
 
 
 def _parse_host(host: str) -> str:
@@ -208,10 +241,14 @@ def _parse_host(host: str) -> str:
         # Hex digits, ':' and '.' only: IPv6Address would accept a "%scope".
         if not _IPV6_CHARS.fullmatch(host[1:-1]):
             raise _url_error("has an invalid bracketed IPv6 host")
+        address = None
         try:
-            return str(ipaddress.IPv6Address(host[1:-1]))
+            address = ipaddress.IPv6Address(host[1:-1])
         except ValueError:
-            raise _url_error("has an invalid bracketed IPv6 host") from None
+            pass  # raised below, outside the handler, so nothing is chained
+        if address is None:
+            raise _url_error("has an invalid bracketed IPv6 host")
+        return str(address)
     if not host:
         raise _url_error("is missing a host: expected jdbc:mysql://host:port")
     if len(host) > 253 or not _HOSTNAME.fullmatch(host):
@@ -231,8 +268,11 @@ def parse_jdbc_mysql_url(url: str) -> JdbcMySQLUrl:
     in the query; several hosts; a host that isn't a DNS name, IPv4 address or
     bracketed IPv6 address; a bad port or database name; query segments that
     are not ``name=value``; and parameter names that are percent-encoded or
-    not ``[A-Za-z][A-Za-z0-9_.-]*``. A bracketed IPv6 literal is unbracketed.
-    Which params are acceptable is ``db_url_tls_request``'s job.
+    not ``[A-Za-z][A-Za-z0-9]*``, or that ACGC doesn't recognise
+    (``KNOWN_DB_URL_PARAMS``; such a name is never echoed); and decoded values
+    with non-ASCII or control characters. A bracketed IPv6 literal is
+    unbracketed. Whether recognised params are acceptable together is
+    ``db_url_tls_request``'s job.
     """
     if not url.startswith(_JDBC_PREFIX):
         raise _url_error("has an unsupported scheme. Expected a jdbc:mysql:// URL")
@@ -266,17 +306,25 @@ def parse_jdbc_mysql_url(url: str) -> JdbcMySQLUrl:
             "query must not contain ';' (separate parameters with '&')"
         )
     params = []
+    rejected = []
     for segment in query.split("&"):
         if not segment:
             continue
         key, eq, value = segment.partition("=")
         if not eq or not key:
             raise _url_error("has a query parameter that is not of the form name=value")
-        # Checked before the name is used or echoed anywhere. No
-        # percent-decoding of names: "password%3Dx" must not become a new name.
-        if not _PARAM_NAME.fullmatch(key):
-            raise _url_error("has a malformed query parameter name")
-        params.append((key.lower(), unquote(value)))
+        # Checked before the name is used anywhere, and never echoed unless it
+        # is a recognised name. No percent-decoding of names: "password%3Dx"
+        # must not become a new name.
+        if not _PARAM_NAME.fullmatch(key) or key.lower() not in KNOWN_DB_URL_PARAMS:
+            rejected.append(key)
+            continue
+        decoded = unquote(value)
+        if not decoded.isascii() or not decoded.isprintable():
+            raise _url_error("has a parameter value with non-ASCII or control characters")
+        params.append((key.lower(), decoded))
+    if rejected:
+        raise _unsupported_params_error(rejected)
     return JdbcMySQLUrl(host=host, port=int(port), database=database, params=tuple(params))
 
 
@@ -322,10 +370,16 @@ def db_url_tls_request(params: Tuple[Tuple[str, str], ...]) -> DbUrlTLSRequest:
     - user/password -> MySQLURLError (credentials don't belong in DB_URL).
     - The same parameter twice with different values -> MySQLURLError.
     - IGNORED_DB_URL_PARAMS with a value of the expected shape are logged and
-      ignored; any other parameter -> MySQLURLError naming the parameters.
+      ignored; any other parameter -> MySQLURLError with fixed text (an
+      unrecognised name is never echoed).
 
-    Error messages carry parameter names and fixed text only, never values.
+    Error messages carry recognised parameter names and fixed text only,
+    never values.
     """
+    unknown = [key for key, _ in params if key not in KNOWN_DB_URL_PARAMS]
+    if unknown:
+        # Direct callers may pass anything; never echo an unrecognised name.
+        raise _unsupported_params_error(unknown)
     seen: Dict[str, str] = {}
     for key, value in params:
         if key in seen and _ascii_lower(seen[key]) != _ascii_lower(value):
@@ -340,7 +394,6 @@ def db_url_tls_request(params: Tuple[Tuple[str, str], ...]) -> DbUrlTLSRequest:
         )
 
     opinions = []  # (enabled, parameter name, canonical reason)
-    unsupported = []
     ignored = []
     public_key_retrieval = False
     for key, value in seen.items():
@@ -375,22 +428,7 @@ def db_url_tls_request(params: Tuple[Tuple[str, str], ...]) -> DbUrlTLSRequest:
             if not IGNORED_DB_URL_PARAMS[key].fullmatch(value):
                 raise _url_error(f"parameter {key!r} has a value of an unexpected shape")
             ignored.append(key)
-        else:
-            unsupported.append(key)
 
-    if unsupported:
-        security = [name for name in unsupported if _is_security_param(name)]
-        hint = (
-            f" (security-relevant, not supported: {', '.join(security)}; TLS is set with "
-            "sslMode, and a custom CA bundle with MYSQL_SSL_CA)"
-            if security else ""
-        )
-        raise _url_error(
-            f"has unsupported connection parameter(s): {', '.join(unsupported)}{hint}. "
-            "Supported: sslMode, useSSL, requireSSL, verifyServerCertificate=true, "
-            "allowPublicKeyRetrieval (with TLS on); ignored: "
-            f"{', '.join(sorted(IGNORED_DB_URL_PARAMS))}"
-        )
     if ignored:
         logger.warning("Ignoring DB_URL connection parameter(s) with no effect in ACGC: %s",
                        ", ".join(ignored))

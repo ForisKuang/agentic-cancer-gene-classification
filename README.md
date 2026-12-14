@@ -1014,7 +1014,8 @@ How `DB_URL`'s query string is read (names and values are case-insensitive):
   over TLS it is harmless (PyMySQL sends the password inside the verified TLS
   channel and never fetches the server's RSA key); without TLS the key would
   be fetched unauthenticated, so it is refused.
-- Any other query parameter fails startup with an error naming it, so nothing
+- Any other query parameter fails startup with a fixed error (the unrecognised
+  name is not repeated, since it could be part of a secret), so nothing
   security-relevant (`ssl*`, `trust*`, `clientCertificate*`, `tls*`, ...) is
   silently dropped. Exception: these harmless Connector/J parameters are
   ignored with a warning, if their value has the expected shape (a boolean
@@ -1022,9 +1023,10 @@ How `DB_URL`'s query string is read (names and values are case-insensitive):
   token for `characterEncoding`/`serverTimezone`): `characterEncoding`,
   `useUnicode`, `serverTimezone`, `connectTimeout`, `autoReconnect`.
 - `DB_URL` errors and logs never include the URL, a parameter value or
-  credentials: only syntax-checked parameter names
-  (`[A-Za-z][A-Za-z0-9_.-]*`, never percent-decoded) and a fixed description.
-  Names and values match case-insensitively over ASCII only.
+  credentials, and name only parameters ACGC recognises (those listed above);
+  names must be ASCII letters/digits and are never percent-decoded. Names and
+  values match case-insensitively over ASCII only; decoded values with
+  non-ASCII or control characters fail startup.
 - A bracketed IPv6 host (`jdbc:mysql://[::1]:3306`) is unbracketed.
 - If TLS is requested but the CA bundle can't be loaded (e.g. the baked bundle
   is missing outside the image), startup fails naming the path.
