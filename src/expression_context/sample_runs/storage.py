@@ -13,6 +13,7 @@ root and are re-checked against it on every read.
 
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import os
@@ -78,12 +79,21 @@ class SampleStorage:
         return f"{run_id}/{original_name}", f"{run_id}/{NORMALIZED_NAME}", sha256_hex(normalized_gz)
 
     def delete(self, run_id: str) -> None:
-        """Remove a run's directory. Already gone is success; any other
-        failure raises (``OSError``) so the caller can keep the run for retry."""
-        try:
-            shutil.rmtree(self._run_dir(run_id))
-        except FileNotFoundError:
-            return
+        """Remove a run's directory, idempotently: anything already gone —
+        the directory or any entry in it, e.g. removed by a concurrent
+        remover — counts as removed. Returns only once the directory is
+        confirmed absent; any other failure raises ``OSError`` so the caller
+        keeps the run for retry."""
+        run_dir = self._run_dir(run_id)
+
+        def onexc(function, path, exc: BaseException) -> None:
+            if isinstance(exc, FileNotFoundError):
+                return
+            raise exc
+
+        shutil.rmtree(run_dir, onexc=onexc)
+        if os.path.lexists(run_dir):
+            raise OSError(errno.ENOTEMPTY, "run directory still present after removal")
 
     def exists(self, run_id: str) -> bool:
-        return self._run_dir(run_id).exists()
+        return os.path.lexists(self._run_dir(run_id))

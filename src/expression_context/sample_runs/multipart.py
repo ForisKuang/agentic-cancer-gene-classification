@@ -74,8 +74,10 @@ def parse_multipart(body: bytes, content_type: str) -> Dict[str, FormPart]:
     parts: Dict[str, FormPart] = {}
     position = start + len(delimiter)
     while True:
-        if body[position:position + 2] == b"--":
+        if _closes(body, position):
             break  # closing delimiter
+        # Transport padding (RFC 2046) between a boundary and its CRLF.
+        position = _skip_padding(body, position)
         if body[position:position + 2] != b"\r\n":
             raise MultipartError("malformed multipart body.")
         position += 2
@@ -102,17 +104,31 @@ def parse_multipart(body: bytes, content_type: str) -> Dict[str, FormPart]:
                 content_type=headers.get("content-type"),
             )
         position = end + 2 + len(delimiter)
-        # Transport padding (RFC 2046) between the boundary and its CRLF.
-        while body[position:position + 1] in (b" ", b"\t"):
-            position += 1
     return parts
+
+
+def _skip_padding(body: bytes, position: int) -> int:
+    while body[position:position + 1] in (b" ", b"\t"):
+        position += 1
+    return position
+
+
+def _line_ends(body: bytes, position: int) -> bool:
+    """Optional transport padding, then CRLF or the end of the body."""
+    position = _skip_padding(body, position)
+    return position == len(body) or body[position:position + 2] == b"\r\n"
+
+
+def _closes(body: bytes, after_boundary: int) -> bool:
+    """A close delimiter: ``--`` then padding, then CRLF or end of body."""
+    return body[after_boundary:after_boundary + 2] == b"--" and _line_ends(body, after_boundary + 2)
 
 
 def _delimiter_line(body: bytes, delimiter: bytes, position: int) -> int:
     """Index of the next *complete* delimiter line at or after ``position``:
-    CRLF + ``--boundary``, optional spaces/tabs, then CRLF (next part) or
-    ``--`` (close). Boundary-like bytes inside a part's content that do not
-    form such a line are content."""
+    CRLF + ``--boundary``, then either padding + CRLF (next part) or ``--`` +
+    padding + CRLF/end of body (close). Anything else — ``--boundaryX``,
+    ``--boundary--suffix`` — is part of the content, byte for byte."""
     marker = b"\r\n" + delimiter
     search = position
     while True:
@@ -120,11 +136,9 @@ def _delimiter_line(body: bytes, delimiter: bytes, position: int) -> int:
         if end < 0:
             raise MultipartError("multipart body is truncated.")
         after = end + len(marker)
-        if body[after:after + 2] == b"--":
+        if _closes(body, after):
             return end
-        cursor = after
-        while body[cursor:cursor + 1] in (b" ", b"\t"):
-            cursor += 1
+        cursor = _skip_padding(body, after)
         if body[cursor:cursor + 2] == b"\r\n":
             return end
         search = end + 1

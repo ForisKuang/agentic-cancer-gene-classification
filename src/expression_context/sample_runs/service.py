@@ -6,7 +6,7 @@ import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, List, Optional, Protocol
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol, Tuple
 
 from src.expression_context.sample_runs.cancer_types import cancer_type_names, resolve_cancer_type
 from src.expression_context.sample_runs.gene_map import GeneMapper
@@ -26,12 +26,13 @@ from src.expression_context.sample_runs.parser import (
     split_filename,
 )
 from src.expression_context.sample_runs.storage import SampleStorage, sha256_hex
-from src.expression_context.sample_runs.store import SampleRunStore
+from src.expression_context.sample_runs.store import COLUMN_LIMITS, PageKey, SampleRunStore
 
 logger = logging.getLogger(__name__)
 
 SAMPLES_PREFIX = "/v1/expression-context/samples"
 PURGE_INTERVAL_SECONDS = 3600.0
+PURGE_PAGE_SIZE = 500
 MAX_ASSAY_CHARS = 128
 MAX_NOTES_CHARS = 2000
 
@@ -41,7 +42,7 @@ class InvalidUpload(ValueError):
 
 
 class SampleDeleteFailed(RuntimeError):
-    """A run's files could not be removed; the run is kept as ``deleting``."""
+    """A run's files could not be removed; the run stays pending deletion."""
 
 
 class GeneMapSource(Protocol):
@@ -119,6 +120,7 @@ class SampleRunService:
         analysis_hook: Callable[[str], Awaitable[None]] = enqueue_analysis,
         clock: Callable[[], datetime] = _now,
         purge_interval_seconds: float = PURGE_INTERVAL_SECONDS,
+        purge_page_size: int = PURGE_PAGE_SIZE,
     ) -> None:
         self.store = store
         self.storage = storage
@@ -133,6 +135,11 @@ class SampleRunService:
         self.analysis_hook = analysis_hook
         self.clock = clock
         self.purge_interval_seconds = purge_interval_seconds
+        self.purge_page_size = purge_page_size
+        # One remover per run in this process (DELETE and the purge can race);
+        # across processes, the row is only deleted once the files are
+        # confirmed gone, whichever remover gets there.
+        self._delete_locks: Dict[str, Tuple[asyncio.Lock, int]] = {}
         self._mapper: Optional[GeneMapper] = None
         self._mapper_tag: Optional[str] = None
         self._purge_task: Optional[asyncio.Task] = None
@@ -140,7 +147,7 @@ class SampleRunService:
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
         self.storage.ensure_root()
-        # Hourly: retries runs stuck in 'deleting' and, with a retention set,
+        # Hourly: retries runs pending deletion and, with a retention set,
         # purges expired runs.
         if self._purge_task is None:
             self._purge_task = asyncio.get_running_loop().create_task(self._purge_forever())
@@ -228,6 +235,11 @@ class SampleRunService:
             **kwargs,
         )
         report = parsed.report
+        _check_column_limits(
+            sample_id=sample_id, cancer_type_raw=cancer_raw, cancer_type_resolved=resolved,
+            assay=assay, notes=notes, gene_id_type=report.gene_id_type or "symbol",
+            value_column=report.value_column or "",
+        )
         run_id = uuid.uuid4().hex
         now = self.clock()
         original_suffix = base_suffix + (".gz" if gz else "")
@@ -276,62 +288,93 @@ class SampleRunService:
         return record
 
     # ------------------------------------------------------------- reading
-    async def get(self, run_id: str) -> Optional[SampleRunRecord]:
-        return await self.store.get(run_id)
+    async def get(self, run_id: str, *, include_pending: bool = False) -> Optional[SampleRunRecord]:
+        """The run; runs pending deletion only with ``include_pending``."""
+        record = await self.store.get(run_id)
+        if record is None or (record.pending_deletion and not include_pending):
+            return None
+        return record
 
     async def list(self, owner: Optional[str], limit: int) -> List[SampleRunRecord]:
         return await self.store.list(owner, limit=limit)
 
     async def delete(self, run_id: str) -> bool:
-        """Files first, then the row. The run is marked ``deleting`` before
-        its files are touched; if removing them fails the row is kept in that
-        state (retried by a later DELETE or the hourly purge) and
-        ``SampleDeleteFailed`` is raised. Files already gone count as removed.
-        Logs name the run id only, never the sample id."""
-        record = await self.store.get(run_id)
-        if record is None:
-            return False
-        if record.status != "deleting":
-            await self.store.set_status(run_id, "deleting", self.clock())
+        """Mark the run pending deletion, remove its files, and delete the row
+        only once its directory is confirmed absent. If the files can't be
+        removed the row stays pending (hidden, retried by a later DELETE or
+        the hourly purge) and ``SampleDeleteFailed`` is raised. Files already
+        gone count as removed. Logs name the run id only, never the sample id."""
+        lock, users = self._delete_locks.get(run_id, (asyncio.Lock(), 0))
+        self._delete_locks[run_id] = (lock, users + 1)
         try:
-            await asyncio.to_thread(self.storage.delete, run_id)
-        except OSError as exc:
-            logger.error(
-                "Could not remove files of sample run %s (%s: %s); kept as 'deleting' for retry",
-                run_id, type(exc).__name__, getattr(exc, "strerror", None) or "error",
-            )
-            raise SampleDeleteFailed(run_id) from exc
-        return await self.store.delete(run_id)
+            async with lock:
+                record = await self.store.get(run_id)
+                if record is None:
+                    return False
+                if not record.pending_deletion:
+                    await self.store.mark_deletion(run_id, self.clock())
+                try:
+                    await asyncio.to_thread(self.storage.delete, run_id)
+                    still_there = await asyncio.to_thread(self.storage.exists, run_id)
+                except OSError as exc:
+                    logger.error(
+                        "Could not remove files of sample run %s (%s: %s); kept pending deletion",
+                        run_id, type(exc).__name__, getattr(exc, "strerror", None) or "error",
+                    )
+                    raise SampleDeleteFailed(run_id) from exc
+                if still_there:
+                    logger.error(
+                        "Files of sample run %s are still present after removal; kept pending "
+                        "deletion", run_id,
+                    )
+                    raise SampleDeleteFailed(run_id)
+                return await self.store.delete(run_id)
+        finally:
+            lock, users = self._delete_locks[run_id]
+            if users <= 1:
+                del self._delete_locks[run_id]
+            else:
+                self._delete_locks[run_id] = (lock, users - 1)
 
     # ----------------------------------------------------------- retention
     async def purge_expired(self, now: Optional[datetime] = None) -> int:
-        """Retry runs left ``deleting`` and, with a retention set, delete runs
-        (files, then rows) older than it; 0 days keeps everything. A run whose
-        files can't be removed stays and is retried on the next pass."""
+        """Retry every run pending deletion and, with a retention set, delete
+        runs (files, then rows) older than it; 0 days keeps everything. Both
+        are paged by (created_at, id), so runs that keep failing never starve
+        the rest; a run whose files can't be removed is retried next pass."""
         removed = 0
-        failed: set[str] = set()
+        failed = 0
 
-        async def attempt(run_ids: List[str]) -> None:
-            nonlocal removed
-            for run_id in run_ids:
-                try:
-                    if await self.delete(run_id):
-                        removed += 1
-                except SampleDeleteFailed:
-                    failed.add(run_id)
+        async def sweep(list_page) -> None:
+            nonlocal removed, failed
+            after: Optional[PageKey] = None
+            while True:
+                page = await list_page(after)
+                if not page:
+                    return
+                for _, run_id in page:
+                    try:
+                        if await self.delete(run_id):
+                            removed += 1
+                    except SampleDeleteFailed:
+                        failed += 1
+                after = page[-1]
 
-        await attempt(await self.store.list_with_status("deleting", limit=500))
+        size = self.purge_page_size
+        await sweep(lambda after: self.store.list_pending_deletion(limit=size, after=after))
         if self.retention_days > 0:
             cutoff = (now or self.clock()) - timedelta(days=self.retention_days)
-            while True:
-                batch = await self.store.list_created_before(cutoff, limit=500 + len(failed))
-                todo = [run_id for run_id in batch if run_id not in failed]
-                if not todo:
-                    break
-                await attempt(todo)
+            await sweep(lambda after: self.store.list_created_before(cutoff, limit=size, after=after))
         if failed:
-            logger.error("Sample purge: %d run(s) could not be removed; will retry", len(failed))
+            logger.error("Sample purge: %d run(s) could not be removed; will retry", failed)
         return removed
+
+
+def _check_column_limits(**values: Optional[str]) -> None:
+    """Refuse values the table can't hold, before any file is written."""
+    for column, value in values.items():
+        if value is not None and len(value) > COLUMN_LIMITS[column]:
+            raise InvalidUpload(f"{column} is longer than {COLUMN_LIMITS[column]} characters.")
 
 
 def _safe_filename(filename: str) -> str:

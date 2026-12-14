@@ -440,12 +440,27 @@ async def _round_trip(store):
     assert await store.set_status(first.run_id, "analyzing", later)
     got = await store.get(first.run_id)
     assert (got.status, got.updated_at) == ("analyzing", later)
-    assert await store.list_created_before(first.created_at + timedelta(seconds=30)) == [first.run_id]
-    assert await store.list_with_status("analyzing") == [first.run_id]
-    assert await store.list_with_status("deleting") == []
+    assert await store.list_created_before(first.created_at + timedelta(seconds=30)) == [
+        (first.created_at, first.run_id)
+    ]
+    # Pending deletion: a marker beside the status, hidden from list, paged.
+    assert await store.list_pending_deletion() == []
+    marked_at = later + timedelta(minutes=5)
+    assert await store.mark_deletion(second.run_id, marked_at)
+    assert await store.mark_deletion(second.run_id, marked_at + timedelta(hours=1))  # keeps first
+    pending = await store.get(second.run_id)
+    assert pending.deletion_requested_at == marked_at and pending.status == "uploaded"
+    assert [r.run_id for r in await store.list(None)] == [first.run_id]
+    assert await store.list_pending_deletion() == [(second.created_at, second.run_id)]
+    assert await store.list_pending_deletion(after=(second.created_at, second.run_id)) == []
+    assert await store.list_created_before(second.created_at + timedelta(days=1)) == [
+        (first.created_at, first.run_id)
+    ]
+    assert await store.mark_deletion("c" * 32, marked_at) is False
     assert await store.delete(first.run_id) is True
     assert await store.delete(first.run_id) is False
-    assert [r.run_id for r in await store.list(None)] == [second.run_id]
+    assert await store.list(None) == []  # second is pending deletion
+    assert await store.delete(second.run_id) is True
 
 
 async def test_in_memory_store_round_trip():
@@ -526,7 +541,7 @@ def test_unmapped_upload_rejected_before_anything_is_stored(harness, client):
     response = upload(client, data=("\n".join(lines) + "\n").encode())
     assert response.status_code == 422
     report = response.json()["detail"]["report"]
-    assert report["n_mapped"] == 0 and "map to an HGNC symbol" in report["errors"][0]
+    assert report["n_mapped"] == 0 and "distinct HGNC symbols" in report["errors"][0]
     assert harness.store.runs == {} and not any(harness.dir.iterdir())
 
 
@@ -603,11 +618,13 @@ def test_delete_with_filesystem_failure_keeps_retryable_record(harness, client, 
     with caplog.at_level("ERROR"):
         response = client.delete(f"{URL}/{run_id}", headers=SAME_ORIGIN)
     assert response.status_code == 503 and calls == [run_id]
-    assert harness.store.runs[run_id].status == "deleting"
+    stored = harness.store.runs[run_id]
+    assert stored.pending_deletion and stored.status == "uploaded"  # status untouched
     assert (harness.dir / run_id / "normalized.tsv.gz").exists()
     assert run_id in caplog.text and "PermissionError" in caplog.text
     assert "P-0095866-T05-TG1" not in caplog.text  # never the sample id
-    assert client.get(f"{URL}/{run_id}").json()["status"] == "deleting"
+    assert client.get(f"{URL}/{run_id}").status_code == 404  # hidden while pending
+    assert client.get(URL).json()["runs"] == []
     assert client.get(f"{URL}/{run_id}/normalized.tsv.gz").status_code == 404
 
     monkeypatch.setattr(harness.service.storage, "delete", original_delete)
@@ -637,12 +654,12 @@ async def test_purge_with_filesystem_failure_retries_next_pass(tmp_path, monkeyp
     with caplog.at_level("ERROR"):
         assert await service.purge_expired() == 0
     assert calls == [old.run_id]  # tried once per pass, not looped on
-    assert store.runs[old.run_id].status == "deleting"
+    assert store.runs[old.run_id].pending_deletion
     assert (tmp_path / old.run_id).exists()
     assert "SECRET-SAMPLE" not in caplog.text and "could not be removed" in caplog.text
 
     monkeypatch.setattr(service.storage, "delete", original_delete)
-    # Retried even with retention switched off: 'deleting' runs always are.
+    # Retried even with retention switched off: pending deletions always are.
     service.retention_days = 0
     assert await service.purge_expired() == 1
     assert store.runs == {} and not (tmp_path / old.run_id).exists()
@@ -713,3 +730,257 @@ def test_download_filename_uses_run_id_and_responses_are_no_store(harness, clien
     disposition = download.headers["content-disposition"]
     assert disposition == f'attachment; filename="sample-run-{run_id}.normalized.tsv.gz"'
     assert "P-0095866" not in disposition
+
+
+# ================================================= review round 2 fixes
+
+
+def test_false_closing_delimiter_inside_final_part_is_preserved(harness, client):
+    """``\\r\\n--<boundary>--suffix`` inside the file is content, not the end
+    of the body: the stored original and its SHA-256 cover every byte."""
+    import hashlib
+
+    from src.expression_context.sample_runs.multipart import parse_multipart
+
+    # The fake close delimiter starts a row whose identifier is invalid (it is
+    # skipped with a warning), so the file itself is acceptable.
+    content = sample_bytes() + b"\r\n--XyZbound--x\t5\nGENE1\t1\n"
+    body = (b'--XyZbound\r\nContent-Disposition: form-data; name="sample_id"\r\n\r\nP-1\r\n'
+            b'--XyZbound\r\nContent-Disposition: form-data; name="cancer_type"\r\n\r\nBRCA\r\n'
+            b'--XyZbound\r\nContent-Disposition: form-data; name="file"; filename="s.tsv"\r\n\r\n'
+            + content + b"\r\n--XyZbound-- \r\nepilogue ignored")
+    content_type = "multipart/form-data; boundary=XyZbound"
+    assert parse_multipart(body, content_type)["file"].content == content
+    # Close delimiter at the very end of the body (padding, no CRLF): fine too.
+    at_end = body[: body.rindex(b" \r\nepilogue")] + b"  "
+    assert parse_multipart(at_end, content_type)["file"].content == content
+    # '--boundary--' followed by other text never closes, even as the last line.
+    tricky = content + b"\r\n--XyZbound--\ttail"
+    assert parse_multipart(body.replace(content, tricky), content_type)["file"].content == tricky
+
+    response = client.post(URL, content=body, headers={**SAME_ORIGIN, "Content-Type": content_type})
+    assert response.status_code == 201, response.text
+    created = response.json()
+    assert created["report"]["n_rows"] == N + 2  # the rows after the fake delimiter were read
+    assert {"invalid_gene_ids", "duplicate_genes"} <= {w["code"] for w in created["warnings"]}
+    run = harness.store.runs[created["run_id"]]
+    assert (harness.dir / run.original_path).read_bytes() == content
+    assert run.sha256 == hashlib.sha256(content).hexdigest() and run.size_bytes == len(content)
+
+
+def test_overlong_value_label_rejected_before_files(harness, client):
+    label = "TPM_" + "x" * 300
+    data = ("gene\t" + label + "\n" + "\n".join(f"GENE{i}\t{TPM}" for i in range(N)) + "\n").encode()
+    response = upload(client, data=data)
+    assert response.status_code == 422
+    assert response.headers["cache-control"] == "no-store"
+    assert "longer than 255" in response.json()["detail"]["message"]
+    assert harness.store.runs == {} and not any(harness.dir.iterdir())
+
+
+async def test_service_rejects_values_the_table_cannot_hold(tmp_path, monkeypatch):
+    from src.expression_context.sample_runs import service as service_module
+    from src.expression_context.sample_runs.service import InvalidUpload
+
+    real = service_module.parse_expression_file
+
+    def long_label(*args, **kwargs):
+        parsed = real(*args, **kwargs)
+        parsed.report.value_column = "v" * 256
+        return parsed
+
+    monkeypatch.setattr(service_module, "parse_expression_file", long_label)
+    service = SampleRunService(store=InMemorySampleRunStore(), storage=SampleStorage(tmp_path),
+                               min_genes=1, min_mapped_genes=1)
+    with pytest.raises(InvalidUpload, match="value_column is longer than 255"):
+        await service.upload(owner="a@x.org", data=sample_bytes(n=5), filename="a.tsv",
+                             sample_id="S", cancer_type="BRCA")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["validation", "multipart", "too_large"])
+def test_upload_errors_are_no_store(client, kind):
+    if kind == "validation":
+        response = upload(client, data=sample_bytes(n=10))
+    elif kind == "multipart":
+        response = client.post(URL, json={"x": 1}, headers=SAME_ORIGIN)
+    else:
+        response = upload(client, data=b"x" * (51 * 1024 * 1024))
+    assert response.status_code in (413, 422)
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_download_of_vanished_file_is_404(harness, client):
+    run_id = upload(client).json()["run_id"]
+    (harness.dir / run_id / "normalized.tsv.gz").unlink()
+    assert client.get(f"{URL}/{run_id}/normalized.tsv.gz").status_code == 404
+    run_id = upload(client).json()["run_id"]
+    download = client.get(f"{URL}/{run_id}/normalized.tsv.gz")
+    path = harness.dir / run_id / "normalized.tsv.gz"
+    assert download.content == path.read_bytes()
+    assert download.headers["content-length"] == str(path.stat().st_size)
+
+
+def test_pending_deletion_is_not_a_status():
+    from fastapi.openapi.utils import get_openapi
+
+    from src.expression_context.sample_runs.models import SAMPLE_RUN_STATUSES
+    from src.expression_context.sample_runs.router import router
+
+    assert SAMPLE_RUN_STATUSES == ("uploaded", "analyzing", "done", "failed")
+    schema = get_openapi(title="t", version="0", routes=router.routes)
+    enums = [
+        prop["enum"] for model in schema["components"]["schemas"].values()
+        for name, prop in model.get("properties", {}).items() if name == "status" and "enum" in prop
+    ]
+    assert enums and all(enum == list(SAMPLE_RUN_STATUSES) for enum in enums)
+
+
+# ------------------------------------------ concurrent removal / pagination
+
+
+def _service(tmp_path, store=None, **kw):
+    return SampleRunService(store=store or InMemorySampleRunStore(), storage=SampleStorage(tmp_path),
+                            min_genes=1, min_mapped_genes=1, **kw)
+
+
+async def _stored_run(service, sample_id="S"):
+    return await service.upload(owner="a@x.org", data=sample_bytes(n=5), filename="a.tsv",
+                                sample_id=sample_id, cancer_type="BRCA")
+
+
+def _fail_after_removing_one_entry(storage):
+    """A remover that deletes one entry of the run directory, then fails."""
+    real = storage.delete
+    calls = []
+
+    def flaky(run_id):
+        calls.append(run_id)
+        if len(calls) == 1:
+            (storage.root / run_id / "normalized.tsv.gz").unlink()
+            raise OSError(5, "I/O error")
+        real(run_id)
+
+    return flaky, calls
+
+
+async def test_concurrent_delete_and_purge_one_remover_fails_midway(tmp_path, monkeypatch):
+    import asyncio
+
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    service = _service(tmp_path, retention_days=1, clock=lambda: now)
+    run = await _stored_run(service)
+    service.store.runs[run.run_id].created_at = now - timedelta(days=2)
+    flaky, calls = _fail_after_removing_one_entry(service.storage)
+    monkeypatch.setattr(service.storage, "delete", flaky)
+
+    results = await asyncio.gather(service.delete(run.run_id), service.purge_expired(),
+                                   return_exceptions=True)
+    # Serialized per run: the first remover failed after removing an entry,
+    # the second one finished the job; the row went only after the files.
+    assert len(calls) == 2
+    assert run.run_id not in service.store.runs and not (tmp_path / run.run_id).exists()
+    assert any(isinstance(r, Exception) for r in results) or results[1] == 1
+
+
+async def test_cross_process_removers_never_drop_row_before_files(tmp_path, monkeypatch):
+    """Two services (no shared lock, as on two pods) sharing store and disk:
+    whatever interleaving, the row is gone only if the directory is gone."""
+    import asyncio
+
+    store = InMemorySampleRunStore()
+    first, second = _service(tmp_path, store=store), _service(tmp_path, store=store)
+    run = await _stored_run(first)
+    flaky, _ = _fail_after_removing_one_entry(first.storage)
+    monkeypatch.setattr(first.storage, "delete", flaky)
+    results = await asyncio.gather(first.delete(run.run_id), second.delete(run.run_id),
+                                   return_exceptions=True)
+    from src.expression_context.sample_runs.service import SampleDeleteFailed
+
+    assert isinstance(results[0], SampleDeleteFailed)
+    assert (run.run_id in store.runs) == (tmp_path / run.run_id).exists()
+    assert run.run_id not in store.runs  # the healthy remover finished
+
+
+async def test_row_kept_until_directory_confirmed_absent(tmp_path, monkeypatch):
+    from src.expression_context.sample_runs.service import SampleDeleteFailed
+
+    service = _service(tmp_path)
+    run = await _stored_run(service)
+    monkeypatch.setattr(service.storage, "delete", lambda run_id: None)  # claims success
+    with pytest.raises(SampleDeleteFailed):
+        await service.delete(run.run_id)
+    assert service.store.runs[run.run_id].pending_deletion
+    assert (tmp_path / run.run_id).exists()
+
+
+def test_storage_delete_tolerates_entries_vanishing_midway(tmp_path, monkeypatch):
+    """Another remover deleting an entry first (FileNotFoundError deep in
+    rmtree) is not a failure; the directory ends up gone."""
+    import os as os_module
+
+    storage = SampleStorage(tmp_path)
+    run_id = "d" * 32
+    storage.save(run_id, b"original", ".tsv", b"hugo_symbol\ttpm\n")
+    real_unlink = os_module.unlink
+    raised = []
+
+    def racing_unlink(path, *args, **kwargs):
+        real_unlink(path, *args, **kwargs)
+        if not raised:
+            raised.append(path)
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+
+    monkeypatch.setattr(os_module, "unlink", racing_unlink)
+    storage.delete(run_id)
+    assert raised and not (tmp_path / run_id).exists()
+    storage.delete(run_id)  # already gone: success
+
+
+async def test_purge_pages_through_every_pending_deletion(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    service = _service(tmp_path, clock=lambda: now, purge_page_size=2)
+    runs = []
+    for i in range(7):
+        run = await _stored_run(service, sample_id=f"S{i}")
+        service.store.runs[run.run_id].created_at = now - timedelta(minutes=10 - i)
+        service.store.runs[run.run_id].deletion_requested_at = now
+        runs.append(run.run_id)
+    stuck = set(runs[:3])  # the oldest three keep failing
+    real = service.storage.delete
+    attempts = []
+
+    def delete(run_id):
+        attempts.append(run_id)
+        if run_id in stuck:
+            raise PermissionError(13, "Permission denied")
+        real(run_id)
+
+    monkeypatch.setattr(service.storage, "delete", delete)
+    assert await service.purge_expired() == 4
+    assert sorted(attempts) == sorted(runs)  # every pending run tried once this pass
+    assert set(service.store.runs) == stuck
+    attempts.clear()
+    stuck.clear()
+    assert await service.purge_expired() == 3
+    assert len(attempts) == 3 and service.store.runs == {}
+
+
+async def test_retention_sweep_pages_past_failures(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    service = _service(tmp_path, clock=lambda: now, retention_days=1, purge_page_size=2)
+    runs = []
+    for i in range(5):
+        run = await _stored_run(service, sample_id=f"S{i}")
+        service.store.runs[run.run_id].created_at = now - timedelta(days=5, minutes=-i)
+        runs.append(run.run_id)
+    real = service.storage.delete
+
+    def delete(run_id):
+        if run_id == runs[0]:
+            raise PermissionError(13, "Permission denied")
+        real(run_id)
+
+    monkeypatch.setattr(service.storage, "delete", delete)
+    assert await service.purge_expired() == 4
+    assert list(service.store.runs) == [runs[0]] and service.store.runs[runs[0]].pending_deletion

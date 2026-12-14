@@ -9,10 +9,10 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-# "deleting": a DELETE or retention purge started; files are removed first and
-# the row stays (and is retried) until that succeeds.
-SampleRunStatus = Literal["uploaded", "analyzing", "done", "failed", "deleting"]
-SAMPLE_RUN_STATUSES = ("uploaded", "analyzing", "done", "failed", "deleting")
+# The analysis status. Pending deletion is a separate marker
+# (SampleRunRecord.deletion_requested_at), never a status.
+SampleRunStatus = Literal["uploaded", "analyzing", "done", "failed"]
+SAMPLE_RUN_STATUSES = ("uploaded", "analyzing", "done", "failed")
 
 GeneIdType = Literal["symbol", "ensembl", "entrez"]
 
@@ -81,7 +81,15 @@ class SampleRunRecord:
     updated_at: datetime
     assay: Optional[str] = None
     notes: Optional[str] = None
+    # Set when a DELETE or the retention purge starts; the run is then hidden
+    # from list/detail/download and its row is removed only once its files
+    # are confirmed gone (retried hourly until then).
+    deletion_requested_at: Optional[datetime] = None
     extra: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def pending_deletion(self) -> bool:
+        return self.deletion_requested_at is not None
 
 
 class SampleRunSummary(BaseModel):

@@ -269,15 +269,19 @@ function testHtmlHasEveryId() {
 }
 
 async function testDeleteRetryMessage() {
+  // A run whose files couldn't be removed is pending deletion: the API hides
+  // it from the list (it is not a status), so the row disappears.
+  let listed = [RUN];
   const { nodes, panel } = env({
-    [`GET ${LIST}`]: response({ runs: [{ ...RUN, status: "deleting" }] }),
+    [`GET ${LIST}`]: () => response({ runs: listed }),
     [`GET ${TYPES}`]: response([]),
-    [`DELETE /v1/expression-context/samples/${RUN_ID}`]: response({ detail: "x" }, 503),
+    [`DELETE /v1/expression-context/samples/${RUN_ID}`]: () => { listed = []; return response({ detail: "x" }, 503); },
   }, { confirm: () => true });
   await panel.init();
+  assert.strictEqual(nodes["ec-samples-tbody"].children.length, 1);
   await panel.deleteRun(RUN);
   assert.ok(nodes["ec-samples-error"].textContent.includes("will be retried"));
-  assert.ok(nodes["ec-samples-tbody"].children[0].text.includes("deleting"));
+  assert.strictEqual(nodes["ec-samples-tbody"].children.length, 0);
 }
 
 (async () => {

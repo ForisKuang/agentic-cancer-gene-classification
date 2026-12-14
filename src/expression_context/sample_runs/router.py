@@ -8,11 +8,14 @@ downloading follow the same rule. Someone else's run answers 404.
 
 from __future__ import annotations
 
-from typing import Optional
+import asyncio
+import os
+from typing import Iterator, Optional
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response, StreamingResponse
+from starlette.background import BackgroundTask
 
 from src import auth
 from src.auth import CURATION_ROLES, AuthenticatedUser
@@ -49,6 +52,7 @@ from src.request_origin import parse_origin, public_origin
 FORM_OVERHEAD_BYTES = 64 * 1024
 
 NO_STORE = "no-store"
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
 
 router = APIRouter(prefix=SAMPLES_PREFIX, tags=["expression-context"])
 
@@ -121,11 +125,14 @@ def _check_run_id(run_id: str) -> None:
         raise HTTPException(status_code=404, detail="Sample run not found.")
 
 
+def _upload_error(status_code: int, detail) -> HTTPException:
+    """Upload rejections carry a validation report: never cached."""
+    return HTTPException(status_code=status_code, detail=detail,
+                         headers={"Cache-Control": NO_STORE})
+
+
 def _too_large(limit: int) -> HTTPException:
-    return HTTPException(
-        status_code=413,
-        detail=f"The file is larger than the {limit} byte limit.",
-    )
+    return _upload_error(413, f"The file is larger than the {limit} byte limit.")
 
 
 @router.get("/cancer-types", response_model=list[CancerTypeOption])
@@ -156,10 +163,10 @@ async def upload_sample(
     except BodyTooLarge as exc:
         raise _too_large(limit) from exc
     except MultipartError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise _upload_error(422, str(exc)) from exc
     upload = parts.get("file")
     if upload is None or upload.filename is None:
-        raise HTTPException(status_code=422, detail="A 'file' upload is required.")
+        raise _upload_error(422, "A 'file' upload is required.")
     if len(upload.content) > limit:
         raise _too_large(limit)
 
@@ -178,11 +185,10 @@ async def upload_sample(
             notes=field("notes"),
         )
     except InvalidUpload as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise _upload_error(422, str(exc)) from exc
     except SampleFileError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"message": str(exc), "report": exc.report.model_dump()},
+        raise _upload_error(
+            422, {"message": str(exc), "report": exc.report.model_dump()}
         ) from exc
     response.headers["Cache-Control"] = NO_STORE
     return detail_of(record)
@@ -226,14 +232,14 @@ async def delete_sample(
     """Owner or admin: removes the row and both stored files."""
     require_same_origin(request, user)
     _check_run_id(run_id)
-    _readable(await service.get(run_id), user)
+    _readable(await service.get(run_id, include_pending=True), user)
     try:
         await service.delete(run_id)
     except SampleDeleteFailed as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="The sample's files could not be removed; the run is kept as 'deleting' "
-            "and removal will be retried. Try again later.",
+            detail="The sample's files could not be removed; the run is hidden and kept "
+            "pending deletion, and removal will be retried. Try again later.",
             headers={"Retry-After": "60"},
         ) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT,
@@ -246,25 +252,41 @@ async def download_normalized(
     user: AuthenticatedUser = Depends(require_sample_curator),
     service: SampleRunService = Depends(get_samples_service),
 ) -> Response:
-    """Owner or admin: the normalized ``hugo_symbol<TAB>tpm`` table, gzipped."""
+    """Owner or admin: the normalized ``hugo_symbol<TAB>tpm`` table, gzipped.
+    The file is opened here, inside the authorized request, and that handle
+    is streamed: a run deleted or pending deletion, or a file that has
+    disappeared, answers 404."""
     _check_run_id(run_id)
-    record = _readable(await service.get(run_id), user)
-    if record.status == "deleting":  # files may already be partly removed
-        raise HTTPException(status_code=404, detail="Sample file not found.")
+    record = _readable(await service.get(run_id), user)  # pending deletion → 404
+    not_found = HTTPException(status_code=404, detail="Sample file not found.")
     try:
         path = service.storage.resolve(record.normalized_path)
-    except StoragePathError as exc:
-        raise HTTPException(status_code=404, detail="Sample file not found.") from exc
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="Sample file not found.")
+        handle = await asyncio.to_thread(open, path, "rb")
+    except (StoragePathError, OSError) as exc:  # FileNotFoundError, IsADirectoryError…
+        raise not_found from exc
+    try:
+        size = os.fstat(handle.fileno()).st_size
+    except OSError as exc:
+        handle.close()
+        raise not_found from exc
+
+    def chunks() -> Iterator[bytes]:
+        try:
+            while chunk := handle.read(DOWNLOAD_CHUNK_BYTES):
+                yield chunk
+        finally:
+            handle.close()
+
     # The run id, never the sample id (patient-derived), names the file.
     filename = f"sample-run-{record.run_id}.normalized.tsv.gz"
-    return FileResponse(
-        path,
+    return StreamingResponse(
+        chunks(),
         media_type="application/gzip",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "no-store",
+            "Content-Length": str(size),
+            "Cache-Control": NO_STORE,
             "X-Content-Type-Options": "nosniff",
         },
+        background=BackgroundTask(handle.close),  # also if the client goes away early
     )

@@ -113,8 +113,15 @@ def _shipped_sample(n=N):
 
 def test_shipped_ensembl_map_has_provenance_and_known_genes():
     provenance = ensembl_map_provenance()
-    assert provenance["format_version"] == "1"
-    assert provenance["source"].startswith("https://storage.googleapis.com/public-download-files/hgnc/")
+    assert provenance["format_version"] == "2"
+    assert provenance["source"] == (
+        "https://storage.googleapis.com/public-download-files/hgnc/archive/archive/monthly/tsv/"
+        "hgnc_complete_set_2026-12-01.txt"
+    )
+    assert provenance["source_sha256"] == (
+        "93072525b78fe9af096a1ce20faf94aaa2f82344ee45bf690bd7111cf8937d6f"
+    )
+    assert "built" not in provenance  # no build-time stamp: reproducible
     assert len(provenance["source_sha256"]) == 64 and provenance["source_date"]
     assert int(provenance["rows"]) > 40_000
     table_ = ensembl_table()
@@ -239,14 +246,14 @@ def test_zero_mapped_genes_rejected():
     rows = [(f"ENSG{i:011d}", TPM) for i in range(N)]
     report = report_of(table(rows, header=("gene_id", "TPM")), m=mapper(ensembl={}))
     assert report.n_genes == N and report.n_mapped == 0 and report.n_unmapped == N
-    assert "Only 0 of 10000 genes map to an HGNC symbol" in report.errors[0]
+    assert "Only 0 distinct HGNC symbols from 10000 genes" in report.errors[0]
 
 
 def test_mapped_genes_below_configured_minimum_rejected():
     rows = [(s, TPM) for s in symbols()]
     small = mapper(n=3000)  # GENE3000.. unknown to the bundle
     message = rejected(table(rows, header=("gene", "TPM")), m=small, min_mapped_genes=5000)
-    assert "Only 3000 of 10000 genes" in message and "at least 5000" in message
+    assert "Only 3000 distinct HGNC symbols" in message and "at least 5000" in message
     ok = parse(table(rows, header=("gene", "TPM")), m=small, min_mapped_genes=3000)
     assert ok.report.n_mapped == 3000 and "unmapped_genes" in codes(ok)
 
@@ -267,10 +274,20 @@ def test_headerless_first_row_counts_as_data():
     assert result.report.has_header is False and result.normalized["GENE0"] == 7.0
 
 
-def test_unrecognized_header_needs_a_non_numeric_label_over_numbers():
+def test_unrecognized_first_row_is_data_and_rejected_with_hint():
+    # Neither a recognized header name nor an invalid identifier: data.
     rows = [(s, TPM) for s in symbols()]
-    result = parse(table(rows, header=("probe", "sample_1")))
-    assert result.report.has_header and result.report.value_column == "sample_1"
+    report = report_of(table(rows, header=("probe", "sample_1")))
+    assert report.has_header is False
+    assert "line 1" in report.errors[0] and "'sample_1'" in report.errors[0]
+    assert "name its columns" in report.errors[0]
+
+
+def test_recognized_header_with_custom_value_label():
+    rows = [(s, TPM) for s in symbols()]
+    result = parse(table(rows, header=("Hugo_Symbol", "P-0095866-T05-TG1")))
+    assert result.report.has_header and result.report.value_column == "P-0095866-T05-TG1"
+    assert "value_column_not_tpm" in codes(result)
 
 
 def test_value_is_validated_before_skipping_an_invalid_identifier():
@@ -505,3 +522,140 @@ def test_cancer_type_unknown_and_ambiguous():
     with pytest.raises(AmbiguousCancerType) as info:
         resolve_cancer_type("NSCLC")
     assert info.value.candidates == ["LUAD", "LUSC"]
+
+
+# ============================================ review round 2: parser fixes
+
+
+def test_headerless_first_row_with_bad_value_is_not_dropped():
+    data = b"GENE0,oops\n" + table([(s, TPM) for s in symbols()[1:]], sep=",")
+    report = report_of(data, "s.csv")
+    assert report.has_header is False
+    assert report.errors[0].startswith("line 1: missing or non-numeric value 'oops' for 'GENE0'")
+    # Also when the first identifier is unknown to the bundle: still a valid
+    # symbol, so still data.
+    report = report_of(b"TP53,oops\n" + table([(s, TPM) for s in symbols()], sep=","), "s.csv")
+    assert report.has_header is False and "'oops'" in report.errors[0]
+
+
+def test_tpm1_gene_in_headerless_first_row_is_data():
+    rows = [("TPM1", 7.5)] + [(s, TPM) for s in symbols()]
+    m = GeneMapper.build("bundle:t", [(s, None) for s in symbols()] + [("TPM1", None)], ensembl={})
+    result = parse(table(rows), m=m)
+    assert result.report.has_header is False and result.report.value_column == "column_2"
+    assert result.normalized["TPM1"] == 7.5 and result.report.n_genes == N + 1
+
+
+def test_tpm_token_matching():
+    rows = [(s, TPM) for s in symbols()]
+    for label in ("TPM", "tpm_1", "sample.TPM"):
+        assert parse(table(rows, header=("gene", label))).report.value_column == label
+        assert "value_column_not_tpm" not in codes(parse(table(rows, header=("gene", label))))
+
+
+def test_quoted_multiline_and_delimiter_inside_quotes():
+    lines = ['gene,description,TPM']
+    for i, s in enumerate(symbols()):
+        description = '"spans\ntwo lines, with commas, too"' if i % 1000 == 0 else '"plain, text"'
+        lines.append(f"{s},{description},{TPM}")
+    lines.append('GENE5,"a ""quoted"" word",oops')  # line numbers count physical lines
+    data = ("\n".join(lines) + "\n").encode()
+    report = report_of(data, "s.csv", limits=ParseLimits(max_columns=3))
+    assert report.delimiter == "comma" and report.has_header and report.value_column == "TPM"
+    assert report.errors[0].startswith(f"line {N + 2 + N // 1000}: missing or non-numeric value 'oops'")
+    ok = parse(("\n".join(lines[:-1]) + "\n").encode(), "s.csv", limits=ParseLimits(max_columns=3))
+    assert ok.report.n_genes == N and ok.report.n_rows == N
+
+
+def test_quoted_tsv_fields_and_crlf():
+    lines = ['"gene"\t"TPM"'] + [f'"{s}"\t{TPM}' for s in symbols()]
+    result = parse(("\r\n".join(lines) + "\r\n").encode())
+    assert result.report.has_header and result.report.n_genes == N
+
+
+@pytest.mark.parametrize("size, expected", [
+    (20_000, "a field is longer than 16384 characters"),  # our cap
+    (200_000, "malformed record"),  # past csv's own field limit: a report, not csv.Error
+    (2_000_000, "a record is longer than 1048576 characters"),  # record budget
+])
+def test_long_fields_become_validation_reports(size, expected):
+    rows = [f"{s},{TPM}" for s in symbols()]
+    rows.insert(50, f'GENEX,"{"x" * size}"')
+    data = ("gene,TPM\n" + "\n".join(rows) + "\n").encode()
+    report = report_of(data, "s.csv")
+    assert "line 52" in report.errors[0] and expected in report.errors[0]
+
+
+def test_unterminated_quote_is_bounded_and_reported():
+    rows = [f"{s},{TPM}" for s in symbols()]
+    rows.insert(100, 'GENEX,"oops')
+    data = ("gene,TPM\n" + "\n".join(rows) + "\n").encode()
+    report = report_of(data, "s.csv", limits=ParseLimits(max_record_chars=10_000))
+    assert "line 102: a record is longer than 10000 characters" in report.errors[0]
+    assert "unterminated quote" in report.errors[0]
+
+
+def test_column_cap_counts_parsed_fields():
+    wide = "gene,TPM," + ",".join(f"c{i}" for i in range(10))
+    data = (wide + "\n" + "\n".join(f"{s},{TPM}," + ",".join("1" * 10) for s in symbols(20)) + "\n").encode()
+    assert "line 1: more than 5 columns" in rejected(data, "s.csv", limits=ParseLimits(max_columns=5))
+
+
+def test_overlong_selected_label_rejected_before_storage():
+    label = "TPM_" + "x" * 300
+    report = report_of(table([(s, TPM) for s in symbols()], header=("gene", label)))
+    assert "value column header is longer than 255 characters" in report.errors[0]
+    assert len(report.value_column) == 255  # the report itself stays storable
+
+
+def test_mapped_floor_counts_distinct_normalized_symbols():
+    rows = [(f"ENSG{i:011d}", TPM) for i in range(N)]
+    ensembl = {f"ENSG{i:011d}": (f"GENE{i % 3}",) for i in range(N)}
+    report = report_of(table(rows, header=("gene_id", "TPM")), m=mapper(ensembl=ensembl),
+                       min_mapped_genes=5)
+    assert report.n_mapped == N
+    assert "Only 3 distinct HGNC symbols from 10000 genes (10000 mapped)" in report.errors[0]
+
+
+# ------------------------------------------------ reproducible mapping build
+
+
+HGNC_FIXTURE = (
+    "hgnc_id\tsymbol\tstatus\tprev_symbol\tensembl_gene_id\n"
+    "HGNC:1\tTP53\tApproved\t\tENSG00000141510\n"
+    "HGNC:2\tERBB2\tApproved\tNGL|HER2X\tENSG00000141736\n"
+    "HGNC:3\tOLD1\tEntry Withdrawn\t\tENSG00000000001\n"
+    "HGNC:4\tNOENS\tApproved\t\t\n"
+)
+
+
+def test_mapping_build_is_reproducible_and_pinned(tmp_path):
+    import hashlib
+
+    from src.expression_context.sample_runs import build_ensembl_map as builder
+
+    source = tmp_path / "hgnc.txt"
+    source.write_text(HGNC_FIXTURE)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    first = builder.build(source, tmp_path / "a.gz", expected_sha256=digest,
+                          source_url="https://example.org/snap.txt", source_date="2026-12-01")
+    second = builder.build(source, tmp_path / "b.gz", expected_sha256=digest,
+                           source_url="https://example.org/snap.txt", source_date="2026-12-01")
+    assert first == second == (tmp_path / "a.gz").read_bytes()
+    assert first[4:8] == b"\x00\x00\x00\x00"  # gzip mtime 0
+    text = gzip.decompress(first).decode()
+    assert "built" not in text and f"# source_sha256: {digest}" in text
+    assert text.splitlines()[-2:] == ["ENSG00000141510\tTP53\t", "ENSG00000141736\tERBB2\tNGL|HER2X"]
+    with pytest.raises(builder.SnapshotMismatch):
+        builder.build(source, tmp_path / "c.gz")  # the pinned digest is the real snapshot's
+    assert not (tmp_path / "c.gz").exists()
+
+
+def test_shipped_mapping_matches_pinned_snapshot_header():
+    from src.expression_context.sample_runs import build_ensembl_map as builder
+
+    provenance = ensembl_map_provenance()
+    assert provenance["source"] == builder.SNAPSHOT_URL
+    assert provenance["source_sha256"] == builder.SNAPSHOT_SHA256
+    assert provenance["source_date"] == builder.SNAPSHOT_DATE
+    assert provenance["format_version"] == builder.FORMAT_VERSION

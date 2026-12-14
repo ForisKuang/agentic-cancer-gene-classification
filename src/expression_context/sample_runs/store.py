@@ -2,6 +2,11 @@
 
 Created only when the samples feature is enabled; no foreign keys to, and no
 columns on, any other table. Uses the expression-context module's own pool.
+
+``status`` is the analysis status only (``uploaded|analyzing|done|failed``).
+Pending deletion is the separate ``deletion_requested_at`` marker: such runs
+are left out of ``list`` and are paged through by ``list_pending_deletion``
+until their files are confirmed gone and the row is deleted.
 """
 
 from __future__ import annotations
@@ -15,6 +20,20 @@ from src.expression_context.sample_runs.models import SampleRunRecord
 from src.expression_context.store import _naive_utc, _utc
 
 SAMPLE_RUNS_TABLE = "expression_context_sample_runs"
+
+# Column sizes the service checks before writing any file.
+COLUMN_LIMITS = {
+    "sample_id": 128,
+    "cancer_type_raw": 255,
+    "cancer_type_resolved": 32,
+    "assay": 128,
+    "notes": 2000,
+    "gene_id_type": 16,
+    "value_column": 255,
+    "original_filename": 255,
+    "original_path": 512,
+    "normalized_path": 512,
+}
 
 CREATE_SAMPLE_RUNS_SQL = f"""
 CREATE TABLE IF NOT EXISTS {SAMPLE_RUNS_TABLE} (
@@ -40,17 +59,22 @@ CREATE TABLE IF NOT EXISTS {SAMPLE_RUNS_TABLE} (
     size_bytes BIGINT NOT NULL,
     created_at DATETIME(6) NOT NULL,
     updated_at DATETIME(6) NOT NULL,
+    deletion_requested_at DATETIME(6) NULL,
     INDEX idx_expression_context_sample_runs_owner (owner, created_at),
-    INDEX idx_expression_context_sample_runs_created (created_at),
-    INDEX idx_expression_context_sample_runs_status (status, created_at)
+    INDEX idx_expression_context_sample_runs_created (created_at, id),
+    INDEX idx_expression_context_sample_runs_deletion (deletion_requested_at, created_at, id)
 )
 """
 
 _COLUMNS = (
     "id, owner, sample_id, cancer_type_raw, cancer_type_resolved, assay, notes, gene_id_type, "
     "value_column, n_genes, n_unmapped, warnings_json, report_json, status, original_filename, "
-    "original_path, normalized_path, sha256, normalized_sha256, size_bytes, created_at, updated_at"
+    "original_path, normalized_path, sha256, normalized_sha256, size_bytes, created_at, updated_at, "
+    "deletion_requested_at"
 )
+
+# Keyset position for paging: (created_at, id).
+PageKey = Tuple[datetime, str]
 
 
 class SampleRunStore(Protocol):
@@ -58,20 +82,30 @@ class SampleRunStore(Protocol):
 
     async def insert(self, record: SampleRunRecord) -> None: ...
 
-    async def get(self, run_id: str) -> Optional[SampleRunRecord]: ...
+    async def get(self, run_id: str) -> Optional[SampleRunRecord]:
+        """The run, including one pending deletion."""
 
-    async def list(self, owner: Optional[str], limit: int = 50) -> List[SampleRunRecord]: ...
+    async def list(self, owner: Optional[str], limit: int = 50) -> List[SampleRunRecord]:
+        """Newest first; runs pending deletion are left out."""
 
     async def delete(self, run_id: str) -> bool: ...
 
     async def set_status(self, run_id: str, status: str, at: datetime) -> bool: ...
 
-    async def list_created_before(self, cutoff: datetime, limit: int = 500) -> List[str]: ...
+    async def mark_deletion(self, run_id: str, at: datetime) -> bool:
+        """Set ``deletion_requested_at`` unless already set; False if no row."""
 
-    async def list_with_status(self, status: str, limit: int = 500) -> List[str]: ...
+    async def list_pending_deletion(
+        self, limit: int = 500, after: Optional[PageKey] = None
+    ) -> List[PageKey]: ...
+
+    async def list_created_before(
+        self, cutoff: datetime, limit: int = 500, after: Optional[PageKey] = None
+    ) -> List[PageKey]:
+        """Runs not pending deletion created before ``cutoff``, oldest first."""
 
 
-def _sort_key(record: SampleRunRecord) -> Tuple[datetime, str]:
+def _sort_key(record: SampleRunRecord) -> PageKey:
     return (record.created_at, record.run_id)
 
 
@@ -92,7 +126,10 @@ class InMemorySampleRunStore:
         return replace(record) if record else None
 
     async def list(self, owner: Optional[str], limit: int = 50) -> List[SampleRunRecord]:
-        runs = [r for r in self.runs.values() if owner is None or r.owner == owner]
+        runs = [
+            r for r in self.runs.values()
+            if (owner is None or r.owner == owner) and not r.pending_deletion
+        ]
         runs.sort(key=_sort_key, reverse=True)
         return [replace(r) for r in runs[: max(1, int(limit))]]
 
@@ -106,13 +143,28 @@ class InMemorySampleRunStore:
         record.status, record.updated_at = status, at
         return True
 
-    async def list_created_before(self, cutoff: datetime, limit: int = 500) -> List[str]:
-        old = sorted((r for r in self.runs.values() if r.created_at < cutoff), key=_sort_key)
-        return [r.run_id for r in old[:limit]]
+    async def mark_deletion(self, run_id: str, at: datetime) -> bool:
+        record = self.runs.get(run_id)
+        if record is None:
+            return False
+        if record.deletion_requested_at is None:
+            record.deletion_requested_at = at
+        return True
 
-    async def list_with_status(self, status: str, limit: int = 500) -> List[str]:
-        hits = sorted((r for r in self.runs.values() if r.status == status), key=_sort_key)
-        return [r.run_id for r in hits[:limit]]
+    def _page(self, records, limit: int, after: Optional[PageKey]) -> List[PageKey]:
+        keys = sorted(_sort_key(r) for r in records)
+        if after is not None:
+            keys = [k for k in keys if k > after]
+        return keys[: max(1, int(limit))]
+
+    async def list_pending_deletion(self, limit=500, after=None):
+        return self._page((r for r in self.runs.values() if r.pending_deletion), limit, after)
+
+    async def list_created_before(self, cutoff, limit=500, after=None):
+        return self._page(
+            (r for r in self.runs.values() if r.created_at < cutoff and not r.pending_deletion),
+            limit, after,
+        )
 
 
 def _json(value: Any) -> Any:
@@ -134,7 +186,7 @@ class MySQLSampleRunStore:
     def _row(row: Tuple[Any, ...]) -> SampleRunRecord:
         (run_id, owner, sample_id, raw, resolved, assay, notes, id_type, value_column, n_genes,
          n_unmapped, warnings, report, status, filename, original, normalized, sha, norm_sha,
-         size, created, updated) = row
+         size, created, updated, deletion) = row
         return SampleRunRecord(
             run_id=run_id, owner=owner, sample_id=sample_id, cancer_type_raw=raw,
             cancer_type_resolved=resolved, assay=assay, notes=notes, gene_id_type=id_type,
@@ -143,82 +195,92 @@ class MySQLSampleRunStore:
             status=status, original_filename=filename, original_path=original,
             normalized_path=normalized, sha256=sha, normalized_sha256=norm_sha,
             size_bytes=int(size), created_at=_utc(created), updated_at=_utc(updated),
+            deletion_requested_at=_utc(deletion) if deletion is not None else None,
         )
 
-    async def insert(self, record: SampleRunRecord) -> None:
-        placeholders = ", ".join(["%s"] * 22)
+    async def _fetch(self, sql: str, params: Tuple[Any, ...]) -> List[Tuple[Any, ...]]:
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cursor:
-                await cursor.execute(
-                    f"INSERT INTO {SAMPLE_RUNS_TABLE} ({_COLUMNS}) VALUES ({placeholders})",
-                    (
-                        record.run_id, record.owner, record.sample_id, record.cancer_type_raw,
-                        record.cancer_type_resolved, record.assay, record.notes,
-                        record.gene_id_type, record.value_column, record.n_genes,
-                        record.n_unmapped, json.dumps(record.warnings), json.dumps(record.report),
-                        record.status, record.original_filename, record.original_path,
-                        record.normalized_path, record.sha256, record.normalized_sha256,
-                        record.size_bytes, _naive_utc(record.created_at),
-                        _naive_utc(record.updated_at),
-                    ),
-                )
+                await cursor.execute(sql, params)
+                return list(await cursor.fetchall())
+
+    async def _execute(self, sql: str, params: Tuple[Any, ...]) -> int:
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(sql, params)
+                return cursor.rowcount
+
+    async def insert(self, record: SampleRunRecord) -> None:
+        placeholders = ", ".join(["%s"] * 23)
+        await self._execute(
+            f"INSERT INTO {SAMPLE_RUNS_TABLE} ({_COLUMNS}) VALUES ({placeholders})",
+            (
+                record.run_id, record.owner, record.sample_id, record.cancer_type_raw,
+                record.cancer_type_resolved, record.assay, record.notes,
+                record.gene_id_type, record.value_column, record.n_genes,
+                record.n_unmapped, json.dumps(record.warnings), json.dumps(record.report),
+                record.status, record.original_filename, record.original_path,
+                record.normalized_path, record.sha256, record.normalized_sha256,
+                record.size_bytes, _naive_utc(record.created_at),
+                _naive_utc(record.updated_at),
+                _naive_utc(record.deletion_requested_at)
+                if record.deletion_requested_at is not None else None,
+            ),
+        )
 
     async def get(self, run_id: str) -> Optional[SampleRunRecord]:
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await cursor.execute(
-                    f"SELECT {_COLUMNS} FROM {SAMPLE_RUNS_TABLE} WHERE id = %s", (run_id,)
-                )
-                row = await cursor.fetchone()
-        return self._row(row) if row else None
+        rows = await self._fetch(
+            f"SELECT {_COLUMNS} FROM {SAMPLE_RUNS_TABLE} WHERE id = %s", (run_id,)
+        )
+        return self._row(rows[0]) if rows else None
 
     async def list(self, owner: Optional[str], limit: int = 50) -> List[SampleRunRecord]:
-        where = "WHERE owner = %s " if owner is not None else ""
-        params: List[Any] = [owner] if owner is not None else []
+        where = "WHERE deletion_requested_at IS NULL "
+        params: List[Any] = []
+        if owner is not None:
+            where += "AND owner = %s "
+            params.append(owner)
         params.append(max(1, int(limit)))
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await cursor.execute(
-                    f"SELECT {_COLUMNS} FROM {SAMPLE_RUNS_TABLE} {where}"
-                    "ORDER BY created_at DESC, id DESC LIMIT %s",
-                    tuple(params),
-                )
-                rows = await cursor.fetchall()
+        rows = await self._fetch(
+            f"SELECT {_COLUMNS} FROM {SAMPLE_RUNS_TABLE} {where}"
+            "ORDER BY created_at DESC, id DESC LIMIT %s",
+            tuple(params),
+        )
         return [self._row(row) for row in rows]
 
     async def delete(self, run_id: str) -> bool:
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await cursor.execute(f"DELETE FROM {SAMPLE_RUNS_TABLE} WHERE id = %s", (run_id,))
-                return cursor.rowcount > 0
+        return await self._execute(f"DELETE FROM {SAMPLE_RUNS_TABLE} WHERE id = %s", (run_id,)) > 0
 
     async def set_status(self, run_id: str, status: str, at: datetime) -> bool:
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await cursor.execute(
-                    f"UPDATE {SAMPLE_RUNS_TABLE} SET status = %s, updated_at = %s WHERE id = %s",
-                    (status, _naive_utc(at), run_id),
-                )
-                return cursor.rowcount > 0
+        return await self._execute(
+            f"UPDATE {SAMPLE_RUNS_TABLE} SET status = %s, updated_at = %s WHERE id = %s",
+            (status, _naive_utc(at), run_id),
+        ) > 0
 
-    async def list_created_before(self, cutoff: datetime, limit: int = 500) -> List[str]:
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await cursor.execute(
-                    f"SELECT id FROM {SAMPLE_RUNS_TABLE} WHERE created_at < %s "
-                    "ORDER BY created_at, id LIMIT %s",
-                    (_naive_utc(cutoff), int(limit)),
-                )
-                rows = await cursor.fetchall()
-        return [row[0] for row in rows]
+    async def mark_deletion(self, run_id: str, at: datetime) -> bool:
+        await self._execute(
+            f"UPDATE {SAMPLE_RUNS_TABLE} SET deletion_requested_at = %s "
+            "WHERE id = %s AND deletion_requested_at IS NULL",
+            (_naive_utc(at), run_id),
+        )
+        return bool(await self._fetch(f"SELECT 1 FROM {SAMPLE_RUNS_TABLE} WHERE id = %s", (run_id,)))
 
-    async def list_with_status(self, status: str, limit: int = 500) -> List[str]:
-        async with self._pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await cursor.execute(
-                    f"SELECT id FROM {SAMPLE_RUNS_TABLE} WHERE status = %s "
-                    "ORDER BY created_at, id LIMIT %s",
-                    (status, int(limit)),
-                )
-                rows = await cursor.fetchall()
-        return [row[0] for row in rows]
+    async def _page(self, where: str, params: Tuple[Any, ...], limit: int,
+                    after: Optional[PageKey]) -> List[PageKey]:
+        if after is not None:
+            where += " AND (created_at > %s OR (created_at = %s AND id > %s))"
+            params += (_naive_utc(after[0]), _naive_utc(after[0]), after[1])
+        rows = await self._fetch(
+            f"SELECT created_at, id FROM {SAMPLE_RUNS_TABLE} WHERE {where} "
+            "ORDER BY created_at, id LIMIT %s",
+            params + (max(1, int(limit)),),
+        )
+        return [(_utc(created), run_id) for created, run_id in rows]
+
+    async def list_pending_deletion(self, limit=500, after=None):
+        return await self._page("deletion_requested_at IS NOT NULL", (), limit, after)
+
+    async def list_created_before(self, cutoff, limit=500, after=None):
+        return await self._page(
+            "created_at < %s AND deletion_requested_at IS NULL", (_naive_utc(cutoff),), limit, after
+        )

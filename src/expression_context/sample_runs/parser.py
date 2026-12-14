@@ -1,36 +1,46 @@
 """Parse and validate one sample's gene-level expression file.
 
 Accepted: ``.tsv`` / ``.csv`` / ``.txt``, optionally gzip-compressed (``.gz``).
-Lines starting with ``#`` and blank lines are ignored.
+Blank records and records whose first field starts with ``#`` are ignored.
 
 - **Limits**: gzip is inflated in bounded chunks up to the expanded-size cap
-  (by default the upload limit); rows are then split, validated and
-  aggregated one at a time with explicit caps on columns, field length and
-  rows (``ParseLimits``). Only the first ``profile_rows`` rows are kept in
-  memory, to detect the layout.
-- **Delimiter**: tab, comma, or runs of whitespace, whichever every sampled
-  line after the first uses (tab first).
-- **Header**: only with positive evidence: a recognized header name (``gene``,
-  ``gene_id``, ``TPM``, ``entrez_id``…) or a non-numeric, non-missing entry
-  heading a numeric column. Otherwise the first row is data (so a headerless
-  ``TP53,NaN`` first row is validated, and rejected). Without a header,
-  columns are named ``column_1``… A header one field shorter than the data
-  rows (R row names) gets an empty first name.
+  (by default the upload limit). Records are read by a quote-aware reader
+  (``csv`` fed through a per-record character budget, so an unterminated
+  quote can't swallow the file) and then validated and aggregated one at a
+  time, with caps on record length, columns (counted on *parsed* fields, so
+  commas inside quotes don't count), field length and rows (``ParseLimits``).
+  Malformed or oversized records are rejected with a validation report. Only
+  the first ``profile_rows`` records are kept in memory, to detect the layout.
+- **Delimiter**: tab, then comma (both quote-aware: quoted fields may hold the
+  delimiter or newlines), then runs of whitespace — whichever splits every
+  sampled record after the first into at least two fields.
+- **Columns, then header**: the gene and value columns are inferred from the
+  records after the first. The first record is then a header only if it
+  matches a recognized header layout — its value cell is not a number and
+  either the gene cell or the value cell is a recognized header name
+  (``gene``, ``gene_id``, ``Hugo_Symbol``, ``TPM``, ``FPKM``…), or the gene cell
+  is not a valid identifier at all — or if it is one field short (R row
+  names). Otherwise it is data and its value is validated like any row (so
+  ``TP53,oops`` and ``TP53,NaN`` are rejected, and ``TPM1`` is a gene).
 - **Gene column**: candidates are HGNC symbol, Ensembl gene id or Entrez id
-  columns (shape from the values). They are ranked by (1) a recognized
-  identifier header — type-specific (``hugo_symbol``, ``ensembl_gene_id``,
-  ``entrez_id``…) above generic (``gene``, ``gene_id``, ``id``…) above none —
-  then (2) mapping coverage, then (3) symbol > Ensembl > Entrez among
-  recognized headers. A tie that this leaves is rejected as ambiguous.
-- **Value column**: the one column whose header contains the token ``tpm``;
-  otherwise the single remaining numeric column. Several candidates → rejected.
+  columns (shape from the values), ranked by (1) a recognized identifier
+  header — type-specific (``hugo_symbol``, ``ensembl_gene_id``, ``entrez_id``…)
+  above generic (``gene``, ``gene_id``, ``id``…) above none — then (2) mapping
+  coverage, then (3) symbol > Ensembl > Entrez among recognized headers. A tie
+  this leaves is rejected as ambiguous.
+- **Value column**: among numeric columns that are not identifier columns,
+  the one whose header has the token ``tpm`` (``TPM``, ``TPM_1``, not
+  ``TPM1``); otherwise the single one. Several candidates → rejected.
 - **Values** are validated before the identifier is looked at: numeric,
   finite, non-negative, or the file is rejected. Rows whose identifier is not
   valid for the column's type are then skipped (warning). Duplicate genes are
   summed (warning); every sum, and the total, must stay finite. Fewer than
-  ``min_genes`` distinct genes, or fewer than ``min_mapped_genes`` genes mapped
-  to an HGNC symbol, → rejected. A TPM sum outside 0.5e6–1.5e6 (FPKM or
-  counts?) and a maximum under 30 (log scale?) are warnings.
+  ``min_genes`` distinct genes, or fewer than ``min_mapped_genes`` distinct
+  HGNC symbols after normalization, → rejected. A TPM sum outside
+  0.5e6–1.5e6 (FPKM or counts?) and a maximum under 30 (log scale?) are
+  warnings.
+- **Schema**: the selected column labels are stored (``value_column`` is
+  ``VARCHAR(255)``), so labels longer than ``MAX_LABEL_CHARS`` are rejected.
 
 Normalization maps every gene to its canonical symbol with a ``GeneMapper``
 (genes mapping to the same symbol are summed); unmapped genes are counted and
@@ -45,9 +55,9 @@ import io
 import math
 import re
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain, islice
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from src.expression_context.sample_runs.gene_map import GeneMapper
 from src.expression_context.sample_runs.models import ValidationReport, ValidationWarning
@@ -61,6 +71,10 @@ ALLOWED_SUFFIXES = (".tsv", ".csv", ".txt")
 MAX_ERRORS_SHOWN = 10
 MAX_UNMAPPED_EXAMPLES = 10
 INFLATE_CHUNK_BYTES = 64 * 1024
+# Stored column labels must fit expression_context_sample_runs.value_column.
+MAX_LABEL_CHARS = 255
+DELIMITER_SAMPLE_CHARS = 256 * 1024
+DELIMITER_SAMPLE_RECORDS = 200
 
 
 @dataclass(frozen=True)
@@ -68,8 +82,11 @@ class ParseLimits:
     max_columns: int = 64
     # RSEM's transcript_id(s) column lists every transcript of a gene.
     max_field_chars: int = 16_384
+    # One logical record (quoted newlines included); bounds what an
+    # unterminated quote can swallow.
+    max_record_chars: int = 1024 * 1024
     max_rows: int = 1_000_000
-    # Rows kept in memory to detect the layout (delimiter, header, columns).
+    # Records kept in memory to detect the layout (delimiter, columns, header).
     profile_rows: int = 5_000
 
 
@@ -77,7 +94,8 @@ _ENSEMBL = re.compile(r"ENSG\d{6,}(\.\d+)?(_PAR_Y)?\Z", re.IGNORECASE)
 _ENSEMBL_ANY = re.compile(r"ENS[A-Z]*[GTP]\d{6,}", re.IGNORECASE)
 _INT = re.compile(r"\d{1,12}\Z")
 _SYMBOL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-/@:]{0,63}\Z")
-_TPM_HEADER = re.compile(r"(?<![a-z])tpm(?![a-z])")
+# A whole token: "TPM", "tpm_1", "sample.TPM" — but not the gene "TPM1".
+_TPM_HEADER = re.compile(r"(?<![a-z0-9])tpm(?![a-z0-9])")
 _OTHER_UNIT_HEADER = re.compile(r"fpkm|rpkm|count|reads|cpm")
 _MISSING = {"", "na", "nan", "n/a", "null", "none", "-", "inf", "-inf", "+inf", "infinity",
             "-infinity", "+infinity"}
@@ -154,7 +172,7 @@ def decompress(data: bytes, max_bytes: int, chunk_bytes: int = INFLATE_CHUNK_BYT
                     raise _reject("The gzip file is truncated.")
                 chunk = view[position:position + chunk_bytes]
                 position += len(chunk)
-                pending: bytes | memoryview = chunk
+                pending: Union[bytes, memoryview] = chunk
                 while pending and not inflater.eof:
                     out += inflater.decompress(pending, max_bytes + 1 - len(out))
                     if len(out) > max_bytes:
@@ -195,80 +213,128 @@ def _header_key(name: str) -> str:
     return re.sub(r"[\s.\-]+", "_", name.strip().lower())
 
 
-def _is_header_token(name: str) -> bool:
+def _is_id_header(name: str) -> bool:
     key = _header_key(name)
-    return bool(
-        key in _GENERIC_HEADERS or key in _OTHER_HEADERS
-        or any(key in names for names in _SPECIFIC_HEADERS.values())
-        or _TPM_HEADER.search(key)
+    return key in _GENERIC_HEADERS or any(key in names for names in _SPECIFIC_HEADERS.values())
+
+
+def _is_value_header(name: str) -> bool:
+    key = _header_key(name)
+    return key in _OTHER_HEADERS or bool(_TPM_HEADER.search(key)) or bool(
+        _OTHER_UNIT_HEADER.search(key)
     )
 
 
-def _data_lines(text: str) -> Iterator[Tuple[int, str]]:
-    for number, line in enumerate(io.StringIO(text, newline=None), start=1):
-        line = line.rstrip("\n")
-        if line.strip() and not line.lstrip().startswith("#"):
-            yield number, line
+# ------------------------------------------------------------------ records
 
 
-def _detect_delimiter(lines: Sequence[str]) -> Optional[str]:
-    sample = lines[:200]
-    if not sample:
-        return None
-    if all("\t" in line for line in sample):
-        return "\t"
-    if all("," in line for line in sample):
-        return ","
-    if all(len(line.split()) >= 2 for line in sample):
-        return " "
+class _RecordTooLong(Exception):
+    def __init__(self, line: int) -> None:
+        super().__init__(line)
+        self.line = line
+
+
+class _BudgetedLines:
+    """Physical lines (endings kept, for ``csv``) with a per-record budget."""
+
+    def __init__(self, text: str, max_chars: int) -> None:
+        self._lines = iter(io.StringIO(text, newline=""))
+        self._max = max_chars
+        self.used = 0
+        self.line_no = 0
+
+    def __iter__(self) -> "_BudgetedLines":
+        return self
+
+    def __next__(self) -> str:
+        line = next(self._lines)
+        self.line_no += 1
+        self.used += len(line)
+        if self.used > self._max:
+            raise _RecordTooLong(self.line_no)
+        return line
+
+    def reset(self) -> None:
+        self.used = 0
+
+
+Record = Tuple[int, List[str]]  # (first physical line, cleaned fields)
+
+
+def _records(text: str, delimiter: str, limits: ParseLimits) -> Iterator[Record]:
+    """Logical records, bounded and validated against ``limits``; malformed
+    or oversized records raise ``SampleFileError``."""
+    lines = _BudgetedLines(text, limits.max_record_chars)
+    if delimiter == " ":
+        source: Iterator[List[str]] = (
+            line.split(None, limits.max_columns) for line in lines
+        )
+    else:
+        source = csv.reader(lines, delimiter=delimiter, quotechar='"', doublequote=True,
+                            strict=False)
+    while True:
+        start = lines.line_no + 1
+        try:
+            raw = next(source)
+        except StopIteration:
+            return
+        except _RecordTooLong as exc:
+            raise _reject(
+                f"line {start}: a record is longer than {limits.max_record_chars} characters "
+                f"(by line {exc.line}; an unterminated quote?)."
+            ) from None
+        except csv.Error as exc:
+            raise _reject(f"line {start}: malformed record ({exc}).") from None
+        finally:
+            lines.reset()
+        if not raw or all(not value.strip() for value in raw):
+            continue
+        if raw[0].lstrip().startswith("#"):
+            continue
+        if len(raw) > limits.max_columns:
+            raise _reject(f"line {start}: more than {limits.max_columns} columns.")
+        for value in raw:
+            if len(value) > limits.max_field_chars:
+                raise _reject(
+                    f"line {start}: a field is longer than {limits.max_field_chars} characters."
+                )
+        yield start, [_clean(value) for value in raw]
+
+
+def _detect_delimiter(text: str, limits: ParseLimits) -> Optional[str]:
+    """The first delimiter that splits every sampled record after the first
+    into at least two fields (quote-aware for tab and comma)."""
+    # Only record widths matter here; the column and field caps are enforced
+    # by the full parse (with the chosen delimiter), so they are relaxed over
+    # this bounded sample.
+    limits = replace(limits, max_columns=DELIMITER_SAMPLE_CHARS,
+                     max_field_chars=limits.max_record_chars)
+    truncated = len(text) > DELIMITER_SAMPLE_CHARS
+    sample = text[:DELIMITER_SAMPLE_CHARS]
+    if truncated:
+        sample = sample[: sample.rfind("\n") + 1] or sample
+    for delimiter in ("\t", ",", " "):
+        records: List[Record] = []
+        try:
+            records.extend(islice(_records(sample, delimiter, limits), DELIMITER_SAMPLE_RECORDS))
+        except SampleFileError:
+            # A record cut off by the sample (or a real problem the full
+            # parse will report) ends the sample.
+            pass
+        rest = records[1:]
+        if truncated and len(rest) > 1:
+            rest = rest[:-1]  # possibly cut off
+        if rest and all(len(row) >= 2 for _, row in rest):
+            return delimiter
     return None
 
 
-class _Splitter:
-    def __init__(self, delimiter: str, limits: ParseLimits) -> None:
-        self.delimiter = delimiter
-        self.limits = limits
-
-    def __call__(self, line_no: int, line: str) -> List[str]:
-        limits = self.limits
-        if self.delimiter == " ":
-            fields = line.split(None, limits.max_columns)
-        else:
-            if line.count(self.delimiter) + 1 > limits.max_columns:
-                raise _reject(f"line {line_no}: more than {limits.max_columns} columns.")
-            if self.delimiter == ",":
-                fields = next(csv.reader([line]))
-            else:
-                fields = line.split("\t")
-        if len(fields) > limits.max_columns:
-            raise _reject(f"line {line_no}: more than {limits.max_columns} columns.")
-        for value in fields:
-            if len(value) > limits.max_field_chars:
-                raise _reject(
-                    f"line {line_no}: a field is longer than {limits.max_field_chars} characters."
-                )
-        return [_clean(f) for f in fields]
-
-
-def _has_header(first: Sequence[str], data: Sequence[Sequence[str]]) -> bool:
-    """Positive evidence only (see module doc)."""
-    if any(_is_header_token(name) for name in first):
-        return True
-    for index, name in enumerate(first):
-        column = [row[index] for row in data[:200] if len(row) > index]
-        if not column or not any(_is_number(v) for v in column):
-            continue
-        if not all(_is_number(v) or v.strip().lower() in _MISSING for v in column):
-            continue
-        if not _is_number(name) and name.strip().lower() not in _MISSING:
-            return True
-    return False
+# ------------------------------------------------------------------ columns
 
 
 @dataclass
 class _Column:
     index: int
-    name: str
     values: List[str]
     ensembl: float = 0.0
     integer: float = 0.0
@@ -277,8 +343,8 @@ class _Column:
     unique: float = 0.0
 
 
-def _profile(index: int, name: str, values: List[str]) -> _Column:
-    col = _Column(index, name, values)
+def _profile(index: int, values: List[str]) -> _Column:
+    col = _Column(index, values)
     total = len(values) or 1
     col.ensembl = sum(1 for v in values if _ENSEMBL.match(v)) / total
     col.integer = sum(1 for v in values if _INT.match(v)) / total
@@ -308,8 +374,8 @@ def _gene_key(raw: str, id_type: str) -> Tuple[Optional[str], bool]:
     return raw, False
 
 
-def _header_tier(name: str, id_type: str, has_header: bool) -> int:
-    if not has_header:
+def _header_tier(name: Optional[str], id_type: str) -> int:
+    if name is None:
         return 0
     key = _header_key(name)
     if key in _SPECIFIC_HEADERS[id_type]:
@@ -339,54 +405,82 @@ class _Candidate:
         return (self.tier, round(self.coverage, 2), preference)
 
 
-def _gene_candidates(
-    cols: List[_Column], has_header: bool, mapper: GeneMapper
-) -> List[_Candidate]:
+@dataclass
+class _Layout:
+    gene: _Column
+    id_type: str
+    value: _Column
+
+
+def _choose_layout(
+    cols: List[_Column], names: Optional[Sequence[str]], mapper: GeneMapper
+) -> Union[_Layout, str]:
+    """The gene and value columns, or why none can be chosen. ``names`` are
+    the header labels under the hypothesis that the first record is a
+    header (None: no header)."""
     found: List[_Candidate] = []
     for col in cols:
-        key = _header_key(col.name)
-        if has_header and (key in _OTHER_HEADERS or _TPM_HEADER.search(key)):
-            continue  # a value/annotation column (TPM, length, transcript_id(s)…)
+        name = names[col.index] if names is not None else None
         types = []
         if col.symbol >= 0.9 and col.unique >= 0.5:
             types.append("symbol")
         if col.ensembl >= 0.9:
             types.append("ensembl")
         if col.integer >= 0.99 and col.unique >= 0.5 and (
-            _header_tier(col.name, "entrez", has_header) > 0 or (not has_header and col.index == 0)
+            _header_tier(name, "entrez") > 0 or (names is None and col.index == 0)
         ):
             types.append("entrez")
         for id_type in types:
-            found.append(_Candidate(
-                col, id_type, _header_tier(col.name, id_type, has_header),
-                _coverage(col, id_type, mapper),
-            ))
+            found.append(_Candidate(col, id_type, _header_tier(name, id_type),
+                                    _coverage(col, id_type, mapper)))
+    if not found:
+        return ("No gene identifier column found (expected HGNC symbols, Ensembl gene ids or "
+                "Entrez ids).")
     found.sort(key=lambda c: c.score, reverse=True)
-    return found
+    best = found[0]
+    rivals = [c for c in found[1:] if c.score == best.score and c.column is not best.column]
+    if rivals:
+        labels = ", ".join(
+            repr(names[c.column.index] if names is not None else f"column_{c.column.index + 1}")
+            for c in [best] + rivals
+        )
+        return (f"Ambiguous gene column: {labels} are equally likely identifier columns. "
+                "Name the gene column (e.g. 'gene_name', 'ensembl_gene_id', 'entrez_id') or "
+                "upload only the gene and TPM columns.")
 
-
-def _pick_value_column(
-    cols: List[_Column], id_cols: List[_Column], has_header: bool
-) -> Tuple[Optional[_Column], Optional[str]]:
-    """(chosen, error)."""
-    ids = {c.index for c in id_cols}
-    if has_header:
-        named = [c for c in cols if _TPM_HEADER.search(c.name.lower())]
+    id_indexes = {c.column.index for c in found}
+    numeric = [c for c in cols if c.index not in id_indexes and c.numeric_or_missing >= 0.99]
+    if names is not None:
+        named = [c for c in numeric if _TPM_HEADER.search(names[c.index].lower())]
         if len(named) > 1:
-            names = ", ".join(repr(c.name) for c in named)
-            return None, f"Ambiguous value column: several TPM columns ({names}); upload one."
+            labels = ", ".join(repr(names[c.index]) for c in named)
+            return f"Ambiguous value column: several TPM columns ({labels}); upload one."
         if named:
-            return named[0], None
-    numeric = [c for c in cols if c.index not in ids and c.numeric_or_missing >= 0.99]
+            return _Layout(best.column, best.id_type, named[0])
     if len(numeric) == 1:
-        return numeric[0], None
+        return _Layout(best.column, best.id_type, numeric[0])
     if not numeric:
-        return None, "No numeric value column found."
-    names = ", ".join(repr(c.name) for c in numeric)
-    return None, (
-        f"Ambiguous value column: no column is labelled TPM and several are numeric ({names}). "
-        "Label the TPM column 'TPM' or upload only the gene and TPM columns."
+        return "No numeric value column found."
+    labels = ", ".join(
+        repr(names[c.index] if names is not None else f"column_{c.index + 1}") for c in numeric
     )
+    return (f"Ambiguous value column: no column is labelled TPM and several are numeric "
+            f"({labels}). Label the TPM column 'TPM' or upload only the gene and TPM columns.")
+
+
+def _first_record_is_header(first: Sequence[str], layout: _Layout) -> bool:
+    """Whether the first record matches a recognized header layout (module
+    doc); otherwise it is data."""
+    gene_cell, value_cell = first[layout.gene.index], first[layout.value.index]
+    if _is_number(value_cell):
+        return False
+    if _is_id_header(gene_cell) or _is_value_header(value_cell):
+        return True
+    key, is_par_y = _gene_key(gene_cell, layout.id_type)
+    return key is None and not is_par_y
+
+
+# ------------------------------------------------------------------ parsing
 
 
 def parse_expression_file(
@@ -410,121 +504,137 @@ def parse_expression_file(
     text = _decode(data)
     del data
 
-    lines = _data_lines(text)
-    prefix = list(islice(lines, limits.profile_rows + 1))
-    if len(prefix) < 2:
-        raise _reject("The file has no data rows.")
-    # Detected on the rows after the first: an R-style header (row names
-    # omitted) can be a single field.
-    delimiter = _detect_delimiter([line for _, line in prefix[1:]])
+    delimiter = _detect_delimiter(text, limits)
     if delimiter is None:
+        # Distinguish "nothing there" from "no delimiter".
+        try:
+            seen = list(islice(_records(text, "\t", limits), 2))
+        except SampleFileError:
+            seen = [(0, []), (0, [])]
+        if len(seen) < 2:
+            raise _reject("The file has no data rows.")
         raise _reject("Could not detect the delimiter: use tab- or comma-separated columns.")
-    split = _Splitter(delimiter, limits)
-    prefix_rows = [(n, split(n, line)) for n, line in prefix]
-    first = prefix_rows[0][1]
-    has_header = _has_header(first, [row for _, row in prefix_rows[1:]])
-    width = len(prefix_rows[1][1])
-    fields = {"delimiter": "tab" if delimiter == "\t" else ("comma" if delimiter == "," else "whitespace"),
-              "has_header": has_header}
-    if has_header:
-        header = list(first)
-        if len(header) == width - 1:
-            header = [""] + header
-        profile_rows = prefix_rows[1:]
-    else:
-        header = [f"column_{i + 1}" for i in range(width)]
-        profile_rows = prefix_rows
-    header = [name or f"column_{i + 1}" for i, name in enumerate(header)]
-    if len(header) != width:
-        raise _reject(f"The header has {len(header)} columns but the rows have {width}.", **fields)
+    fields = {"delimiter": {"\t": "tab", ",": "comma"}.get(delimiter, "whitespace")}
+    records = _records(text, delimiter, limits)
+    try:
+        prefix = list(islice(records, limits.profile_rows + 1))
+    except SampleFileError as exc:
+        raise _reject(*exc.report.errors, **fields) from None
+    if len(prefix) < 2:
+        raise _reject("The file has no data rows.", **fields)
+
+    first_line, first = prefix[0]
+    width = len(prefix[1][1])
     if width < 2:
         raise _reject("Need at least a gene column and a value column.", **fields)
+    sample_rows = [row for _, row in prefix[1:] if len(row) == width]
+    cols = [_profile(i, [row[i] for row in sample_rows]) for i in range(width)]
 
-    sample_rows = [row for _, row in profile_rows if len(row) == width]
-    cols = [_profile(i, header[i], [row[i] for row in sample_rows]) for i in range(width)]
-    candidates = _gene_candidates(cols, has_header, mapper)
-    if not candidates:
-        raise _reject(
-            "No gene identifier column found (expected HGNC symbols, Ensembl gene ids or "
-            "Entrez ids).",
-            **fields,
-        )
-    best = candidates[0]
-    rivals = [c for c in candidates[1:] if c.score == best.score and c.column is not best.column]
-    if rivals:
-        names = ", ".join(repr(c.column.name) for c in [best] + rivals)
-        raise _reject(
-            f"Ambiguous gene column: {names} are equally likely identifier columns. "
-            "Name the gene column (e.g. 'gene_name', 'ensembl_gene_id', 'entrez_id') or "
-            "upload only the gene and TPM columns.",
-            **fields,
-        )
-    gene_col, id_type = best.column, best.id_type
-    fields.update(gene_column=gene_col.name, gene_id_type=id_type)
-    value_col, error = _pick_value_column(cols, [c.column for c in candidates], has_header)
-    if value_col is None:
-        raise _reject(error or "No value column found.", **fields)
-    fields["value_column"] = value_col.name
+    # Header hypothesis: the first record's labels (R-style header: one short).
+    if len(first) == width:
+        header_names: Optional[List[str]] = list(first)
+    elif len(first) == width - 1:
+        header_names = [""] + list(first)
+    else:
+        header_names = None
+    as_header = _choose_layout(cols, header_names, mapper) if header_names is not None else None
+    as_data = _choose_layout(cols, None, mapper)
+    if header_names is None:
+        has_header = False
+    elif len(first) == width - 1:
+        has_header = True
+    else:
+        probe = as_header if isinstance(as_header, _Layout) else as_data
+        if not isinstance(probe, _Layout):
+            raise _reject(str(as_header), **fields, has_header=None)
+        has_header = _first_record_is_header(first, probe)
+    fields["has_header"] = has_header
+    layout = as_header if has_header else as_data
+    if not isinstance(layout, _Layout):
+        raise _reject(str(layout), **fields)
+    if has_header:
+        assert header_names is not None
+        names = [name or f"column_{i + 1}" for i, name in enumerate(header_names)]
+        data_prefix = prefix[1:]
+    else:
+        names = [f"column_{i + 1}" for i in range(width)]
+        data_prefix = prefix
+    gene_col, id_type, value_col = layout.gene, layout.id_type, layout.value
+    gene_name, value_name = names[gene_col.index], names[value_col.index]
+    fields.update(gene_column=gene_name[:MAX_LABEL_CHARS], gene_id_type=id_type,
+                  value_column=value_name[:MAX_LABEL_CHARS])
+    for label, name in (("gene", gene_name), ("value", value_name)):
+        if len(name) > MAX_LABEL_CHARS:
+            raise _reject(
+                f"The {label} column header is longer than {MAX_LABEL_CHARS} characters.", **fields
+            )
 
     warnings: List[ValidationWarning] = []
-    if has_header and not _TPM_HEADER.search(value_col.name.lower()):
+    if has_header and not _TPM_HEADER.search(value_name.lower()):
         hint = (
             " — its header suggests another unit"
-            if _OTHER_UNIT_HEADER.search(value_col.name.lower()) else ""
+            if _OTHER_UNIT_HEADER.search(value_name.lower()) else ""
         )
         warnings.append(ValidationWarning(
             code="value_column_not_tpm",
-            message=f"Value column {value_col.name!r} is not labelled TPM; treated as TPM{hint}.",
+            message=f"Value column {value_name!r} is not labelled TPM; treated as TPM{hint}.",
         ))
 
     errors: List[str] = []
     n_errors = 0
 
-    def error_at(message: str) -> None:
+    def error_at(line_no: int, message: str) -> None:
         nonlocal n_errors
         n_errors += 1
         if len(errors) < MAX_ERRORS_SHOWN:
-            errors.append(message)
+            if line_no == first_line and not has_header:
+                message += (" (line 1 was read as data; if it is a header, name its columns, "
+                            "e.g. 'gene' and 'TPM')")
+            errors.append(f"line {line_no}: {message}")
 
     values: Dict[str, float] = {}
     duplicates = skipped = par_y = n_rows = 0
-    rest = ((n, split(n, line)) for n, line in lines)
-    for line_no, row in chain(profile_rows, rest):
-        n_rows += 1
-        if n_rows > limits.max_rows:
-            raise _reject(f"More than {limits.max_rows} data rows.", **fields)
-        if len(row) != width:
-            error_at(f"line {line_no}: expected {width} columns, found {len(row)}")
-            continue
-        raw_id, raw_value = row[gene_col.index], row[value_col.index]
-        # The value is validated first: a bad value is an error even on a row
-        # whose identifier is then skipped.
-        try:
-            value = float(raw_value)
-        except ValueError:
-            value = math.nan
-        if raw_value.strip().lower() in _MISSING or not math.isfinite(value):
-            error_at(f"line {line_no}: missing or non-numeric value {raw_value!r} for {raw_id!r}")
-            continue
-        if value < 0:
-            error_at(f"line {line_no}: negative value {raw_value} for {raw_id!r}")
-            continue
-        key, is_par_y = _gene_key(raw_id, id_type)
-        if key is None:
-            if is_par_y:
-                par_y += 1
-            else:
-                skipped += 1
-            continue
-        if key in values:
-            duplicates += 1
-            total_for_key = values[key] + value
-            if not math.isfinite(total_for_key):
-                error_at(f"line {line_no}: summing duplicate {key!r} overflows")
+    try:
+        for line_no, row in chain(data_prefix, records):
+            n_rows += 1
+            if n_rows > limits.max_rows:
+                raise _reject(f"More than {limits.max_rows} data rows.", **fields)
+            if len(row) != width:
+                error_at(line_no, f"expected {width} columns, found {len(row)}")
                 continue
-            values[key] = total_for_key
-        else:
-            values[key] = value
+            raw_id, raw_value = row[gene_col.index], row[value_col.index]
+            # The value is validated first: a bad value is an error even on a
+            # row whose identifier is then skipped.
+            try:
+                value = float(raw_value)
+            except ValueError:
+                value = math.nan
+            if raw_value.strip().lower() in _MISSING or not math.isfinite(value):
+                error_at(line_no, f"missing or non-numeric value {raw_value!r} for {raw_id!r}")
+                continue
+            if value < 0:
+                error_at(line_no, f"negative value {raw_value} for {raw_id!r}")
+                continue
+            key, is_par_y = _gene_key(raw_id, id_type)
+            if key is None:
+                if is_par_y:
+                    par_y += 1
+                else:
+                    skipped += 1
+                continue
+            if key in values:
+                duplicates += 1
+                total_for_key = values[key] + value
+                if not math.isfinite(total_for_key):
+                    error_at(line_no, f"summing duplicate {key!r} overflows")
+                    continue
+                values[key] = total_for_key
+            else:
+                values[key] = value
+    except SampleFileError as exc:
+        if exc.report.n_rows or exc.report.gene_id_type:
+            raise
+        raise _reject(*exc.report.errors, **fields) from None
 
     fields.update(n_rows=n_rows, n_genes=len(values), n_duplicate_rows=duplicates,
                   n_skipped_rows=skipped + par_y)
@@ -594,13 +704,14 @@ def parse_expression_file(
         n_mapped=n_mapped, n_unmapped=len(unmapped),
         unmapped_examples=sorted(unmapped)[:MAX_UNMAPPED_EXAMPLES], gene_mapping=mapper.source,
     )
-    if n_mapped < max(1, min_mapped_genes):
+    floor = max(1, min_mapped_genes)
+    if len(normalized) < floor:
         hint = ""
         if id_type == "entrez" and not mapper.available:
             hint = " Entrez ids need a loaded statistics bundle; upload symbols instead."
         raise _reject(
-            f"Only {n_mapped} of {len(values)} genes map to an HGNC symbol; at least "
-            f"{max(1, min_mapped_genes)} are required.{hint}",
+            f"Only {len(normalized)} distinct HGNC symbols from {len(values)} genes "
+            f"({n_mapped} mapped); at least {floor} are required.{hint}",
             **fields,
         )
     if not mapper.available:
