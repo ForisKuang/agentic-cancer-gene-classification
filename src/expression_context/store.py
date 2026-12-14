@@ -129,9 +129,9 @@ def mysql_connection_kwargs(acgc_settings: Any) -> Dict[str, Any]:
     """Connection kwargs from ACGC's public settings: the same function the
     RunStore uses (src.mysql_tls.mysql_connection_kwargs), so DB_URL/MYSQL_*
     precedence and the TLS decision (MYSQL_SSL_CA or DB_URL sslMode) match."""
-    from src.mysql_tls import mysql_connection_kwargs as acgc_mysql_connection_kwargs
+    from src import mysql_tls
 
-    return acgc_mysql_connection_kwargs(acgc_settings)
+    return mysql_tls.mysql_connection_kwargs(acgc_settings)
 
 
 class ExpressionContextStore(Protocol):
