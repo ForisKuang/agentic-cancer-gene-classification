@@ -66,7 +66,8 @@ class FixedGeneMaps:
 
 
 class Harness:
-    def __init__(self, tmp_path, monkeypatch, *, max_upload_bytes=50 * 1024 * 1024, retention_days=0):
+    def __init__(self, tmp_path, monkeypatch, *, max_upload_bytes=50 * 1024 * 1024, retention_days=0,
+                 gene_maps=None, patch_auth=True, **service_kwargs):
         self.user = CURATOR
         self.dir = tmp_path / "samples"
         self.store = InMemorySampleRunStore()
@@ -90,10 +91,13 @@ class Harness:
                 store=self.store,
                 storage=SampleStorage(s.samples_dir),
                 catalog=service.catalog,
-                gene_maps=FixedGeneMaps(),
+                gene_maps=gene_maps or FixedGeneMaps(),
                 max_upload_bytes=s.samples_max_upload_bytes,
+                max_decompressed_bytes=s.samples_max_expanded_bytes,
+                min_mapped_genes=s.samples_min_mapped_genes,
                 retention_days=s.samples_retention_days,
                 analysis_hook=hook,
+                **service_kwargs,
             )
             return self.service
 
@@ -104,8 +108,9 @@ class Harness:
         async def fake_require_auth(request):
             return self.user
 
-        monkeypatch.setattr(auth, "require_auth", fake_require_auth)
-        monkeypatch.setattr(acgc_settings, "auth_enabled", True)
+        if patch_auth:
+            monkeypatch.setattr(auth, "require_auth", fake_require_auth)
+            monkeypatch.setattr(acgc_settings, "auth_enabled", True)
 
 
 @pytest.fixture
@@ -327,7 +332,7 @@ async def test_purge_expired_removes_rows_and_files(tmp_path):
     now = datetime(2026, 12, 1, tzinfo=timezone.utc)
     store = InMemorySampleRunStore()
     service = SampleRunService(store=store, storage=SampleStorage(tmp_path), retention_days=30,
-                               clock=lambda: now, min_genes=1)
+                               clock=lambda: now, min_genes=1, min_mapped_genes=1)
     old = await service.upload(owner="a@x.org", data=sample_bytes(n=5), filename="a.tsv",
                                sample_id="OLD", cancer_type="BRCA")
     store.runs[old.run_id].created_at = now - timedelta(days=31)
@@ -347,7 +352,8 @@ async def test_failed_insert_removes_files(tmp_path):
         async def insert(self, record):
             raise RuntimeError("db down")
 
-    service = SampleRunService(store=Broken(), storage=SampleStorage(tmp_path), min_genes=1)
+    service = SampleRunService(store=Broken(), storage=SampleStorage(tmp_path), min_genes=1,
+                               min_mapped_genes=1)
     with pytest.raises(RuntimeError):
         await service.upload(owner="a@x.org", data=sample_bytes(n=5), filename="a.tsv",
                              sample_id="S", cancer_type="BRCA")
@@ -392,6 +398,12 @@ def test_samples_settings(monkeypatch, tmp_path):
     assert defaults.samples_enabled is False and defaults.samples_dir is None
     assert defaults.samples_max_upload_bytes == 50 * 1024 * 1024
     assert defaults.samples_retention_days == 0
+    # The expanded (gunzipped) cap defaults to the wire limit.
+    assert defaults.samples_max_expanded_bytes == defaults.samples_max_upload_bytes
+    assert ExpressionContextSettings(
+        _env_file=None, samples_max_upload_bytes=4096
+    ).samples_max_expanded_bytes == 4096
+    assert defaults.samples_min_mapped_genes == 5000
     monkeypatch.setenv("EXPRESSION_SAMPLES_DIR", str(tmp_path))
     assert ExpressionContextSettings(_env_file=None).samples_dir == str(tmp_path)
     monkeypatch.delenv("EXPRESSION_SAMPLES_DIR")
@@ -429,6 +441,8 @@ async def _round_trip(store):
     got = await store.get(first.run_id)
     assert (got.status, got.updated_at) == ("analyzing", later)
     assert await store.list_created_before(first.created_at + timedelta(seconds=30)) == [first.run_id]
+    assert await store.list_with_status("analyzing") == [first.run_id]
+    assert await store.list_with_status("deleting") == []
     assert await store.delete(first.run_id) is True
     assert await store.delete(first.run_id) is False
     assert [r.run_id for r in await store.list(None)] == [second.run_id]
@@ -461,3 +475,241 @@ async def mysql_sample_store():
 
 async def test_mysql_store_round_trip(mysql_sample_store):
     await _round_trip(mysql_sample_store)
+
+
+# ================================================= review round 1 fixes
+
+
+def _shipped_pairs(n=N):
+    from itertools import islice
+
+    from src.expression_context.sample_runs.gene_map import ensembl_table
+
+    return [(ensembl, names[0]) for ensembl, names in islice(sorted(ensembl_table().items()), n)]
+
+
+class ShippedSymbolGeneMaps:
+    """A bundle that knows the approved symbols of the first N shipped
+    Ensembl ids; no ``ensembl=`` given, so GeneMapper.build loads the shipped
+    HGNC table exactly as the production loaders do."""
+
+    def __init__(self, pairs):
+        self.pairs = pairs
+
+    async def load(self, bundle_tag):
+        return GeneMapper.build(f"bundle:{bundle_tag}", [(symbol, None) for _, symbol in self.pairs])
+
+
+def test_ensembl_only_upload_default_mapping_and_downloaded_tpms(tmp_path, monkeypatch):
+    pairs = _shipped_pairs()
+    harness = Harness(tmp_path, monkeypatch, gene_maps=ShippedSymbolGeneMaps(pairs))
+    tpms = {symbol: float(i % 97) + 0.5 for i, (_, symbol) in enumerate(pairs)}
+    lines = ["gene_id\tTPM"] + [f"{ensembl}.{i % 3 + 1}\t{tpms[symbol]!r}"
+                                for i, (ensembl, symbol) in enumerate(pairs)]
+    data = ("\n".join(lines) + "\n").encode()
+    with TestClient(harness.app) as client:
+        response = upload(client, data=data)
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert body["gene_id_type"] == "ensembl" and body["n_genes"] == N and body["n_unmapped"] == 0
+        assert body["report"]["n_mapped"] == N
+        download = client.get(body["download_url"])
+    assert download.status_code == 200
+    rows = gzip.decompress(download.content).decode().splitlines()
+    assert rows[0] == "hugo_symbol\ttpm" and len(rows) == N + 1
+    got = {symbol: float(value) for symbol, value in (row.split("\t") for row in rows[1:])}
+    assert got == pytest.approx(tpms)
+
+
+def test_unmapped_upload_rejected_before_anything_is_stored(harness, client):
+    lines = ["gene_id\tTPM"] + [f"ENSG9{i:010d}\t{TPM}" for i in range(N)]  # not real ids
+    response = upload(client, data=("\n".join(lines) + "\n").encode())
+    assert response.status_code == 422
+    report = response.json()["detail"]["report"]
+    assert report["n_mapped"] == 0 and "map to an HGNC symbol" in report["errors"][0]
+    assert harness.store.runs == {} and not any(harness.dir.iterdir())
+
+
+@pytest.mark.parametrize("rows", [
+    ["GENE1\t1e308", "GENE1\t1e308"],  # duplicate sum overflows
+    ["GENE1\t1e308", "GENE2\t1e308"],  # distinct rows, total overflows
+])
+def test_non_finite_aggregates_rejected_before_writing(tmp_path, monkeypatch, rows):
+    harness = Harness(tmp_path, monkeypatch, min_genes=1)
+    body = "gene\tTPM\n" + "\n".join([f"GENE{i}\t1" for i in range(3, N)] + rows) + "\n"
+    with TestClient(harness.app) as client:
+        response = upload(client, data=body.encode())
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["report"]["accepted"] is False
+    assert harness.store.runs == {} and not any(harness.dir.iterdir())
+
+
+def test_chunked_upload_without_length_is_capped(tmp_path, monkeypatch):
+    harness = Harness(tmp_path, monkeypatch, max_upload_bytes=64 * 1024)
+
+    def multipart(payload: bytes, boundary=b"XyZbound"):
+        def gen():
+            yield b"--" + boundary + b'\r\nContent-Disposition: form-data; name="sample_id"\r\n\r\nP-1\r\n'
+            yield b"--" + boundary + b'\r\nContent-Disposition: form-data; name="cancer_type"\r\n\r\nBRCA\r\n'
+            yield (b"--" + boundary + b'\r\nContent-Disposition: form-data; name="file"; '
+                   b'filename="s.tsv"\r\nContent-Type: text/plain\r\n\r\n')
+            for start in range(0, len(payload), 4096):
+                yield payload[start:start + 4096]
+            yield b"\r\n--" + boundary + b"--\r\n"
+        return gen()
+
+    headers = {**SAME_ORIGIN, "Content-Type": "multipart/form-data; boundary=XyZbound"}
+    with TestClient(harness.app) as client:
+        big = b"gene\tTPM\n" + b"GENE1\t1\n" * 40_000  # ~320 KB, streamed, no Content-Length
+        response = client.post(URL, content=multipart(big), headers=headers)
+        assert response.status_code == 413
+        small = sample_bytes(n=N)[:30_000]  # under the cap: parsed (then rejected for content)
+        response = client.post(URL, content=multipart(small), headers=headers)
+        assert response.status_code == 422
+    assert harness.store.runs == {}
+
+
+def test_gzip_within_wire_limit_but_over_expanded_cap_is_rejected(tmp_path, monkeypatch):
+    raw = sample_bytes()
+    packed = gzip.compress(raw)
+    limit = len(packed) * 2
+    assert len(packed) < limit < len(raw)
+    harness = Harness(tmp_path, monkeypatch, max_upload_bytes=limit)  # expanded cap = limit
+    with TestClient(harness.app) as client:
+        response = upload(client, data=packed, name="s.tsv.gz")
+    assert response.status_code == 422
+    assert "decompressed file is larger" in response.json()["detail"]["message"]
+    assert harness.store.runs == {}
+
+
+# ----------------------------------------------------- delete / retention
+
+
+def _break_storage(monkeypatch, service, exc=PermissionError(13, "Permission denied")):
+    calls = []
+
+    def broken(run_id):
+        calls.append(run_id)
+        raise exc
+
+    monkeypatch.setattr(service.storage, "delete", broken)
+    return calls
+
+
+def test_delete_with_filesystem_failure_keeps_retryable_record(harness, client, monkeypatch, caplog):
+    run_id = upload(client).json()["run_id"]
+    original_delete = harness.service.storage.delete
+    calls = _break_storage(monkeypatch, harness.service)
+    with caplog.at_level("ERROR"):
+        response = client.delete(f"{URL}/{run_id}", headers=SAME_ORIGIN)
+    assert response.status_code == 503 and calls == [run_id]
+    assert harness.store.runs[run_id].status == "deleting"
+    assert (harness.dir / run_id / "normalized.tsv.gz").exists()
+    assert run_id in caplog.text and "PermissionError" in caplog.text
+    assert "P-0095866-T05-TG1" not in caplog.text  # never the sample id
+    assert client.get(f"{URL}/{run_id}").json()["status"] == "deleting"
+    assert client.get(f"{URL}/{run_id}/normalized.tsv.gz").status_code == 404
+
+    monkeypatch.setattr(harness.service.storage, "delete", original_delete)
+    assert client.delete(f"{URL}/{run_id}", headers=SAME_ORIGIN).status_code == 204
+    assert run_id not in harness.store.runs and not (harness.dir / run_id).exists()
+
+
+def test_delete_with_files_already_gone_succeeds(harness, client):
+    import shutil
+
+    run_id = upload(client).json()["run_id"]
+    shutil.rmtree(harness.dir / run_id)
+    assert client.delete(f"{URL}/{run_id}", headers=SAME_ORIGIN).status_code == 204
+    assert run_id not in harness.store.runs
+
+
+async def test_purge_with_filesystem_failure_retries_next_pass(tmp_path, monkeypatch, caplog):
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    store = InMemorySampleRunStore()
+    service = SampleRunService(store=store, storage=SampleStorage(tmp_path), retention_days=30,
+                               clock=lambda: now, min_genes=1, min_mapped_genes=1)
+    old = await service.upload(owner="a@x.org", data=sample_bytes(n=5), filename="a.tsv",
+                               sample_id="SECRET-SAMPLE", cancer_type="BRCA")
+    store.runs[old.run_id].created_at = now - timedelta(days=31)
+    original_delete = service.storage.delete
+    calls = _break_storage(monkeypatch, service, OSError(16, "Device or resource busy"))
+    with caplog.at_level("ERROR"):
+        assert await service.purge_expired() == 0
+    assert calls == [old.run_id]  # tried once per pass, not looped on
+    assert store.runs[old.run_id].status == "deleting"
+    assert (tmp_path / old.run_id).exists()
+    assert "SECRET-SAMPLE" not in caplog.text and "could not be removed" in caplog.text
+
+    monkeypatch.setattr(service.storage, "delete", original_delete)
+    # Retried even with retention switched off: 'deleting' runs always are.
+    service.retention_days = 0
+    assert await service.purge_expired() == 1
+    assert store.runs == {} and not (tmp_path / old.run_id).exists()
+
+
+async def test_purge_loop_runs_without_retention_to_retry_deletes(tmp_path):
+    service = SampleRunService(store=InMemorySampleRunStore(), storage=SampleStorage(tmp_path),
+                               retention_days=0, purge_interval_seconds=3600)
+    service.start()
+    try:
+        assert service._purge_task is not None
+    finally:
+        await service.aclose()
+
+
+# ------------------------------------------------------------------ auth
+
+
+def test_auth_disabled_refuses_real_dependency(tmp_path, monkeypatch):
+    """No patched require_auth: ACGC's real one hands out a synthetic admin
+    when auth is off, and the sample routes must refuse it."""
+    monkeypatch.setattr(acgc_settings, "auth_enabled", False)
+    harness = Harness(tmp_path, monkeypatch, patch_auth=False)
+    run_id = "0" * 32
+    with TestClient(harness.app) as client:
+        assert upload(client).status_code == 403
+        assert client.get(URL).status_code == 403
+        assert client.get(f"{URL}/cancer-types").status_code == 403
+        assert client.get(f"{URL}/{run_id}").status_code == 403
+        assert client.get(f"{URL}/{run_id}/normalized.tsv.gz").status_code == 403
+        assert client.delete(f"{URL}/{run_id}", headers=SAME_ORIGIN).status_code == 403
+        assert "AUTH_ENABLED" in client.get(URL).json()["detail"]
+    assert harness.store.runs == {}
+
+
+def test_auth_enabled_real_dependency_rejects_anonymous(tmp_path, monkeypatch):
+    monkeypatch.setattr(acgc_settings, "auth_enabled", True)
+    harness = Harness(tmp_path, monkeypatch, patch_auth=False)
+    with TestClient(harness.app) as client:
+        assert client.get(URL).status_code == 401
+        assert upload(client).status_code == 401
+
+
+# ------------------------------------------------------ smaller fixes
+
+
+def test_boundary_like_content_inside_file_part_is_kept():
+    from src.expression_context.sample_runs.multipart import parse_multipart
+
+    boundary = "XyZbound"
+    content = (b"gene\tTPM\r\n--XyZboundNOT-A-DELIMITER\t1\r\n--XyZbound-x\t2\r\n"
+               b"--XyZbound \tpadded-but-no-crlf\r\nEND\t3")
+    body = (b"--XyZbound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.tsv\"\r\n\r\n"
+            + content + b"\r\n--XyZbound  \r\n"
+            b"Content-Disposition: form-data; name=\"sample_id\"\r\n\r\nP-1\r\n--XyZbound--\r\n")
+    parts = parse_multipart(body, f"multipart/form-data; boundary={boundary}")
+    assert parts["file"].content == content
+    assert parts["sample_id"].text() == "P-1"
+
+
+def test_download_filename_uses_run_id_and_responses_are_no_store(harness, client):
+    created = upload(client)
+    assert created.headers["cache-control"] == "no-store"
+    run_id = created.json()["run_id"]
+    assert client.get(URL).headers["cache-control"] == "no-store"
+    assert client.get(f"{URL}/{run_id}").headers["cache-control"] == "no-store"
+    download = client.get(f"{URL}/{run_id}/normalized.tsv.gz")
+    disposition = download.headers["content-disposition"]
+    assert disposition == f'attachment; filename="sample-run-{run_id}.normalized.tsv.gz"'
+    assert "P-0095866" not in disposition

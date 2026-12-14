@@ -78,7 +78,12 @@ class SampleStorage:
         return f"{run_id}/{original_name}", f"{run_id}/{NORMALIZED_NAME}", sha256_hex(normalized_gz)
 
     def delete(self, run_id: str) -> None:
-        shutil.rmtree(self._run_dir(run_id), ignore_errors=True)
+        """Remove a run's directory. Already gone is success; any other
+        failure raises (``OSError``) so the caller can keep the run for retry."""
+        try:
+            shutil.rmtree(self._run_dir(run_id))
+        except FileNotFoundError:
+            return
 
     def exists(self, run_id: str) -> bool:
         return self._run_dir(run_id).exists()

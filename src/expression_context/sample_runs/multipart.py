@@ -79,9 +79,7 @@ def parse_multipart(body: bytes, content_type: str) -> Dict[str, FormPart]:
         if body[position:position + 2] != b"\r\n":
             raise MultipartError("malformed multipart body.")
         position += 2
-        end = body.find(b"\r\n" + delimiter, position)
-        if end < 0:
-            raise MultipartError("multipart body is truncated.")
+        end = _delimiter_line(body, delimiter, position)
         raw = body[position:end]
         head, sep, content = raw.partition(b"\r\n\r\n")
         if not sep:
@@ -104,4 +102,29 @@ def parse_multipart(body: bytes, content_type: str) -> Dict[str, FormPart]:
                 content_type=headers.get("content-type"),
             )
         position = end + 2 + len(delimiter)
+        # Transport padding (RFC 2046) between the boundary and its CRLF.
+        while body[position:position + 1] in (b" ", b"\t"):
+            position += 1
     return parts
+
+
+def _delimiter_line(body: bytes, delimiter: bytes, position: int) -> int:
+    """Index of the next *complete* delimiter line at or after ``position``:
+    CRLF + ``--boundary``, optional spaces/tabs, then CRLF (next part) or
+    ``--`` (close). Boundary-like bytes inside a part's content that do not
+    form such a line are content."""
+    marker = b"\r\n" + delimiter
+    search = position
+    while True:
+        end = body.find(marker, search)
+        if end < 0:
+            raise MultipartError("multipart body is truncated.")
+        after = end + len(marker)
+        if body[after:after + 2] == b"--":
+            return end
+        cursor = after
+        while body[cursor:cursor + 1] in (b" ", b"\t"):
+            cursor += 1
+        if body[cursor:cursor + 2] == b"\r\n":
+            return end
+        search = end + 1

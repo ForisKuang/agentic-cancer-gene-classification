@@ -426,7 +426,7 @@ All created by the module, only when enabled; dropped on removal.
   "Sample uploads"): one row per uploaded sample: `id` (PK), `owner`,
   `sample_id`, `cancer_type_raw`, `cancer_type_resolved`, `assay`, `notes`,
   `gene_id_type`, `value_column`, `n_genes`, `n_unmapped`, `warnings_json`,
-  `report_json`, `status` (`uploaded|analyzing|done|failed`),
+  `report_json`, `status` (`uploaded|analyzing|done|failed|deleting`),
   `original_filename`, `original_path`, `normalized_path`, `sha256`,
   `normalized_sha256`, `size_bytes`, `created_at`, `updated_at`.
 
@@ -447,8 +447,9 @@ All created by the module, only when enabled; dropped on removal.
 | `EXPRESSION_CONTEXT_SAMPLES_ENABLED` | `false` | Turns on curator sample uploads (needs `EXPRESSION_CONTEXT_ENABLED`). |
 | `EXPRESSION_SAMPLES_DIR` (or `EXPRESSION_CONTEXT_SAMPLES_DIR`) | unset | Private directory for uploaded files; required when samples are enabled. |
 | `EXPRESSION_CONTEXT_SAMPLES_MAX_UPLOAD_BYTES` | `52428800` (50 MB) | Largest accepted upload, as uploaded. |
-| `EXPRESSION_CONTEXT_SAMPLES_MAX_DECOMPRESSED_BYTES` | `268435456` (256 MB) | Largest gunzipped size of a `.gz` upload. |
-| `EXPRESSION_CONTEXT_SAMPLES_RETENTION_DAYS` | `0` (keep) | Runs older than this are purged (rows and files), checked hourly. |
+| `EXPRESSION_CONTEXT_SAMPLES_MAX_DECOMPRESSED_BYTES` | the upload limit (50 MB) | Largest expanded (gunzipped) size of an upload. |
+| `EXPRESSION_CONTEXT_SAMPLES_MIN_MAPPED_GENES` | `5000` | Uploads with fewer genes mapped to an HGNC symbol are rejected. |
+| `EXPRESSION_CONTEXT_SAMPLES_RETENTION_DAYS` | `0` (keep) | Runs older than this are purged (files, then rows), checked hourly. |
 
 Further tuning knobs (timeouts, size limits, batch size, lease timings, pool
 size) are documented in `src/expression_context/settings.py`.
@@ -464,8 +465,11 @@ is a later change**: runs stay `uploaded`, and
 `sample_runs.service.enqueue_analysis(run_id)` is a documented no-op hook the
 analysis change will implement (moving runs to `analyzing` → `done|failed`).
 
-API (all routes require the curator or admin role, `require_curator`; a run is
-visible to its owner and to admins, anyone else gets 404):
+API (all routes need application auth **on** and a signed-in, active curator or
+admin — `require_sample_curator`; with `AUTH_ENABLED=false` ACGC hands every
+request a synthetic admin, so every sample route answers 403 then. A run is
+visible to its owner and to admins, anyone else gets 404; detail, list and
+upload responses are `Cache-Control: no-store`):
 
 | Method | Path | |
 |---|---|---|
@@ -473,13 +477,14 @@ visible to its owner and to admins, anyone else gets 404):
 | `GET` | `/v1/expression-context/samples` | Own runs, newest first (`limit` ≤ 200); admins add `all=true` for everyone's. |
 | `GET` | `/v1/expression-context/samples/cancer-types` | Cohort codes and names a cancer type can resolve to. |
 | `GET` | `/v1/expression-context/samples/{run_id}` | Run detail with the stored validation report. |
-| `DELETE` | `/v1/expression-context/samples/{run_id}` | Owner or admin; removes the row and both files. |
-| `GET` | `/v1/expression-context/samples/{run_id}/normalized.tsv.gz` | Owner or admin; `hugo_symbol<TAB>tpm`, gzipped. |
+| `DELETE` | `/v1/expression-context/samples/{run_id}` | Owner or admin; `204` once both files and the row are gone (files already missing count as removed). If the files can't be removed: `503`, the run stays as `deleting` and is retried by the next DELETE or the hourly purge. |
+| `GET` | `/v1/expression-context/samples/{run_id}/normalized.tsv.gz` | Owner or admin; `hugo_symbol<TAB>tpm`, gzipped, saved as `sample-run-<run_id>.normalized.tsv.gz` (never the sample id); 404 while `deleting`. |
 
 Browser (cookie) writes need same-origin evidence (`Sec-Fetch-Site` or a
 matching `Origin`/`Referer`), as the batch endpoints do; API keys are exempt.
 The module adds no dependency: the multipart body is read by a small
-stdlib reader with a hard size cap.
+stdlib reader with a hard size cap (chunked bodies included); a part ends only
+at a complete delimiter line, so boundary-like bytes inside a file are content.
 
 **Cancer type.** Stored as typed (`cancer_type_raw`) and resolved to one of the
 32 TCGA cohort codes (`cancer_type_resolved`) using the names the module
@@ -490,31 +495,57 @@ curated phrases/abbreviations, case-insensitive. Unknown or ambiguous names
 
 **Parsing and validation** (`sample_runs/parser.py`):
 
-- Delimiter (tab, comma, whitespace) and header row are detected; `#` lines
-  are skipped.
+- Limits: the upload limit (50 MB) applies on the wire and, by default, to
+  the expanded size; gzip is inflated in bounded chunks and refused past the
+  cap. Rows are split, validated and aggregated one at a time with explicit
+  caps (64 columns, 16,384 characters per field, 1,000,000 rows,
+  `parser.ParseLimits`).
+- Delimiter (tab, comma, whitespace) is detected; `#` lines are skipped. The
+  first row is a header only with positive evidence (a recognized name such
+  as `gene`, `gene_id`, `TPM`, `entrez_id`, or a non-numeric label over a
+  numeric column); otherwise it is data and validated like any row.
 - Gene column: HGNC symbol, Ensembl gene id (version stripped; `_PAR_Y` rows
-  skipped) or Entrez id, detected from the values and recorded
-  (`gene_id_type`). A symbol column wins when several are present.
+  skipped) or Entrez id, recorded as `gene_id_type`. Candidates are ranked by
+  a recognized identifier header (type-specific over generic over none), then
+  by how many values map, then symbol > Ensembl > Entrez; a tie left after
+  that is rejected as ambiguous (so `row_label,entrez_id,TPM` picks
+  `entrez_id`).
 - Value column: the one column whose header contains `TPM`, else the single
   numeric column (warning if it is not labelled TPM). Several candidates →
   rejected as ambiguous.
-- Rejected: non-numeric, missing, infinite or negative values; fewer than
-  10,000 distinct genes; unsupported file types; broken gzip.
+- Rejected (before any file or row is written): non-numeric, missing,
+  infinite or negative values — checked before the row's identifier, so a bad
+  value is an error even on a skipped row; a duplicate sum or the total that
+  overflows; fewer than 10,000 distinct genes; fewer than
+  `EXPRESSION_CONTEXT_SAMPLES_MIN_MAPPED_GENES` genes mapped to an HGNC
+  symbol (so never zero); unsupported file types; broken gzip; files over the
+  limits above.
 - Warnings: duplicate genes (summed, with a count); TPM sum outside
   0.5e6–1.5e6 (FPKM or counts?); maximum below 30 (log scale?); invalid gene
   ids skipped; unmapped genes.
 - Normalization uses the active bundle's gene map (symbols, aliases, Entrez
-  ids). Unmapped genes are counted (`n_unmapped`) and left out of the
-  normalized table. The bundle has **no Ensembl ids**, so an Ensembl-only file
-  is accepted with every gene unmapped and a warning asking for a symbol
-  column; with no bundle loaded, symbols are kept unvalidated.
+  ids) plus the shipped **Ensembl → HGNC table**
+  `sample_runs/ensembl_hgnc.tsv.gz` (approved HGNC genes with an Ensembl id,
+  with previous symbols; ~350 KB). Its `#` header records provenance (HGNC
+  complete-set URL, source date, source SHA-256, row count, format version;
+  `gene_map.ensembl_map_provenance()`); rebuild it by hand with
+  `python -m src.expression_context.sample_runs.build_ensembl_map
+  hgnc_complete_set.txt --source-date YYYY-MM-DD`. An Ensembl id maps to the
+  first of its HGNC symbols the bundle knows (so a renamed gene still lands on
+  the bundle's symbol); with no bundle loaded, to the approved symbol. Ids HGNC
+  gives to several genes stay unmapped. Unmapped genes are counted
+  (`n_unmapped`) and left out of the normalized table; with no bundle loaded,
+  symbols are kept unvalidated.
 
 **Storage.** `<EXPRESSION_SAMPLES_DIR>/<run_id>/original.<ext>[.gz]` (as
 uploaded) and `normalized.tsv.gz`, directories 0700 and files 0600, with the
 upload's SHA-256 recorded. Nothing there is served statically; the
 normalized file is only returned by the owner/admin download route.
-`EXPRESSION_CONTEXT_SAMPLES_RETENTION_DAYS > 0` purges older runs hourly
-(`SampleRunService.purge_expired`).
+Deleting (DELETE or retention) marks the run `deleting`, removes its files,
+then its row; a filesystem failure is logged (run id and error type, never
+the sample id) and the run is retried hourly (`SampleRunService.purge_expired`,
+which always runs). `EXPRESSION_CONTEXT_SAMPLES_RETENTION_DAYS > 0` also
+purges older runs on that pass.
 
 **Page.** The Expression stats page gets a "Samples" tab (upload form,
 validation report, list of the caller's runs with download and delete). The

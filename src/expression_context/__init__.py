@@ -98,7 +98,8 @@ async def _default_samples_factory(app: Any, settings: ExpressionContextSettings
         catalog=service.catalog,
         gene_maps=MySQLGeneMapSource(pool),
         max_upload_bytes=settings.samples_max_upload_bytes,
-        max_decompressed_bytes=settings.samples_max_decompressed_bytes,
+        max_decompressed_bytes=settings.samples_max_expanded_bytes,
+        min_mapped_genes=settings.samples_min_mapped_genes,
         retention_days=settings.samples_retention_days,
     )
 

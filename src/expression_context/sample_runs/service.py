@@ -19,6 +19,7 @@ from src.expression_context.sample_runs.models import (
     ValidationWarning,
 )
 from src.expression_context.sample_runs.parser import (
+    MIN_MAPPED_GENES,
     ParsedSample,
     SampleFileError,
     parse_expression_file,
@@ -37,6 +38,10 @@ MAX_NOTES_CHARS = 2000
 
 class InvalidUpload(ValueError):
     """A form field (not the file) is invalid."""
+
+
+class SampleDeleteFailed(RuntimeError):
+    """A run's files could not be removed; the run is kept as ``deleting``."""
 
 
 class GeneMapSource(Protocol):
@@ -107,9 +112,10 @@ class SampleRunService:
         catalog: Any = None,
         gene_maps: Optional[GeneMapSource] = None,
         max_upload_bytes: int = 50 * 1024 * 1024,
-        max_decompressed_bytes: int = 256 * 1024 * 1024,
+        max_decompressed_bytes: Optional[int] = None,
         retention_days: int = 0,
         min_genes: Optional[int] = None,
+        min_mapped_genes: int = MIN_MAPPED_GENES,
         analysis_hook: Callable[[str], Awaitable[None]] = enqueue_analysis,
         clock: Callable[[], datetime] = _now,
         purge_interval_seconds: float = PURGE_INTERVAL_SECONDS,
@@ -119,9 +125,11 @@ class SampleRunService:
         self.catalog = catalog
         self.gene_maps = gene_maps
         self.max_upload_bytes = max_upload_bytes
-        self.max_decompressed_bytes = max_decompressed_bytes
+        # The expanded (gunzipped) cap defaults to the upload limit.
+        self.max_decompressed_bytes = max_decompressed_bytes or max_upload_bytes
         self.retention_days = retention_days
         self.min_genes = min_genes
+        self.min_mapped_genes = min_mapped_genes
         self.analysis_hook = analysis_hook
         self.clock = clock
         self.purge_interval_seconds = purge_interval_seconds
@@ -132,7 +140,9 @@ class SampleRunService:
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
         self.storage.ensure_root()
-        if self.retention_days > 0 and self._purge_task is None:
+        # Hourly: retries runs stuck in 'deleting' and, with a retention set,
+        # purges expired runs.
+        if self._purge_task is None:
             self._purge_task = asyncio.get_running_loop().create_task(self._purge_forever())
 
     async def aclose(self) -> None:
@@ -146,7 +156,7 @@ class SampleRunService:
             try:
                 removed = await self.purge_expired()
                 if removed:
-                    logger.info("Purged %d expired sample run(s)", removed)
+                    logger.info("Purged %d sample run(s)", removed)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -206,7 +216,9 @@ class SampleRunService:
         base_suffix, gz = split_filename(filename)
 
         mapper = await self.gene_mapper()
-        kwargs = {} if self.min_genes is None else {"min_genes": self.min_genes}
+        kwargs = {"min_mapped_genes": self.min_mapped_genes}
+        if self.min_genes is not None:
+            kwargs["min_genes"] = self.min_genes
         parsed: ParsedSample = await asyncio.to_thread(
             parse_expression_file,
             data,
@@ -249,7 +261,13 @@ class SampleRunService:
         try:
             await self.store.insert(record)
         except BaseException:
-            await asyncio.to_thread(self.storage.delete, run_id)
+            try:
+                await asyncio.to_thread(self.storage.delete, run_id)
+            except OSError as exc:
+                logger.error(
+                    "Could not remove files of unsaved sample run %s: %s",
+                    run_id, type(exc).__name__,
+                )
             raise
         try:
             await self.analysis_hook(run_id)
@@ -265,25 +283,55 @@ class SampleRunService:
         return await self.store.list(owner, limit=limit)
 
     async def delete(self, run_id: str) -> bool:
-        removed = await self.store.delete(run_id)
-        await asyncio.to_thread(self.storage.delete, run_id)
-        return removed
+        """Files first, then the row. The run is marked ``deleting`` before
+        its files are touched; if removing them fails the row is kept in that
+        state (retried by a later DELETE or the hourly purge) and
+        ``SampleDeleteFailed`` is raised. Files already gone count as removed.
+        Logs name the run id only, never the sample id."""
+        record = await self.store.get(run_id)
+        if record is None:
+            return False
+        if record.status != "deleting":
+            await self.store.set_status(run_id, "deleting", self.clock())
+        try:
+            await asyncio.to_thread(self.storage.delete, run_id)
+        except OSError as exc:
+            logger.error(
+                "Could not remove files of sample run %s (%s: %s); kept as 'deleting' for retry",
+                run_id, type(exc).__name__, getattr(exc, "strerror", None) or "error",
+            )
+            raise SampleDeleteFailed(run_id) from exc
+        return await self.store.delete(run_id)
 
     # ----------------------------------------------------------- retention
     async def purge_expired(self, now: Optional[datetime] = None) -> int:
-        """Delete runs (rows and files) older than the retention period.
-        A retention of 0 days keeps everything."""
-        if self.retention_days <= 0:
-            return 0
-        cutoff = (now or self.clock()) - timedelta(days=self.retention_days)
+        """Retry runs left ``deleting`` and, with a retention set, delete runs
+        (files, then rows) older than it; 0 days keeps everything. A run whose
+        files can't be removed stays and is retried on the next pass."""
         removed = 0
-        while True:
-            run_ids = await self.store.list_created_before(cutoff, limit=500)
-            if not run_ids:
-                return removed
+        failed: set[str] = set()
+
+        async def attempt(run_ids: List[str]) -> None:
+            nonlocal removed
             for run_id in run_ids:
-                await self.delete(run_id)
-                removed += 1
+                try:
+                    if await self.delete(run_id):
+                        removed += 1
+                except SampleDeleteFailed:
+                    failed.add(run_id)
+
+        await attempt(await self.store.list_with_status("deleting", limit=500))
+        if self.retention_days > 0:
+            cutoff = (now or self.clock()) - timedelta(days=self.retention_days)
+            while True:
+                batch = await self.store.list_created_before(cutoff, limit=500 + len(failed))
+                todo = [run_id for run_id in batch if run_id not in failed]
+                if not todo:
+                    break
+                await attempt(todo)
+        if failed:
+            logger.error("Sample purge: %d run(s) could not be removed; will retry", len(failed))
+        return removed
 
 
 def _safe_filename(filename: str) -> str:

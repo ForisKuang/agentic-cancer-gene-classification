@@ -143,9 +143,12 @@ class ExpressionContextSettings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("EXPRESSION_SAMPLES_DIR", "EXPRESSION_CONTEXT_SAMPLES_DIR"),
     )
-    # Largest accepted upload (bytes, as uploaded) and largest gunzipped size.
+    # Largest accepted upload (bytes, as uploaded) and largest expanded
+    # (gunzipped) size; the expanded cap defaults to the upload limit.
     samples_max_upload_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
-    samples_max_decompressed_bytes: int = Field(default=256 * 1024 * 1024, ge=1024)
+    samples_max_decompressed_bytes: Optional[int] = Field(default=None, ge=1024)
+    # Uploads with fewer genes mapped to an HGNC symbol are rejected.
+    samples_min_mapped_genes: int = Field(default=5000, ge=1)
     # Runs (rows and files) older than this many days are purged hourly;
     # 0 keeps everything.
     samples_retention_days: int = Field(default=0, ge=0)
@@ -197,6 +200,10 @@ class ExpressionContextSettings(BaseSettings):
                 "EXPRESSION_SAMPLES_DIR must be set when EXPRESSION_CONTEXT_SAMPLES_ENABLED is true"
             )
         return self
+
+    @property
+    def samples_max_expanded_bytes(self) -> int:
+        return self.samples_max_decompressed_bytes or self.samples_max_upload_bytes
 
     @property
     def min_check_period_seconds(self) -> float:

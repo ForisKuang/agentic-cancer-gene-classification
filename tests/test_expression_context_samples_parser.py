@@ -1,10 +1,13 @@
 """Sample-upload parser (expression-context sample_runs): delimiter/header
-detection, gene id types, value-column choice, validation and normalization.
-Pure functions: no app, MySQL or Redis."""
+detection, gene id types and column choice, the shipped Ensembl → HGNC map,
+validation (values, finiteness, mapped-gene minimum), resource limits and
+normalization. Pure functions: no app, MySQL or Redis."""
 
 from __future__ import annotations
 
 import gzip
+import zlib
+from itertools import islice
 
 import pytest
 
@@ -13,8 +16,14 @@ from src.expression_context.sample_runs.cancer_types import (
     UnknownCancerType,
     resolve_cancer_type,
 )
-from src.expression_context.sample_runs.gene_map import GeneMapper
+from src.expression_context.sample_runs.gene_map import (
+    GeneMapper,
+    MySQLGeneMapSource,
+    ensembl_map_provenance,
+    ensembl_table,
+)
 from src.expression_context.sample_runs.parser import (
+    ParseLimits,
     SampleFileError,
     decompress,
     parse_expression_file,
@@ -29,9 +38,12 @@ def symbols(n=N):
     return [f"GENE{i}" for i in range(n)]
 
 
-def mapper(n=N, **kw):
+def mapper(n=N, aliases=(), ensembl=None):
+    """A bundle-backed mapper over GENE0..; ``ensembl`` defaults to an empty
+    table so these tests don't depend on the shipped file (tests that use it
+    say so)."""
     genes = [(s, 100_000 + i) for i, s in enumerate(symbols(n))]
-    return GeneMapper.build("bundle:test", genes, kw.get("aliases", ()), kw.get("ensembl", ()))
+    return GeneMapper.build("bundle:test", genes, aliases, {} if ensembl is None else ensembl)
 
 
 def table(rows, header=None, sep="\t"):
@@ -44,11 +56,17 @@ def parse(data, name="sample.tsv", m=None, **kw):
     return parse_expression_file(data, name, mapper=m or mapper(), **kw)
 
 
-def rejected(data, name="sample.tsv", **kw) -> str:
+def rejected(data, name="sample.tsv", **kw):
     with pytest.raises(SampleFileError) as info:
         parse(data, name, **kw)
     assert info.value.report.accepted is False
     return " ".join(info.value.report.errors)
+
+
+def report_of(data, name="sample.tsv", **kw):
+    with pytest.raises(SampleFileError) as info:
+        parse(data, name, **kw)
+    return info.value.report
 
 
 def codes(result):
@@ -80,7 +98,7 @@ def test_symbols_map_case_insensitively_and_through_aliases():
 def test_ensembl_ids_strip_versions_and_skip_par_y():
     rows = [(f"ENSG{i:011d}.{i % 7 + 1}", TPM) for i in range(N)]
     rows.append(("ENSG00000000001.3_PAR_Y", 0))
-    ensembl = [(f"ENSG{i:011d}", s) for i, s in enumerate(symbols())]
+    ensembl = {f"ENSG{i:011d}": (s,) for i, s in enumerate(symbols())}
     result = parse(table(rows, header=("gene_id", "TPM")), m=mapper(ensembl=ensembl))
     report = result.report
     assert report.gene_id_type == "ensembl" and report.n_genes == N and report.n_unmapped == 0
@@ -88,11 +106,76 @@ def test_ensembl_ids_strip_versions_and_skip_par_y():
     assert result.values["ENSG00000000005"] == pytest.approx(TPM)
 
 
-def test_ensembl_without_mapping_is_accepted_but_unmapped():
-    rows = [(f"ENSG{i:011d}", TPM) for i in range(N)]
-    result = parse(table(rows, header=("gene_id", "TPM")))
-    assert result.report.n_unmapped == N and result.normalized == {}
-    assert {"ensembl_mapping_unavailable", "unmapped_genes"} <= codes(result)
+def _shipped_sample(n=N):
+    """(ENSG id, approved symbol) pairs from the shipped mapping file."""
+    return [(ensembl, names[0]) for ensembl, names in islice(sorted(ensembl_table().items()), n)]
+
+
+def test_shipped_ensembl_map_has_provenance_and_known_genes():
+    provenance = ensembl_map_provenance()
+    assert provenance["format_version"] == "1"
+    assert provenance["source"].startswith("https://storage.googleapis.com/public-download-files/hgnc/")
+    assert len(provenance["source_sha256"]) == 64 and provenance["source_date"]
+    assert int(provenance["rows"]) > 40_000
+    table_ = ensembl_table()
+    assert table_["ENSG00000141510"][0] == "TP53"
+    assert table_["ENSG00000141736"][0] == "ERBB2"
+
+
+def test_ensembl_only_upload_through_default_mapping():
+    """No ``ensembl=`` given: GeneMapper.build loads the shipped HGNC table,
+    as the production loaders do."""
+    pairs = _shipped_sample()
+    bundle = GeneMapper.build("bundle:prod", [(symbol, None) for _, symbol in pairs])
+    rows = [(f"{ensembl}.{i % 5 + 1}", float(i % 50) * 2.0 + 1.0) for i, (ensembl, _) in enumerate(pairs)]
+    result = parse(table(rows, header=("gene_id", "TPM")), m=bundle)
+    report = result.report
+    assert report.gene_id_type == "ensembl" and report.n_mapped == N and report.n_unmapped == 0
+    for i, (_, symbol) in enumerate(pairs[:50]):
+        assert result.normalized[symbol] == pytest.approx(float(i % 50) * 2.0 + 1.0)
+
+
+def test_ensembl_maps_to_previous_symbol_the_bundle_uses():
+    ensembl = {"ENSG00000000001": ("NEWNAME", "OLDNAME")}
+    bundle = GeneMapper.build("bundle:old", [("OLDNAME", None)], ensembl=ensembl)
+    assert bundle.map("ENSG00000000001", "ensembl") == "OLDNAME"
+    assert GeneMapper.unavailable(ensembl=ensembl).map("ENSG00000000001", "ensembl") == "NEWNAME"
+
+
+async def test_production_mysql_loader_includes_ensembl_table():
+    class Cursor:
+        def __init__(self):
+            self.results = [[("TP53", 7157)], [("P53", "TP53")]]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def execute(self, sql, params):
+            return None
+
+        async def fetchall(self):
+            return self.results.pop(0)
+
+    class Conn:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    class Pool:
+        def acquire(self):
+            return Conn()
+
+    loaded = await MySQLGeneMapSource(Pool()).load("tag1")
+    assert loaded.map("ENSG00000141510", "ensembl") == "TP53"
+    assert loaded.map("7157", "entrez") == "TP53" and loaded.map("p53", "symbol") == "TP53"
 
 
 def test_symbol_column_wins_over_ensembl_column():
@@ -131,7 +214,7 @@ def test_gzip_and_comment_lines():
 
 def test_unknown_mapping_keeps_symbols_with_warning():
     data = table([(s, TPM) for s in symbols()], header=("gene", "TPM"))
-    result = parse(data, m=GeneMapper.unavailable())
+    result = parse(data, m=GeneMapper.unavailable(ensembl={}))
     assert result.report.gene_mapping == "unavailable" and result.report.n_unmapped == 0
     assert "gene_mapping_unavailable" in codes(result)
 
@@ -149,6 +232,78 @@ def test_single_unlabelled_numeric_column_is_used_with_warning():
     assert "value_column_not_tpm" in codes(result)
 
 
+# ------------------------------------------------- mapped-gene minimum (1)
+
+
+def test_zero_mapped_genes_rejected():
+    rows = [(f"ENSG{i:011d}", TPM) for i in range(N)]
+    report = report_of(table(rows, header=("gene_id", "TPM")), m=mapper(ensembl={}))
+    assert report.n_genes == N and report.n_mapped == 0 and report.n_unmapped == N
+    assert "Only 0 of 10000 genes map to an HGNC symbol" in report.errors[0]
+
+
+def test_mapped_genes_below_configured_minimum_rejected():
+    rows = [(s, TPM) for s in symbols()]
+    small = mapper(n=3000)  # GENE3000.. unknown to the bundle
+    message = rejected(table(rows, header=("gene", "TPM")), m=small, min_mapped_genes=5000)
+    assert "Only 3000 of 10000 genes" in message and "at least 5000" in message
+    ok = parse(table(rows, header=("gene", "TPM")), m=small, min_mapped_genes=3000)
+    assert ok.report.n_mapped == 3000 and "unmapped_genes" in codes(ok)
+
+
+# --------------------------------------------------- header detection (2)
+
+
+def test_headerless_first_row_with_nan_is_rejected():
+    data = b"TP53,NaN\n" + table([(s, TPM) for s in symbols()], sep=",")
+    report = report_of(data, "s.csv")
+    assert report.has_header is False
+    assert "line 1" in report.errors[0] and "'NaN'" in report.errors[0]
+
+
+def test_headerless_first_row_counts_as_data():
+    data = table([("GENE0", 7.0)] + [(s, TPM) for s in symbols()[1:]], sep=",")
+    result = parse(data, "s.csv")
+    assert result.report.has_header is False and result.normalized["GENE0"] == 7.0
+
+
+def test_unrecognized_header_needs_a_non_numeric_label_over_numbers():
+    rows = [(s, TPM) for s in symbols()]
+    result = parse(table(rows, header=("probe", "sample_1")))
+    assert result.report.has_header and result.report.value_column == "sample_1"
+
+
+def test_value_is_validated_before_skipping_an_invalid_identifier():
+    rows = [(s, TPM) for s in symbols()] + [("__no_feature", "abc")]
+    message = rejected(table(rows, header=("gene", "TPM")))
+    assert "'abc'" in message and "__no_feature" in message
+    rows[-1] = ("__no_feature", 3)
+    result = parse(table(rows, header=("gene", "TPM")))
+    assert "invalid_gene_ids" in codes(result)
+
+
+# ------------------------------------------------- gene-column choice (3)
+
+
+def test_recognized_entrez_header_beats_text_row_labels():
+    rows = [(f"row{i}", 100_000 + i, TPM) for i in range(N)]
+    result = parse(table(rows, header=("row_label", "entrez_id", "TPM"), sep=","), "s.csv")
+    assert (result.report.gene_column, result.report.gene_id_type) == ("entrez_id", "entrez")
+    assert result.report.n_unmapped == 0
+
+
+def test_mapping_coverage_breaks_ties_between_unrecognized_headers():
+    rows = [(f"lbl{i}", s, TPM) for i, s in enumerate(symbols())]
+    result = parse(table(rows, header=("label", "feature", "TPM")))
+    assert result.report.gene_column == "feature"
+
+
+def test_unresolved_gene_column_tie_is_rejected():
+    rows = [(s, s, TPM) for s in symbols()]
+    message = rejected(table(rows, header=("left", "right", "TPM")))
+    assert "Ambiguous gene column" in message and "'left'" in message and "'right'" in message
+
+
 # ----------------------------------------------------------- validation
 
 
@@ -161,12 +316,12 @@ def test_duplicates_are_summed_with_warning():
     assert warning.count == 3
 
 
-@pytest.mark.parametrize("bad", ["NA", "nan", "", "abc", "inf", "-1.5"])
+@pytest.mark.parametrize("bad", ["NA", "nan", "", "abc", "inf", "-1.5", "1e400"])
 def test_bad_values_reject_the_file(bad):
     rows = [(s, TPM) for s in symbols()]
     rows[7] = ("GENE7", bad)
     message = rejected(table(rows, header=("gene", "TPM")))
-    assert "data line 9" in message and "GENE7" in message
+    assert "line 9" in message and "GENE7" in message
 
 
 def test_too_few_genes_rejected():
@@ -199,22 +354,12 @@ def test_two_tpm_columns_rejected():
 def test_header_only_and_ragged_rows_rejected():
     assert "no data rows" in rejected(b"gene\tTPM\n")
     rows = table([(s, TPM) for s in symbols()], header=("gene", "TPM")) + b"EXTRA\t1\t2\n"
-    assert "do not have 2 columns" in rejected(rows)
+    assert "expected 2 columns, found 3" in rejected(rows)
 
 
 def test_no_gene_column_rejected():
     rows = [(i * 0.5, TPM) for i in range(N)]
     assert "No gene identifier column" in rejected(table(rows, header=("x", "TPM")))
-
-
-def test_file_types_and_gzip_checks():
-    assert split_filename("a.TSV.GZ") == (".tsv", True)
-    with pytest.raises(SampleFileError):
-        split_filename("a.xlsx")
-    assert "not gzip" in rejected(b"gene\tTPM\n", "a.tsv.gz")
-    with pytest.raises(SampleFileError, match="larger than"):
-        decompress(gzip.compress(b"x" * 5000), max_bytes=1000)
-    assert decompress(gzip.compress(b"ab") + gzip.compress(b"cd"), max_bytes=10) == b"abcd"
 
 
 def test_binary_rejected():
@@ -227,6 +372,116 @@ def test_normalized_tsv_round_trip():
     assert lines[0] == "hugo_symbol\ttpm" and len(lines) == N + 1
     symbol, value = lines[1].split("\t")
     assert float(value) == pytest.approx(result.normalized[symbol])
+
+
+# ------------------------------------------------------- non-finite (5)
+
+
+def test_duplicate_rows_overflowing_are_rejected():
+    rows = [(s, 1.0) for s in symbols(10)] + [("GENE1", 1e308), ("GENE1", 1e308)]
+    report = report_of(table(rows, header=("gene", "TPM")), min_genes=1, min_mapped_genes=1)
+    assert "summing duplicate 'GENE1' overflows" in report.errors[0]
+
+
+def test_distinct_rows_overflowing_total_are_rejected():
+    rows = [(s, 1e308) for s in symbols(10)]
+    report = report_of(table(rows, header=("gene", "TPM")), min_genes=1, min_mapped_genes=1)
+    assert "non-finite total" in report.errors[0]
+
+
+def test_collapsing_mapped_symbols_cannot_overflow():
+    # Two inputs mapping to one symbol: bounded by the (finite) total.
+    rows = [("GENE0", 8e307), ("OLDNAME", 8e307)] + [(s, 1.0) for s in symbols(10)[1:]]
+    result = parse(table(rows, header=("gene", "TPM")), m=mapper(aliases=[("OLDNAME", "GENE0")]),
+                   min_genes=1, min_mapped_genes=1)
+    assert result.normalized["GENE0"] == pytest.approx(1.6e308)
+
+
+# ------------------------------------------------------ resource limits (4)
+
+
+def test_file_types_and_gzip_checks():
+    assert split_filename("a.TSV.GZ") == (".tsv", True)
+    with pytest.raises(SampleFileError):
+        split_filename("a.xlsx")
+    assert "not gzip" in rejected(b"gene\tTPM\n", "a.tsv.gz")
+    with pytest.raises(SampleFileError, match="larger than"):
+        decompress(gzip.compress(b"x" * 5000), max_bytes=1000)
+
+
+def test_decompress_bounded_chunks_and_concatenated_members():
+    members = [gzip.compress(bytes([65 + i]) * 3000) for i in range(5)]
+    data = b"".join(members)
+    out = decompress(data, max_bytes=15_000, chunk_bytes=7)
+    assert out == b"".join(bytes([65 + i]) * 3000 for i in range(5))
+    assert decompress(gzip.compress(b"ab") + gzip.compress(b"cd"), max_bytes=10) == b"abcd"
+    with pytest.raises(SampleFileError, match="larger than"):
+        decompress(data, max_bytes=14_999, chunk_bytes=7)
+    with pytest.raises(SampleFileError, match="truncated"):
+        decompress(members[0][:-6], max_bytes=10_000, chunk_bytes=5)
+    with pytest.raises(SampleFileError, match="not valid gzip"):
+        decompress(members[0] + b"\x1f\x8bgarbage", max_bytes=10_000)
+
+
+def test_decompress_never_inflates_much_past_the_cap(monkeypatch):
+    # A bomb: ~10 MB of zeros in a few KB. Output requested per call is capped,
+    # so total work is bounded by the budget, not by the bomb.
+    bomb = gzip.compress(b"\x00" * 10_000_000)
+    produced = []
+    real = zlib.decompressobj
+
+    def tracking(*args):
+        inner = real(*args)
+
+        class Wrapper:
+            def decompress(self, chunk, max_length):
+                out = inner.decompress(chunk, max_length)
+                produced.append(len(out))
+                return out
+
+            def __getattr__(self, name):
+                return getattr(inner, name)
+
+        return Wrapper()
+
+    monkeypatch.setattr(zlib, "decompressobj", tracking)
+    with pytest.raises(SampleFileError, match="larger than"):
+        decompress(bomb, max_bytes=100_000)
+    assert sum(produced) <= 100_001
+
+
+def test_plain_file_over_expanded_cap_rejected():
+    data = table([(s, TPM) for s in symbols()], header=("gene", "TPM"))
+    assert "byte limit" in rejected(data, max_decompressed_bytes=len(data) - 1)
+
+
+def test_gzip_within_wire_limit_but_over_expanded_cap_rejected():
+    data = table([(s, TPM) for s in symbols()], header=("gene", "TPM"))
+    packed = gzip.compress(data)
+    assert len(packed) < len(data) // 3
+    report = report_of(packed, "s.tsv.gz", max_decompressed_bytes=len(data) // 2)
+    assert "decompressed file is larger" in report.errors[0]
+
+
+def test_parse_limits_columns_fields_rows():
+    rows = [(s, TPM) for s in symbols()]
+    data = table(rows, header=("gene", "TPM"))
+    assert "More than 3 data rows" in rejected(
+        data, limits=ParseLimits(max_rows=3, profile_rows=2), min_genes=1
+    )
+    wide = table([(s, TPM, *range(10)) for s in symbols(20)], header=("gene", "TPM", *map(str, range(10))))
+    assert "more than 5 columns" in rejected(wide, limits=ParseLimits(max_columns=5))
+    long_field = table([(s, TPM) for s in symbols(20)] + [("G" * 100, 1.0)], header=("gene", "TPM"))
+    assert "longer than 50 characters" in rejected(
+        long_field, limits=ParseLimits(max_field_chars=50), min_genes=1
+    )
+
+
+def test_rows_beyond_profile_window_are_still_validated():
+    rows = [(s, TPM) for s in symbols()]
+    rows[-1] = ("GENE9999", "-3")
+    message = rejected(table(rows, header=("gene", "TPM")), limits=ParseLimits(profile_rows=100))
+    assert "negative value -3" in message
 
 
 # --------------------------------------------------------- cancer types

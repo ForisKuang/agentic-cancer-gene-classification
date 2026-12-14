@@ -1606,7 +1606,11 @@
       setError("");
       const { status } = await request(`${SAMPLES_API}/${run.run_id}`, { method: "DELETE" });
       if (status !== 204) {
-        setError(status === 404 ? "That sample no longer exists." : "Couldn't delete the sample. Try again later.");
+        setError(
+          status === 404 ? "That sample no longer exists." :
+          status === 503 ? "The sample's files couldn't be removed yet; it is marked for deletion and will be retried." :
+          "Couldn't delete the sample. Try again later.",
+        );
       }
       await loadRuns();
     }

@@ -9,8 +9,10 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-SampleRunStatus = Literal["uploaded", "analyzing", "done", "failed"]
-SAMPLE_RUN_STATUSES = ("uploaded", "analyzing", "done", "failed")
+# "deleting": a DELETE or retention purge started; files are removed first and
+# the row stays (and is retried) until that succeeds.
+SampleRunStatus = Literal["uploaded", "analyzing", "done", "failed", "deleting"]
+SAMPLE_RUN_STATUSES = ("uploaded", "analyzing", "done", "failed", "deleting")
 
 GeneIdType = Literal["symbol", "ensembl", "entrez"]
 

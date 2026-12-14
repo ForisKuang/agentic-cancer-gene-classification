@@ -68,6 +68,8 @@ class SampleRunStore(Protocol):
 
     async def list_created_before(self, cutoff: datetime, limit: int = 500) -> List[str]: ...
 
+    async def list_with_status(self, status: str, limit: int = 500) -> List[str]: ...
+
 
 def _sort_key(record: SampleRunRecord) -> Tuple[datetime, str]:
     return (record.created_at, record.run_id)
@@ -107,6 +109,10 @@ class InMemorySampleRunStore:
     async def list_created_before(self, cutoff: datetime, limit: int = 500) -> List[str]:
         old = sorted((r for r in self.runs.values() if r.created_at < cutoff), key=_sort_key)
         return [r.run_id for r in old[:limit]]
+
+    async def list_with_status(self, status: str, limit: int = 500) -> List[str]:
+        hits = sorted((r for r in self.runs.values() if r.status == status), key=_sort_key)
+        return [r.run_id for r in hits[:limit]]
 
 
 def _json(value: Any) -> Any:
@@ -202,6 +208,17 @@ class MySQLSampleRunStore:
                     f"SELECT id FROM {SAMPLE_RUNS_TABLE} WHERE created_at < %s "
                     "ORDER BY created_at, id LIMIT %s",
                     (_naive_utc(cutoff), int(limit)),
+                )
+                rows = await cursor.fetchall()
+        return [row[0] for row in rows]
+
+    async def list_with_status(self, status: str, limit: int = 500) -> List[str]:
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT id FROM {SAMPLE_RUNS_TABLE} WHERE status = %s "
+                    "ORDER BY created_at, id LIMIT %s",
+                    (status, int(limit)),
                 )
                 rows = await cursor.fetchall()
         return [row[0] for row in rows]

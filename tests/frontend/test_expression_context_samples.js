@@ -262,6 +262,22 @@ async function testPageSetModeSamplesHidesOtherModes() {
 function testHtmlHasEveryId() {
   for (const id of SAMPLE_IDS) assert.ok(HTML.includes(`id="${id}"`), `missing #${id}`);
   assert.ok(/id="ec-tab-samples"[^>]*>/.test(HTML) && HTML.includes('class="mode-tab hidden" id="ec-tab-samples"'));
+  const form = HTML.match(/<form[^>]*id="ec-samples-form"[^>]*>/)[0];
+  assert.ok(form.includes('method="post"'), form);
+  assert.ok(form.includes('enctype="multipart/form-data"'), form);
+  assert.ok(form.includes('action="/v1/expression-context/samples"'), form);
+}
+
+async function testDeleteRetryMessage() {
+  const { nodes, panel } = env({
+    [`GET ${LIST}`]: response({ runs: [{ ...RUN, status: "deleting" }] }),
+    [`GET ${TYPES}`]: response([]),
+    [`DELETE /v1/expression-context/samples/${RUN_ID}`]: response({ detail: "x" }, 503),
+  }, { confirm: () => true });
+  await panel.init();
+  await panel.deleteRun(RUN);
+  assert.ok(nodes["ec-samples-error"].textContent.includes("will be retried"));
+  assert.ok(nodes["ec-samples-tbody"].children[0].text.includes("deleting"));
 }
 
 (async () => {
@@ -269,7 +285,7 @@ function testHtmlHasEveryId() {
     testHiddenWhenFeatureOffOrNotCurator, testInitShowsTabListsRunsAndCancerTypes, testEmptyList,
     testClientSideChecks, testUploadSuccessRendersReportAndRefreshes, testUploadRejectedShowsErrors,
     testUploadErrorsByStatus, testDeleteRefreshesAndRespectsConfirm, testApiValuesAreTextOnly,
-    testPageSetModeSamplesHidesOtherModes, testHtmlHasEveryId,
+    testPageSetModeSamplesHidesOtherModes, testHtmlHasEveryId, testDeleteRetryMessage,
   ];
   for (const test of tests) {
     await test();

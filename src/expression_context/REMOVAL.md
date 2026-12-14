@@ -21,6 +21,7 @@ own removal notes in that directory.
    `/v1/expression-context/batches/{id}/curator-sheet.csv`):
    `git rm -r src/expression_context/`
    This includes the sample uploads (`src/expression_context/sample_runs/`,
+   including its shipped Ensembl → HGNC table `ensembl_hgnc.tsv.gz`,
    the page's "Samples" tab and `/v1/expression-context/samples*`).
    This includes `dmt_adc_index.json`, its read-only loader, and the page's
    DMT index and alteration-PMID controls. Also remove the standalone
@@ -72,6 +73,7 @@ own removal notes in that directory.
    `EXPRESSION_SAMPLES_DIR` (or `EXPRESSION_CONTEXT_SAMPLES_DIR`),
    `EXPRESSION_CONTEXT_SAMPLES_MAX_UPLOAD_BYTES`,
    `EXPRESSION_CONTEXT_SAMPLES_MAX_DECOMPRESSED_BYTES`,
+   `EXPRESSION_CONTEXT_SAMPLES_MIN_MAPPED_GENES`,
    `EXPRESSION_CONTEXT_SAMPLES_RETENTION_DAYS`, and the volume mounted there.
 7. Optional Redis cleanup (entries expire on their own TTLs):
    `expression_context:lease:*` keys and `job:expression_context:*` job

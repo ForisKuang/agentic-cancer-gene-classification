@@ -182,7 +182,7 @@
       </section>
       <section class="api-keys-card ec-samples hidden" id="ec-samples" aria-labelledby="ec-samples-title">
         <h2 id="ec-samples-title">Samples</h2>
-        <form class="ec-samples-form" id="ec-samples-form" autocomplete="off">
+        <form class="ec-samples-form" id="ec-samples-form" method="post" enctype="multipart/form-data" action="/v1/expression-context/samples" autocomplete="off">
           <p class="ec-samples-lead">
             Upload one sample's gene-level RNA-seq expression (TPM) as .tsv, .csv or .txt,
             optionally .gz. Gene ids: HGNC symbols, Ensembl gene ids or Entrez ids.
