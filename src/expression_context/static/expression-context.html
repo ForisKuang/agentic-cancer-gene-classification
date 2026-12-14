@@ -206,6 +206,14 @@
               <span>Assay / pipeline (optional)</span>
               <input id="ec-samples-assay" name="assay" type="text" placeholder="e.g. WTS, RSEM" maxlength="128" />
             </label>
+            <label class="field" for="ec-samples-gene-column">
+              <span>Gene column (optional: header name or 1-based number)</span>
+              <input id="ec-samples-gene-column" name="gene_column" type="text" placeholder="detected" maxlength="255" spellcheck="false" />
+            </label>
+            <label class="field" for="ec-samples-value-column">
+              <span>TPM column (optional: header name or 1-based number)</span>
+              <input id="ec-samples-value-column" name="value_column" type="text" placeholder="detected" maxlength="255" spellcheck="false" />
+            </label>
             <label class="field ec-samples-notes-field" for="ec-samples-notes">
               <span>Notes (optional)</span>
               <textarea id="ec-samples-notes" name="notes" rows="2" maxlength="2000"></textarea>

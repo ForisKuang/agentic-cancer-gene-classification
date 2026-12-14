@@ -40,6 +40,8 @@ class ValidationReport(BaseModel):
     gene_column: Optional[str] = None
     gene_id_type: Optional[GeneIdType] = None
     value_column: Optional[str] = None
+    # "detected", or "override" when gene_column / value_column were given.
+    columns_from: Optional[Literal["detected", "override"]] = None
     n_rows: int = 0
     n_genes: int = 0
     n_duplicate_rows: int = 0

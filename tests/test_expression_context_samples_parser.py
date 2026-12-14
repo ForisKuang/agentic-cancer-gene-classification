@@ -261,26 +261,10 @@ def test_mapped_genes_below_configured_minimum_rejected():
 # --------------------------------------------------- header detection (2)
 
 
-def test_headerless_first_row_with_nan_is_rejected():
-    data = b"TP53,NaN\n" + table([(s, TPM) for s in symbols()], sep=",")
-    report = report_of(data, "s.csv")
-    assert report.has_header is False
-    assert "line 1" in report.errors[0] and "'NaN'" in report.errors[0]
-
-
 def test_headerless_first_row_counts_as_data():
     data = table([("GENE0", 7.0)] + [(s, TPM) for s in symbols()[1:]], sep=",")
     result = parse(data, "s.csv")
     assert result.report.has_header is False and result.normalized["GENE0"] == 7.0
-
-
-def test_unrecognized_first_row_is_data_and_rejected_with_hint():
-    # Neither a recognized header name nor an invalid identifier: data.
-    rows = [(s, TPM) for s in symbols()]
-    report = report_of(table(rows, header=("probe", "sample_1")))
-    assert report.has_header is False
-    assert "line 1" in report.errors[0] and "'sample_1'" in report.errors[0]
-    assert "name its columns" in report.errors[0]
 
 
 def test_recognized_header_with_custom_value_label():
@@ -527,17 +511,6 @@ def test_cancer_type_unknown_and_ambiguous():
 # ============================================ review round 2: parser fixes
 
 
-def test_headerless_first_row_with_bad_value_is_not_dropped():
-    data = b"GENE0,oops\n" + table([(s, TPM) for s in symbols()[1:]], sep=",")
-    report = report_of(data, "s.csv")
-    assert report.has_header is False
-    assert report.errors[0].startswith("line 1: missing or non-numeric value 'oops' for 'GENE0'")
-    # Also when the first identifier is unknown to the bundle: still a valid
-    # symbol, so still data.
-    report = report_of(b"TP53,oops\n" + table([(s, TPM) for s in symbols()], sep=","), "s.csv")
-    assert report.has_header is False and "'oops'" in report.errors[0]
-
-
 def test_tpm1_gene_in_headerless_first_row_is_data():
     rows = [("TPM1", 7.5)] + [(s, TPM) for s in symbols()]
     m = GeneMapper.build("bundle:t", [(s, None) for s in symbols()] + [("TPM1", None)], ensembl={})
@@ -643,6 +616,7 @@ def test_mapping_build_is_reproducible_and_pinned(tmp_path):
                            source_url="https://example.org/snap.txt", source_date="2026-12-01")
     assert first == second == (tmp_path / "a.gz").read_bytes()
     assert first[4:8] == b"\x00\x00\x00\x00"  # gzip mtime 0
+    assert first[9] == 255  # gzip OS byte pinned to "unknown", whatever the platform
     text = gzip.decompress(first).decode()
     assert "built" not in text and f"# source_sha256: {digest}" in text
     assert text.splitlines()[-2:] == ["ENSG00000141510\tTP53\t", "ENSG00000141736\tERBB2\tNGL|HER2X"]
@@ -659,3 +633,200 @@ def test_shipped_mapping_matches_pinned_snapshot_header():
     assert provenance["source_sha256"] == builder.SNAPSHOT_SHA256
     assert provenance["source_date"] == builder.SNAPSHOT_DATE
     assert provenance["format_version"] == builder.FORMAT_VERSION
+    from src.expression_context.sample_runs.gene_map import ENSEMBL_MAP_PATH
+
+    with open(ENSEMBL_MAP_PATH, "rb") as handle:
+        header = handle.read(10)
+    assert header[4:8] == b"\x00\x00\x00\x00" and header[9] == 255
+
+
+def test_mapping_os_byte_is_platform_independent(tmp_path, monkeypatch):
+    """Whatever OS byte zlib/gzip writes on this platform, the output is the same."""
+    import hashlib
+
+    from src.expression_context.sample_runs import build_ensembl_map as builder
+
+    source = tmp_path / "hgnc.txt"
+    source.write_text(HGNC_FIXTURE)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    kw = dict(expected_sha256=digest, source_url="u", source_date="2026-12-01")
+    here = builder.build(source, tmp_path / "a.gz", **kw)
+    real = gzip.compress
+
+    def other_platform(data, *args, **kwargs):
+        packed = bytearray(real(data, *args, **kwargs))
+        packed[9] = 0 if packed[9] != 0 else 3  # a different OS (FAT / Unix)
+        return bytes(packed)
+
+    monkeypatch.setattr(builder.gzip, "compress", other_platform)
+    assert builder.build(source, tmp_path / "b.gz", **kw) == here
+
+
+# ======================================== round 3: the column / header rules
+
+
+def with_tp53(n=N):
+    """The test bundle plus TP53, as the production bundle / HGNC table has."""
+    genes = [(s, 100_000 + i) for i, s in enumerate(symbols(n))] + [("TP53", 7157)]
+    return GeneMapper.build("bundle:test", genes, (), {})
+
+
+# --- A: an explicit TPM label is resolved first and validated strictly
+
+
+def test_tpm_column_with_invalid_values_never_falls_through_to_counts():
+    rows = [(s, "oops" if i < 100 else TPM, 1000 + i) for i, s in enumerate(symbols())]
+    report = report_of(table(rows, header=("gene", "TPM", "counts"), sep=","), "s.csv")
+    assert report.value_column == "TPM" and report.accepted is False
+    assert "non-numeric value 'oops'" in report.errors[0]
+
+
+def test_tpm_column_mostly_missing_is_still_the_value_column():
+    rows = [(s, "" if i % 2 else TPM, 5) for i, s in enumerate(symbols())]
+    report = report_of(table(rows, header=("gene", "tpm_value", "count")))
+    assert report.value_column == "tpm_value" and "missing" in report.errors[0]
+
+
+@pytest.mark.parametrize("second", [TPM, "n/a"])
+def test_several_tpm_columns_rejected(second):
+    rows = [(s, TPM, second) for s in symbols()]
+    errors = rejected(table(rows, header=("gene", "TPM", "TPM_rep2")))
+    assert "several TPM columns" in errors and "'TPM_rep2'" in errors
+
+
+def test_tpm_label_wins_over_gene_candidate_ranking():
+    # The TPM-labelled column is never considered as a gene column.
+    rows = [(s, 100_000 + i, TPM) for i, s in enumerate(symbols())]
+    result = parse(table(rows, header=("Hugo_Symbol", "Entrez_Gene_Id", "TPM")))
+    assert result.report.value_column == "TPM" and result.report.gene_column == "Hugo_Symbol"
+
+
+# --- B: row 1 is a header only on affirmative evidence
+
+
+def test_question_mark_oops_first_row_is_data_and_rejected():
+    report = report_of(b"?,oops\n" + table([(s, TPM) for s in symbols()], sep=","), "s.csv")
+    assert report.has_header is False
+    assert report.errors[0].startswith("line 1: missing or non-numeric value 'oops'")
+
+
+def test_known_gene_with_text_value_first_row_is_data():
+    m = with_tp53()
+    for first in (b"TP53,oops\n", b"TP53,NaN\n", b"GENE0,oops\n"):
+        report = report_of(first + table([(s, TPM) for s in symbols()], sep=","), "s.csv", m=m)
+        assert report.has_header is False and report.errors[0].startswith("line 1:"), first
+
+
+def test_known_gene_first_row_rejected_with_the_shipped_hgnc_table():
+    # The production path: no bundle symbol TP53, but HGNC knows it.
+    m = GeneMapper.build("bundle:test", [(s, None) for s in symbols()])
+    report = report_of(b"TP53,oops\n" + table([(s, TPM) for s in symbols()], sep=","), "s.csv", m=m)
+    assert report.has_header is False and "'oops'" in report.errors[0]
+
+
+def test_lone_known_gene_first_row_is_data_not_discarded():
+    report = report_of(b"TP53\n" + table([(s, TPM) for s in symbols()]), m=with_tp53())
+    assert report.has_header is False
+    assert report.errors[0].startswith("line 1: expected 2 columns, found 1")
+
+
+def test_generic_header_probe_sample_1():
+    result = parse(table([(s, TPM) for s in symbols()], header=("probe", "sample_1")))
+    assert result.report.has_header is True
+    assert (result.report.gene_column, result.report.value_column) == ("probe", "sample_1")
+    assert "value_column_not_tpm" in codes(result) and len(result.normalized) == N
+
+
+def test_generic_header_needs_every_field_to_be_a_label():
+    # '5' is numeric: no evidence, so row 1 is data ('probe' is not a gene id
+    # here, but it is a valid symbol shape and is skipped as unmapped).
+    data = table([("probe", "5")] + [(s, TPM) for s in symbols()])
+    result = parse(data)
+    assert result.report.has_header is False and result.report.n_rows == N + 1
+
+
+def test_headerless_tpm1_first_row_is_data():
+    m = GeneMapper.build("bundle:t", [(s, None) for s in symbols()] + [("TPM1", None)], ensembl={})
+    result = parse(table([("TPM1", 7.5)] + [(s, TPM) for s in symbols()]), m=m)
+    assert result.report.has_header is False and result.normalized["TPM1"] == 7.5
+
+
+def test_r_style_header_plausible():
+    rows = [(s, TPM) for s in symbols()]
+    for label in ("TPM", "sample_1", "P_0095866_T05"):  # (a) a TPM label / (b) a generic label
+        result = parse(("%s\n" % label).encode() + table(rows))
+        assert result.report.has_header is True, label
+        assert result.report.value_column == label and len(result.normalized) == N
+
+
+def test_r_style_header_implausible_is_data():
+    rows = [(s, TPM) for s in symbols()]
+    for first in (b"GENE0\n", b"TP53\n", b"12.5\n"):
+        report = report_of(first + table(rows), m=with_tp53())
+        assert report.has_header is False, first
+        assert report.errors[0].startswith("line 1: expected 2 columns, found 1"), first
+
+
+# --- overrides
+
+
+def _ambiguous():
+    rows = [(s, TPM, 3.0) for s in symbols()]
+    return table(rows, header=("id", "a", "b"))
+
+
+def test_ambiguous_value_column_rejected_without_override():
+    assert "Ambiguous value column" in rejected(_ambiguous())
+
+
+@pytest.mark.parametrize("spec", ["a", "A", "2"])
+def test_value_column_override_by_name_or_index(spec):
+    result = parse(_ambiguous(), value_column=spec)
+    assert result.report.value_column == "a" and result.report.columns_from == "override"
+    assert result.report.gene_column == "id" and result.normalized["GENE1"] == TPM
+
+
+def test_gene_and_value_override_on_headerless_file():
+    rows = [(3.0, s, TPM) for s in symbols()]
+    result = parse(table(rows), gene_column="2", value_column="3")
+    assert result.report.has_header is False
+    assert (result.report.gene_column, result.report.value_column) == ("column_2", "column_3")
+
+
+def test_override_is_validated_strictly():
+    rows = [(s, "x" if i == 7 else TPM, 3.0) for i, s in enumerate(symbols())]
+    errors = rejected(table(rows, header=("id", "a", "b")), value_column="a")
+    assert "line 9: missing or non-numeric value 'x'" in errors
+
+
+@pytest.mark.parametrize("kw, message", [
+    ({"value_column": "9"}, "out of range"),
+    ({"value_column": "0"}, "out of range"),
+    ({"value_column": "zzz"}, "no header column has that name"),
+    ({"gene_column": "b"}, "does not hold HGNC symbols"),
+    ({"gene_column": "a", "value_column": "a"}, "must be different"),
+])
+def test_bad_override_rejected(kw, message):
+    assert message in rejected(_ambiguous(), **kw)
+
+
+# --- C: strict CSV
+
+
+def test_unterminated_quote_at_end_is_a_validation_report():
+    data = table([(s, TPM) for s in symbols()], header=("gene", "TPM"), sep=",") + b'EGFR,"12\n'
+    errors = rejected(data, "s.csv")
+    assert f"line {N + 2}" in errors and "malformed record" in errors
+
+
+def test_text_after_closing_quote_is_rejected():
+    data = table([(s, TPM) for s in symbols()], header=("gene", "TPM"), sep=",") + b'EGFR,"1"2\n'
+    assert "malformed record" in rejected(data, "s.csv")
+
+
+def test_valid_multiline_quoted_annotation_is_accepted():
+    rows = [(s, TPM, "plain") for s in symbols()]
+    body = table(rows, header=("gene", "TPM", "note"), sep=",")
+    body = body.replace(b"GENE5,100.0,plain\n", b'GENE5,100.0,"two\nlines, with ""quotes"""\n')
+    result = parse(body, "s.csv")
+    assert result.report.n_rows == N and result.normalized["GENE5"] == TPM

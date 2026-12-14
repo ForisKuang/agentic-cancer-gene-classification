@@ -20,7 +20,7 @@ import gzip
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, Optional, Tuple
 
 from src.expression_context.bundle_store import ALIASES_TABLE, STATS_TABLE
 
@@ -63,6 +63,16 @@ def ensembl_map_provenance() -> Dict[str, str]:
     return dict(_load_ensembl_file()[1])
 
 
+def _hgnc_symbols(table: EnsemblTable) -> FrozenSet[str]:
+    """Upper-cased approved and previous HGNC symbols in an Ensembl table."""
+    return frozenset(name.upper() for names in table.values() for name in names)
+
+
+@lru_cache(maxsize=1)
+def _shipped_hgnc_symbols() -> FrozenSet[str]:
+    return _hgnc_symbols(ensembl_table())
+
+
 @dataclass
 class GeneMapper:
     """Case-insensitive lookups; values are canonical symbols."""
@@ -98,6 +108,27 @@ class GeneMapper:
         for alias, symbol in aliases:
             mapper.aliases.setdefault(alias.upper(), symbol)
         return mapper
+
+    def _hgnc(self) -> FrozenSet[str]:
+        cached = getattr(self, "_hgnc_cache", None)
+        if cached is None:
+            cached = (_shipped_hgnc_symbols() if self.ensembl is ensembl_table()
+                      else _hgnc_symbols(self.ensembl))
+            self._hgnc_cache = cached
+        return cached
+
+    def is_known(self, gene_id: str, id_type: str) -> bool:
+        """Whether ``gene_id`` (normalized) names a known gene: in the bundle
+        (symbols, aliases, Entrez ids) or in the shipped HGNC table (approved
+        and previous symbols, Ensembl ids). Unlike ``map`` this never assumes a
+        symbol is valid just because no bundle is loaded."""
+        if id_type == "symbol":
+            return self._symbol(gene_id) is not None or gene_id.upper() in self._hgnc()
+        if id_type == "ensembl":
+            return gene_id.upper() in self.ensembl
+        if id_type == "entrez":
+            return gene_id in self.entrez
+        return False
 
     def _symbol(self, name: str) -> Optional[str]:
         key = name.upper()

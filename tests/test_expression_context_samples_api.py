@@ -984,3 +984,132 @@ async def test_retention_sweep_pages_past_failures(tmp_path, monkeypatch):
     monkeypatch.setattr(service.storage, "delete", delete)
     assert await service.purge_expired() == 4
     assert list(service.store.runs) == [runs[0]] and service.store.runs[runs[0]].pending_deletion
+
+
+# ================================================= review round 3: schema upgrade
+
+
+class _FakeCursor:
+    """Records SQL; SHOW checks answer from ``present``; DDL may fail."""
+
+    def __init__(self, present, fail=None):
+        self.present, self.fail, self.sql, self._last = present, fail or {}, [], None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def execute(self, sql, *args):
+        self.sql.append(sql)
+        for needle, exc in self.fail.items():
+            if needle in sql and sql.startswith("ALTER"):
+                raise exc
+        self._last = sql
+
+    async def fetchone(self):
+        return ("x",) if any(name in self._last for name in self.present) else None
+
+
+class _FakePool:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def acquire(self):
+        pool = self
+
+        class _Conn:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            def cursor(self):
+                return pool._cursor
+
+        return _Conn()
+
+
+async def test_schema_upgrade_adds_missing_column_indexes_and_backfills():
+    from src.expression_context.sample_runs.store import MySQLSampleRunStore
+
+    cursor = _FakeCursor(present=set())  # a table from before the marker
+    await MySQLSampleRunStore(_FakePool(cursor)).ensure_schema()
+    alters = [sql for sql in cursor.sql if sql.startswith("ALTER")]
+    assert len(alters) == 3 and "ADD COLUMN deletion_requested_at" in alters[0]
+    backfill = cursor.sql[-1]
+    assert backfill.startswith("UPDATE") and "WHERE status = 'deleting'" in backfill
+    assert "COALESCE(deletion_requested_at, updated_at)" in backfill and "status = 'uploaded'" in backfill
+
+
+async def test_schema_upgrade_is_idempotent_and_tolerates_concurrent_upgrade():
+    from src.expression_context.sample_runs.store import MySQLSampleRunStore
+
+    names = {"deletion_requested_at", "idx_expression_context_sample_runs_created",
+             "idx_expression_context_sample_runs_deletion"}
+    cursor = _FakeCursor(present=names)  # already current
+    await MySQLSampleRunStore(_FakePool(cursor)).ensure_schema()
+    assert not any(sql.startswith("ALTER") for sql in cursor.sql)
+    assert cursor.sql[-1].startswith("UPDATE")  # backfill is a no-op then
+
+    class Duplicate(Exception):
+        pass
+
+    cursor = _FakeCursor(present=set(), fail={"ADD COLUMN": Duplicate(1060, "Duplicate column"),
+                                              "ADD INDEX": Duplicate(1061, "Duplicate key name")})
+    await MySQLSampleRunStore(_FakePool(cursor)).ensure_schema()  # raced: swallowed
+    cursor = _FakeCursor(present=set(), fail={"ADD COLUMN": Duplicate(1142, "denied")})
+    with pytest.raises(Duplicate):
+        await MySQLSampleRunStore(_FakePool(cursor)).ensure_schema()
+
+
+async def test_mysql_legacy_table_upgraded(mysql_sample_store):
+    """Real MySQL (skips without one): a table from before the marker, with a
+    'deleting' row, is upgraded and the row becomes a hidden pending deletion."""
+    from src.expression_context.sample_runs.store import CREATE_SAMPLE_RUNS_SQL
+
+    store = mysql_sample_store
+    legacy = (CREATE_SAMPLE_RUNS_SQL
+              .replace("    deletion_requested_at DATETIME(6) NULL,\n", "")
+              .replace(",\n    INDEX idx_expression_context_sample_runs_created (created_at, id)", "")
+              .replace(",\n    INDEX idx_expression_context_sample_runs_deletion "
+                       "(deletion_requested_at, created_at, id)", ""))
+    assert "deletion_requested_at" not in legacy
+    record = _record()
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(f"DROP TABLE {SAMPLE_RUNS_TABLE}")
+            await cursor.execute(legacy)
+    await store.ensure_schema()
+    await store.insert(record)
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(f"UPDATE {SAMPLE_RUNS_TABLE} SET status = 'deleting', "
+                                 "deletion_requested_at = NULL")
+    await store.ensure_schema()
+    await store.ensure_schema()
+    upgraded = await store.get(record.run_id)
+    assert upgraded.pending_deletion and upgraded.status == "uploaded"
+    assert await store.list(None) == []
+
+
+def test_column_override_form_fields(harness, client):
+    ambiguous = ("id\tcounts\tabundance\n"
+                 + "".join(f"GENE{i}\t{i + 1}\t{TPM}\n" for i in range(N))).encode()
+    response = upload(client, data=ambiguous)
+    assert response.status_code == 422 and "Ambiguous value column" in response.json()["detail"]["message"]
+    response = upload(client, data=ambiguous, value_column="abundance", gene_column="1")
+    assert response.status_code == 201, response.text
+    report = response.json()["report"]
+    assert (report["gene_column"], report["value_column"], report["columns_from"]) == (
+        "id", "abundance", "override")
+    run = harness.store.runs[response.json()["run_id"]]
+    assert run.value_column == "abundance"
+    response = upload(client, data=ambiguous, value_column="nope")
+    assert response.status_code == 422 and response.headers["cache-control"] == "no-store"
+    assert "no header column has that name" in response.json()["detail"]["message"]
+    response = upload(client, data=ambiguous, value_column="x" * 256)
+    assert response.status_code == 422 and "value_column is longer than 255" in response.text
+    assert len(harness.store.runs) == 1

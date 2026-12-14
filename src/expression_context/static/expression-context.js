@@ -1443,6 +1443,7 @@
     for (const id of [
       "ec-tab-samples", "ec-samples", "ec-samples-form", "ec-samples-file", "ec-samples-sample-id",
       "ec-samples-cancer", "ec-samples-cancer-list", "ec-samples-assay", "ec-samples-notes",
+      "ec-samples-gene-column", "ec-samples-value-column",
       "ec-samples-submit", "ec-samples-status", "ec-samples-error", "ec-samples-report",
       "ec-samples-empty", "ec-samples-tbody",
     ]) {
@@ -1491,6 +1492,7 @@
       if (report.n_genes) facts.push(`${formatNumber(report.n_genes, 0)} genes`);
       if (report.gene_id_type) facts.push(`gene ids: ${report.gene_id_type}${report.gene_column ? ` (column ${report.gene_column})` : ""}`);
       if (report.value_column) facts.push(`values: ${report.value_column}`);
+      if (report.columns_from === "override") facts.push("columns as chosen on upload");
       if (report.accepted) facts.push(`${formatNumber(report.n_unmapped || 0, 0)} unmapped`);
       if (typeof report.tpm_sum === "number") facts.push(`sum ${formatNumber(report.tpm_sum, 0)}`);
       if (facts.length) box.appendChild(node("p", facts.join(" · ")));
@@ -1579,6 +1581,11 @@
       const notes = String((el["ec-samples-notes"] && el["ec-samples-notes"].value) || "").trim();
       if (assay) form.append("assay", assay);
       if (notes) form.append("notes", notes);
+      // Optional column overrides for files whose columns can't be detected.
+      for (const [id, name] of [["ec-samples-gene-column", "gene_column"], ["ec-samples-value-column", "value_column"]]) {
+        const value = String((el[id] && el[id].value) || "").trim();
+        if (value) form.append(name, value);
+      }
       state.uploading = true;
       if (el["ec-samples-submit"]) el["ec-samples-submit"].disabled = true;
       setStatus("Uploading and validating…");

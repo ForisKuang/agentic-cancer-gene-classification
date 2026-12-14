@@ -430,6 +430,10 @@ All created by the module, only when enabled; dropped on removal.
   `original_filename`, `original_path`, `normalized_path`, `sha256`,
   `normalized_sha256`, `size_bytes`, `created_at`, `updated_at`,
   `deletion_requested_at` (pending-deletion marker, separate from `status`).
+  `MySQLSampleRunStore.ensure_schema` runs at startup and is idempotent: it
+  creates the table, adds `deletion_requested_at` and the paging indexes to a
+  table created by an earlier version, and turns legacy `status='deleting'`
+  rows into pending deletions (marker set, status reset to `uploaded`).
 
 ## Settings
 
@@ -459,7 +463,11 @@ size) are documented in `src/expression_context/settings.py`.
 
 Off unless `EXPRESSION_CONTEXT_SAMPLES_ENABLED=true` (and the module itself is
 enabled); then `EXPRESSION_SAMPLES_DIR` must point at a private, persistent
-directory (a volume in k8s). Code: `src/expression_context/sample_runs/`.
+directory (a volume in k8s). **Every replica that shares the
+`expression_context_sample_runs` table must mount the same persistent
+storage at that path** (e.g. one ReadWriteMany volume): a run's row and its
+files must be visible to whichever pod serves a download or a delete, and a
+pod that can't see a run's directory would treat it as already removed. Code: `src/expression_context/sample_runs/`.
 Curators and admins upload one sample's gene-level RNA-seq expression; the
 file is validated, normalized to `{HGNC symbol → TPM}` and stored. **Analysis
 is a later change**: runs stay `uploaded`, and
@@ -476,7 +484,7 @@ are `Cache-Control: no-store`):
 
 | Method | Path | |
 |---|---|---|
-| `POST` | `/v1/expression-context/samples` | `multipart/form-data`: `file` (`.tsv`/`.csv`/`.txt`, optionally `.gz`), `sample_id` (e.g. `P-0095866-T05-TG1`), `cancer_type`, optional `assay`, `notes`. `201` with the run and its validation report; `422` with `{message, report}` if the file is rejected (nothing stored); `413` over the size limit. |
+| `POST` | `/v1/expression-context/samples` | `multipart/form-data`: `file` (`.tsv`/`.csv`/`.txt`, optionally `.gz`), `sample_id` (e.g. `P-0095866-T05-TG1`), `cancer_type`, optional `assay`, `notes`, and the column overrides `gene_column` / `value_column` (a header name — exact, else case-insensitive — or a 1-based column number; they win over detection, are validated like detected columns, and are reported as `columns_from: "override"`). `201` with the run and its validation report; `422` with `{message, report}` if the file is rejected (nothing stored); `413` over the size limit. |
 | `GET` | `/v1/expression-context/samples` | Own runs, newest first (`limit` ≤ 200); admins add `all=true` for everyone's. |
 | `GET` | `/v1/expression-context/samples/cancer-types` | Cohort codes and names a cancer type can resolve to. |
 | `GET` | `/v1/expression-context/samples/{run_id}` | Run detail with the stored validation report. |
@@ -505,30 +513,47 @@ curated phrases/abbreviations, case-insensitive. Unknown or ambiguous names
   the expanded size; gzip is inflated in bounded chunks and refused past the
   cap. Records are read quote-aware (`csv` fed through a 1 MiB per-record
   budget, so quoted fields may hold the delimiter or newlines, and an
-  unterminated quote can't swallow the file), then validated and aggregated
+  unterminated quote can't swallow the file). The full parse is strict
+  (`csv` `strict=True`): an unterminated quote (e.g. a trailing `EGFR,"12`)
+  or text after a closing quote is a malformed record. Records are then validated and aggregated
   one at a time with caps checked on the *parsed* fields (64 columns, 16,384
   characters per field, 1,000,000 rows; `parser.ParseLimits`). Malformed or
   oversized records — including fields past `csv`'s own limit — are rejected
   with a validation report.
 - Delimiter (tab, comma, whitespace) is detected on those records; blank
   records and records starting with `#` are skipped.
-- Header: the gene and value columns are inferred from the rows after the
-  first; the first row is a header only if it matches a recognized layout —
-  its value cell is not a number and the gene or value cell is a recognized
-  header name (`gene`, `gene_id`, `Hugo_Symbol`, `TPM`, `FPKM`…), or its gene
-  cell is not a valid identifier — or if it is one field short (R row names).
-  Otherwise it is data and its value is validated (`TP53,oops` and
-  `TP53,NaN` are rejected; a first row `TPM1<TAB>5` is the gene TPM1).
+- Header: row 1 is a header **only on affirmative evidence**:
+  (a) it contains a recognized gene-column or TPM label (`gene`, `gene_id`,
+  `Hugo_Symbol`, `ensembl_gene_id`, `entrez_id`, `TPM`, `tpm_value`, …); or
+  (b) every field in it is a non-numeric label (starting with a letter) and
+  the field over the gene column inferred from the other rows is not a known
+  gene — not a symbol, Ensembl or Entrez id of the bundle or of the shipped
+  HGNC table (approved and previous symbols). (b) makes `probe<TAB>sample_1`
+  a generic header (with a single unlabelled numeric column as the value).
+  Otherwise row 1 is data and must validate: `?,oops`, `TP53,oops`,
+  `TP53,NaN` and a lone `TP53` are rejected, never discarded; a first row
+  `TPM1<TAB>5` is the gene TPM1. A row 1 one field shorter than the rest is an
+  R-style header (row names) only if it also satisfies (a) or (b) — for (b),
+  every field must be unknown as a gene; otherwise it is a short data row.
+  With a header-name override (below) row 1 is the header.
 - Gene column: HGNC symbol, Ensembl gene id (version stripped; `_PAR_Y` rows
   skipped) or Entrez id, recorded as `gene_id_type`. Candidates are ranked by
   a recognized identifier header (type-specific over generic over none), then
   by how many values map, then symbol > Ensembl > Entrez; a tie left after
   that is rejected as ambiguous (so `row_label,entrez_id,TPM` picks
   `entrez_id`).
-- Value column: among numeric, non-identifier columns, the one whose header
-  has the whole token `TPM` (`TPM`, `TPM_1`, `sample.TPM`; not `TPM1`), else
-  the single one (warning if it is not labelled TPM). Several candidates →
-  rejected as ambiguous. Selected labels longer than 255 characters (the
+- Value column: an explicit TPM label is resolved **first, before looking at
+  any values**: a header with the whole token `TPM` (`TPM`, `tpm_value`,
+  `sample.TPM`; not `TPM1`). If exactly one column has it, it is the value
+  column and every value in it is validated — invalid values reject the file;
+  it never falls through to another column such as counts. More than one
+  TPM-labelled column (valid or not) → rejected. Without a TPM label: the
+  single numeric, non-identifier column (warning that it is not labelled
+  TPM); several → rejected as ambiguous.
+- Overrides: `gene_column` / `value_column` form fields (Samples tab: "Gene
+  column" / "TPM column") pick the columns of an ambiguous file. They win
+  over detection and are validated: an unknown name, an out-of-range number,
+  a gene column without identifiers, or the same column twice is rejected. Selected labels longer than 255 characters (the
   `value_column` size) are rejected; the service also checks every stored
   field against the table's column sizes before writing any file.
 - Rejected (before any file or row is written): non-numeric, missing,
@@ -547,8 +572,9 @@ curated phrases/abbreviations, case-insensitive. Unknown or ambiguous names
   with previous symbols; ~350 KB), built reproducibly from an immutable HGNC
   monthly snapshot pinned by URL and SHA-256 in `build_ensembl_map.py`
   (currently `hgnc_complete_set_2026-12-01.txt`); the digest is verified
-  before building, and the output embeds no build time (sorted rows, gzip
-  `mtime=0`), so a rebuild is byte-identical. Its `#` header records the
+  before building, and the output embeds nothing build-specific (sorted rows,
+  gzip `mtime=0`, and the gzip header's OS byte pinned to 255 "unknown"), so a
+  rebuild is byte-identical on any platform. Its `#` header records the
   snapshot URL, date and SHA-256, row count and format version
   (`gene_map.ensembl_map_provenance()`). Rebuild by hand with
   `python -m src.expression_context.sample_runs.build_ensembl_map
@@ -575,8 +601,9 @@ always runs and pages through *every* pending deletion by
 `EXPRESSION_CONTEXT_SAMPLES_RETENTION_DAYS > 0` also purges older runs on
 that pass, paged the same way.
 
-**Page.** The Expression stats page gets a "Samples" tab (upload form,
-validation report, list of the caller's runs with download and delete). The
+**Page.** The Expression stats page gets a "Samples" tab (upload form with
+optional "Gene column" / "TPM column" overrides — a header name or 1-based
+number, for files whose columns can't be detected — validation report, list of the caller's runs with download and delete). The
 tab only appears when `GET /samples` answers 200, i.e. the feature is on and
 the user is a curator or admin. `?tab=samples` opens it directly.
 

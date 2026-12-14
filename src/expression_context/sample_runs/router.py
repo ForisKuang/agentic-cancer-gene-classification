@@ -151,7 +151,9 @@ async def upload_sample(
     service: SampleRunService = Depends(get_samples_service),
 ) -> SampleRunDetail:
     """multipart/form-data: ``file`` (.tsv/.csv/.txt, optionally .gz),
-    ``sample_id``, ``cancer_type``, optional ``assay`` and ``notes``."""
+    ``sample_id``, ``cancer_type``, optional ``assay``, ``notes`` and the
+    column overrides ``gene_column`` / ``value_column`` (header name or
+    1-based index; they win over detection and are validated)."""
     require_same_origin(request, user)
     limit = service.max_upload_bytes
     declared = request.headers.get("content-length")
@@ -183,6 +185,8 @@ async def upload_sample(
             cancer_type=field("cancer_type") or "",
             assay=field("assay"),
             notes=field("notes"),
+            gene_column=field("gene_column"),
+            value_column=field("value_column"),
         )
     except InvalidUpload as exc:
         raise _upload_error(422, str(exc)) from exc

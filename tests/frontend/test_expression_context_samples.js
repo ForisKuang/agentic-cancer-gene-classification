@@ -47,7 +47,7 @@ class Element {
 const SAMPLE_IDS = [
   "ec-tab-samples", "ec-samples", "ec-samples-form", "ec-samples-file", "ec-samples-sample-id",
   "ec-samples-cancer", "ec-samples-cancer-list", "ec-samples-assay", "ec-samples-notes",
-  "ec-samples-submit", "ec-samples-status", "ec-samples-error", "ec-samples-report",
+  "ec-samples-gene-column", "ec-samples-value-column", "ec-samples-submit", "ec-samples-status", "ec-samples-error", "ec-samples-report",
   "ec-samples-empty", "ec-samples-tbody",
 ];
 
@@ -170,6 +170,8 @@ async function testUploadSuccessRendersReportAndRefreshes() {
   assert.strictEqual(post.body.get("cancer_type"), "breast cancer");
   assert.strictEqual(post.body.get("assay"), "WTS");
   assert.strictEqual(post.body.get("notes"), null);
+  assert.strictEqual(post.body.get("gene_column"), null, "overrides are sent only when given");
+  assert.strictEqual(post.body.get("value_column"), null);
   assert.ok(!post.headers || !post.headers["Content-Type"], "browser sets the multipart boundary");
   assert.strictEqual(nodes["ec-samples-error"].hidden, true);
   assert.strictEqual(nodes["ec-samples-report"].hidden, false);
@@ -284,12 +286,33 @@ async function testDeleteRetryMessage() {
   assert.strictEqual(nodes["ec-samples-tbody"].children.length, 0);
 }
 
+async function testColumnOverridesSent() {
+  const { nodes, calls } = env({
+    "POST /v1/expression-context/samples": response({
+      ...RUN, report: { accepted: true, errors: [], warnings: [], gene_column: "id", value_column: "abundance",
+        columns_from: "override", gene_id_type: "symbol", n_genes: 20000, n_unmapped: 0 },
+    }, 201),
+    [`GET ${LIST}`]: response({ runs: [RUN] }),
+  });
+  nodes["ec-samples-file"].files = [{ name: "s.tsv" }];
+  nodes["ec-samples-sample-id"].value = "P-1";
+  nodes["ec-samples-cancer"].value = "BRCA";
+  nodes["ec-samples-gene-column"].value = " 1 ";
+  nodes["ec-samples-value-column"].value = "abundance";
+  await nodes["ec-samples-form"].fire("submit", { preventDefault() {} });
+  const post = calls.find((c) => c.method === "POST");
+  assert.strictEqual(post.body.get("gene_column"), "1");
+  assert.strictEqual(post.body.get("value_column"), "abundance");
+  assert.ok(nodes["ec-samples-report"].text.includes("columns as chosen on upload"));
+}
+
 (async () => {
   const tests = [
     testHiddenWhenFeatureOffOrNotCurator, testInitShowsTabListsRunsAndCancerTypes, testEmptyList,
     testClientSideChecks, testUploadSuccessRendersReportAndRefreshes, testUploadRejectedShowsErrors,
     testUploadErrorsByStatus, testDeleteRefreshesAndRespectsConfirm, testApiValuesAreTextOnly,
     testPageSetModeSamplesHidesOtherModes, testHtmlHasEveryId, testDeleteRetryMessage,
+    testColumnOverridesSent,
   ];
   for (const test of tests) {
     await test();

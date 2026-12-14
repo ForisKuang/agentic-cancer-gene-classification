@@ -261,7 +261,9 @@ class _BudgetedLines:
 Record = Tuple[int, List[str]]  # (first physical line, cleaned fields)
 
 
-def _records(text: str, delimiter: str, limits: ParseLimits) -> Iterator[Record]:
+def _records(
+    text: str, delimiter: str, limits: ParseLimits, *, strict: bool = True
+) -> Iterator[Record]:
     """Logical records, bounded and validated against ``limits``; malformed
     or oversized records raise ``SampleFileError``."""
     lines = _BudgetedLines(text, limits.max_record_chars)
@@ -270,8 +272,10 @@ def _records(text: str, delimiter: str, limits: ParseLimits) -> Iterator[Record]
             line.split(None, limits.max_columns) for line in lines
         )
     else:
+        # strict: a quote right after a closing quote, or an unterminated
+        # quote at the end of the file, is an error (not silently accepted).
         source = csv.reader(lines, delimiter=delimiter, quotechar='"', doublequote=True,
-                            strict=False)
+                            strict=strict)
     while True:
         start = lines.line_no + 1
         try:
@@ -316,7 +320,8 @@ def _detect_delimiter(text: str, limits: ParseLimits) -> Optional[str]:
     for delimiter in ("\t", ",", " "):
         records: List[Record] = []
         try:
-            records.extend(islice(_records(sample, delimiter, limits), DELIMITER_SAMPLE_RECORDS))
+            records.extend(islice(_records(sample, delimiter, limits, strict=False),
+                                  DELIMITER_SAMPLE_RECORDS))
         except SampleFileError:
             # A record cut off by the sample (or a real problem the full
             # parse will report) ends the sample.
@@ -412,72 +417,177 @@ class _Layout:
     value: _Column
 
 
-def _choose_layout(
-    cols: List[_Column], names: Optional[Sequence[str]], mapper: GeneMapper
-) -> Union[_Layout, str]:
-    """The gene and value columns, or why none can be chosen. ``names`` are
-    the header labels under the hypothesis that the first record is a
-    header (None: no header)."""
+def _label(names: Optional[Sequence[str]], index: int) -> str:
+    return names[index] if names is not None and names[index] else f"column_{index + 1}"
+
+
+def _id_types(col: _Column, name: Optional[str], headerless: bool) -> List[str]:
+    """Identifier types a column's values have the shape of."""
+    types = []
+    if col.symbol >= 0.9 and col.unique >= 0.5:
+        types.append("symbol")
+    if col.ensembl >= 0.9:
+        types.append("ensembl")
+    if col.integer >= 0.99 and col.unique >= 0.5 and (
+        _header_tier(name, "entrez") > 0 or (headerless and col.index == 0)
+    ):
+        types.append("entrez")
+    return types
+
+
+def _gene_candidates(
+    cols: List[_Column], names: Optional[Sequence[str]], mapper: GeneMapper,
+    exclude: Optional[int] = None,
+) -> List[_Candidate]:
     found: List[_Candidate] = []
     for col in cols:
+        if col.index == exclude:
+            continue
         name = names[col.index] if names is not None else None
-        types = []
-        if col.symbol >= 0.9 and col.unique >= 0.5:
-            types.append("symbol")
-        if col.ensembl >= 0.9:
-            types.append("ensembl")
-        if col.integer >= 0.99 and col.unique >= 0.5 and (
-            _header_tier(name, "entrez") > 0 or (names is None and col.index == 0)
-        ):
-            types.append("entrez")
-        for id_type in types:
+        for id_type in _id_types(col, name, names is None):
             found.append(_Candidate(col, id_type, _header_tier(name, id_type),
                                     _coverage(col, id_type, mapper)))
-    if not found:
+    found.sort(key=lambda c: c.score, reverse=True)
+    return found
+
+
+def _best_gene(
+    candidates: List[_Candidate], names: Optional[Sequence[str]]
+) -> Union[_Candidate, str]:
+    if not candidates:
         return ("No gene identifier column found (expected HGNC symbols, Ensembl gene ids or "
                 "Entrez ids).")
-    found.sort(key=lambda c: c.score, reverse=True)
-    best = found[0]
-    rivals = [c for c in found[1:] if c.score == best.score and c.column is not best.column]
+    best = candidates[0]
+    rivals = [c for c in candidates[1:] if c.score == best.score and c.column is not best.column]
     if rivals:
-        labels = ", ".join(
-            repr(names[c.column.index] if names is not None else f"column_{c.column.index + 1}")
-            for c in [best] + rivals
-        )
+        labels = ", ".join(repr(_label(names, c.column.index)) for c in [best] + rivals)
         return (f"Ambiguous gene column: {labels} are equally likely identifier columns. "
-                "Name the gene column (e.g. 'gene_name', 'ensembl_gene_id', 'entrez_id') or "
-                "upload only the gene and TPM columns.")
+                "Name the gene column (e.g. 'gene_name', 'ensembl_gene_id', 'entrez_id'), "
+                "upload only the gene and TPM columns, or choose the gene column on upload.")
+    return best
 
-    id_indexes = {c.column.index for c in found}
-    numeric = [c for c in cols if c.index not in id_indexes and c.numeric_or_missing >= 0.99]
-    if names is not None:
-        named = [c for c in numeric if _TPM_HEADER.search(names[c.index].lower())]
-        if len(named) > 1:
-            labels = ", ".join(repr(names[c.index]) for c in named)
+
+def _override_gene_type(col: _Column, mapper: GeneMapper) -> Optional[str]:
+    """The identifier type of a column the user named as the gene column."""
+    shapes = []
+    if col.symbol >= 0.9:
+        shapes.append("symbol")
+    if col.ensembl >= 0.9:
+        shapes.append("ensembl")
+    if col.integer >= 0.99:
+        shapes.append("entrez")
+    if not shapes:
+        return None
+    return max(shapes, key=lambda t: (_coverage(col, t, mapper), _TYPE_PREFERENCE[t]))
+
+
+def _resolve_column_spec(
+    spec: str, names: Optional[Sequence[str]], width: int, what: str
+) -> Tuple[Optional[int], bool, Optional[str]]:
+    """(0-based index, given by name?, error) for a ``gene_column`` /
+    ``value_column`` override: a 1-based index or a header name."""
+    spec = spec.strip()
+    if spec.isdigit():
+        index = int(spec) - 1
+        if not 0 <= index < width:
+            return None, False, f"{what} {spec} is out of range: the file has {width} columns."
+        return index, False, None
+    if names is None:
+        return None, True, (f"{what} {spec!r} names a header column, but the first row "
+                            "doesn't fit the table as a header row.")
+    exact = [i for i, name in enumerate(names) if name == spec]
+    folded = [i for i, name in enumerate(names) if name.lower() == spec.lower()]
+    matches = exact or folded
+    if len(matches) != 1:
+        found = "no" if not matches else "several"
+        return None, True, f"{what} {spec!r}: {found} header column has that name."
+    return matches[0], True, None
+
+
+def _select_layout(
+    cols: List[_Column],
+    names: Optional[Sequence[str]],
+    mapper: GeneMapper,
+    gene_index: Optional[int] = None,
+    value_index: Optional[int] = None,
+) -> Union[_Layout, str]:
+    """The gene and value columns (rule A), or why none can be chosen.
+    ``names`` are the header labels (None: no header row); explicit indexes
+    (user overrides) win."""
+    # 1. The value column: an override, else an explicit TPM label — resolved
+    #    before any look at the values, so a TPM column with bad values is
+    #    still *the* value column (and fails validation) — else below.
+    if value_index is None and names is not None:
+        tpm = [i for i, name in enumerate(names) if name and _TPM_HEADER.search(name.lower())]
+        if len(tpm) > 1:
+            labels = ", ".join(repr(names[i]) for i in tpm)
             return f"Ambiguous value column: several TPM columns ({labels}); upload one."
-        if named:
-            return _Layout(best.column, best.id_type, named[0])
-    if len(numeric) == 1:
-        return _Layout(best.column, best.id_type, numeric[0])
-    if not numeric:
-        return "No numeric value column found."
-    labels = ", ".join(
-        repr(names[c.index] if names is not None else f"column_{c.index + 1}") for c in numeric
-    )
-    return (f"Ambiguous value column: no column is labelled TPM and several are numeric "
-            f"({labels}). Label the TPM column 'TPM' or upload only the gene and TPM columns.")
+        if tpm:
+            value_index = tpm[0]
+    if gene_index is not None and gene_index == value_index:
+        return "The gene column and the value column must be different columns."
+    # 2. The gene column: an override, else the best-ranked candidate.
+    if gene_index is not None:
+        id_type = _override_gene_type(cols[gene_index], mapper)
+        if id_type is None:
+            return (f"Gene column {_label(names, gene_index)!r} does not hold HGNC symbols, "
+                    "Ensembl gene ids or Entrez ids.")
+        gene, candidates = cols[gene_index], []
+    else:
+        candidates = _gene_candidates(cols, names, mapper, exclude=value_index)
+        best = _best_gene(candidates, names)
+        if isinstance(best, str):
+            return best
+        gene, id_type = best.column, best.id_type
+    # 3. Otherwise the single numeric, non-identifier column.
+    if value_index is None:
+        id_indexes = {c.column.index for c in candidates} | {gene.index}
+        numeric = [c for c in cols if c.index not in id_indexes and c.numeric_or_missing >= 0.99]
+        if not numeric:
+            return "No numeric value column found."
+        if len(numeric) > 1:
+            labels = ", ".join(repr(_label(names, c.index)) for c in numeric)
+            return (f"Ambiguous value column: no column is labelled TPM and several are numeric "
+                    f"({labels}). Label the TPM column 'TPM', upload only the gene and TPM "
+                    "columns, or choose the value column on upload.")
+        value_index = numeric[0].index
+    if value_index == gene.index:
+        return "The gene column and the value column must be different columns."
+    return _Layout(gene, id_type, cols[value_index])
 
 
-def _first_record_is_header(first: Sequence[str], layout: _Layout) -> bool:
-    """Whether the first record matches a recognized header layout (module
-    doc); otherwise it is data."""
-    gene_cell, value_cell = first[layout.gene.index], first[layout.value.index]
-    if _is_number(value_cell):
-        return False
-    if _is_id_header(gene_cell) or _is_value_header(value_cell):
+_LABEL = re.compile(r"[A-Za-z][A-Za-z0-9 _.\-()/#%:+]*\Z")
+
+
+def _known_anywhere(raw: str, mapper: GeneMapper) -> bool:
+    """Whether ``raw`` is a known gene id of any type."""
+    for id_type in ("symbol", "ensembl", "entrez"):
+        key, _ = _gene_key(raw, id_type)
+        if key is not None and mapper.is_known(key, id_type):
+            return True
+    return False
+
+
+def _row1_is_header(
+    first: Sequence[str], gene_index: Optional[int], r_style: bool, mapper: GeneMapper
+) -> bool:
+    """Rule B: affirmative evidence only.
+
+    (a) a recognized gene-column or TPM label; or
+    (b) every field is a non-numeric label (starts with a letter) and the
+        field over the inferred gene column — every field, for an R-style
+        row, or when the gene column can't be inferred — is not a known gene,
+        Ensembl or Entrez id.
+    """
+    if any(_is_id_header(name) or _TPM_HEADER.search(name.lower()) for name in first):
         return True
-    key, is_par_y = _gene_key(gene_cell, layout.id_type)
-    return key is None and not is_par_y
+    if not all(not _is_number(name) and _LABEL.match(name) for name in first):
+        return False
+    if r_style or gene_index is None:
+        probe = list(first)
+    else:
+        probe = [first[gene_index]]
+    return not any(_known_anywhere(name, mapper) for name in probe)
 
 
 # ------------------------------------------------------------------ parsing
@@ -492,8 +602,12 @@ def parse_expression_file(
     min_genes: int = MIN_GENES,
     min_mapped_genes: int = MIN_MAPPED_GENES,
     limits: ParseLimits = ParseLimits(),
+    gene_column: Optional[str] = None,
+    value_column: Optional[str] = None,
 ) -> ParsedSample:
-    """Parse, validate and normalize; raises ``SampleFileError`` on rejection."""
+    """Parse, validate and normalize; raises ``SampleFileError`` on rejection.
+    ``gene_column`` / ``value_column`` (a header name or a 1-based index)
+    override the detected columns."""
     _, gz = split_filename(filename)
     if gz or data[:2] == b"\x1f\x8b":
         if data[:2] != b"\x1f\x8b":
@@ -508,7 +622,7 @@ def parse_expression_file(
     if delimiter is None:
         # Distinguish "nothing there" from "no delimiter".
         try:
-            seen = list(islice(_records(text, "\t", limits), 2))
+            seen = list(islice(_records(text, "\t", limits, strict=False), 2))
         except SampleFileError:
             seen = [(0, []), (0, [])]
         if len(seen) < 2:
@@ -530,31 +644,52 @@ def parse_expression_file(
     sample_rows = [row for _, row in prefix[1:] if len(row) == width]
     cols = [_profile(i, [row[i] for row in sample_rows]) for i in range(width)]
 
-    # Header hypothesis: the first record's labels (R-style header: one short).
+    # The first record as header labels, if it fits (R-style: one short).
+    r_style = len(first) == width - 1
     if len(first) == width:
-        header_names: Optional[List[str]] = list(first)
-    elif len(first) == width - 1:
-        header_names = [""] + list(first)
+        candidate_names: Optional[List[str]] = list(first)
+    elif r_style:
+        candidate_names = [""] + list(first)
     else:
-        header_names = None
-    as_header = _choose_layout(cols, header_names, mapper) if header_names is not None else None
-    as_data = _choose_layout(cols, None, mapper)
-    if header_names is None:
+        candidate_names = None
+
+    # Explicit overrides win (validated).
+    override: Dict[str, Optional[int]] = {"gene": None, "value": None}
+    named_override = False
+    for key, spec, what in (("gene", gene_column, "Gene column"),
+                            ("value", value_column, "Value column")):
+        if spec is None or not spec.strip():
+            continue
+        index, by_name, problem = _resolve_column_spec(spec, candidate_names, width, what)
+        if problem:
+            raise _reject(problem, **fields)
+        override[key] = index
+        named_override = named_override or by_name
+    fields["columns_from"] = "override" if any(v is not None for v in override.values()) else "detected"
+
+    # Rule B: is the first record a header?
+    if candidate_names is None:
         has_header = False
-    elif len(first) == width - 1:
+    elif named_override:
         has_header = True
     else:
-        probe = as_header if isinstance(as_header, _Layout) else as_data
-        if not isinstance(probe, _Layout):
-            raise _reject(str(as_header), **fields, has_header=None)
-        has_header = _first_record_is_header(first, probe)
+        inferred_gene = override["gene"]
+        if inferred_gene is None:
+            shape_best = _best_gene(
+                _gene_candidates(cols, None, mapper, exclude=override["value"]), None
+            )
+            inferred_gene = shape_best.column.index if isinstance(shape_best, _Candidate) else None
+        has_header = _row1_is_header(first, inferred_gene, r_style, mapper)
     fields["has_header"] = has_header
-    layout = as_header if has_header else as_data
+
+    # Rule A: the columns, under that decision.
+    names_for_layout = candidate_names if has_header else None
+    layout = _select_layout(cols, names_for_layout, mapper, override["gene"], override["value"])
     if not isinstance(layout, _Layout):
-        raise _reject(str(layout), **fields)
+        raise _reject(layout, **fields)
     if has_header:
-        assert header_names is not None
-        names = [name or f"column_{i + 1}" for i, name in enumerate(header_names)]
+        assert candidate_names is not None
+        names = [name or f"column_{i + 1}" for i, name in enumerate(candidate_names)]
         data_prefix = prefix[1:]
     else:
         names = [f"column_{i + 1}" for i in range(width)]

@@ -35,6 +35,7 @@ PURGE_INTERVAL_SECONDS = 3600.0
 PURGE_PAGE_SIZE = 500
 MAX_ASSAY_CHARS = 128
 MAX_NOTES_CHARS = 2000
+MAX_COLUMN_SPEC_CHARS = 255  # a gene_column / value_column override
 
 
 class InvalidUpload(ValueError):
@@ -196,9 +197,13 @@ class SampleRunService:
         cancer_type: str,
         assay: Optional[str] = None,
         notes: Optional[str] = None,
+        gene_column: Optional[str] = None,
+        value_column: Optional[str] = None,
     ) -> SampleRunRecord:
         """Validate, store and return the run. Raises ``InvalidUpload`` (form
-        fields, unknown cancer type) or ``SampleFileError`` (the file)."""
+        fields, unknown cancer type) or ``SampleFileError`` (the file).
+        ``gene_column`` / ``value_column`` (header name or 1-based index)
+        override the detected columns."""
         sample_id = (sample_id or "").strip()
         if not SAMPLE_ID_PATTERN.match(sample_id):
             raise InvalidUpload(
@@ -213,6 +218,8 @@ class SampleRunService:
             raise InvalidUpload(str(exc)) from exc
         assay = _optional_text(assay, MAX_ASSAY_CHARS, "assay")
         notes = _optional_text(notes, MAX_NOTES_CHARS, "notes")
+        gene_column = _optional_text(gene_column, MAX_COLUMN_SPEC_CHARS, "gene_column")
+        value_column = _optional_text(value_column, MAX_COLUMN_SPEC_CHARS, "value_column")
         if not data:
             raise InvalidUpload("The uploaded file is empty.")
         if len(data) > self.max_upload_bytes:
@@ -232,6 +239,8 @@ class SampleRunService:
             filename,
             mapper=mapper,
             max_decompressed_bytes=self.max_decompressed_bytes,
+            gene_column=gene_column,
+            value_column=value_column,
             **kwargs,
         )
         report = parsed.report
