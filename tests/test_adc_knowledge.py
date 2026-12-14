@@ -95,7 +95,7 @@ def test_bladder_targets_and_lineage():
     assert all(item.marker.kind == "gene" for group in groups.values() for item in group.markers)
     union = {item.symbol: item for item in panel.any_cancer_targets}
     assert any(p.source == "dmt" for p in union["ANO1"].provenance)
-    assert union["ANO1"].tier == Actionability.DISCONTINUED_PRECLINICAL
+    assert union["ANO1"].tier == Actionability.NO_ADC
 
 
 def test_esophagogastric_fixed_target_fallback():
@@ -118,3 +118,61 @@ def test_converter_is_idempotent(tmp_path):
         check=True,
     )
     assert output.read_bytes() == (DATA / OUTPUT).read_bytes()
+
+
+def test_non_adc_programs_do_not_contribute_actionability():
+    panel = adc_targets("BLCA")
+    union = {target.symbol: target for target in panel.any_cancer_targets}
+    other = {target.symbol: target for target in panel.other_modalities}
+    assert not {"ROBO1", "ITGB1"} & union.keys()
+    for symbol, name, modality in (
+        ("ROBO1", "ROBO1-targeted BiCAR NKT cells", "cell_therapy"),
+        ("ITGB1", "OS2966", "antibody"),
+    ):
+        target = other[symbol]
+        assert target.tier == Actionability.NO_ADC
+        assert not target.adcs
+        program, = target.other_modalities
+        assert (program.name, program.modality) == (name, modality)
+        assert any(p.source == "curated_override" for p in program.provenance)
+    assert any(p.source == "dmt" for p in other["ROBO1"].provenance)
+
+    cldn18 = union["CLDN18"]
+    assert cldn18.tier == Actionability.LATE_STAGE
+    assert {program.name for program in cldn18.adcs} == {
+        "Sonesitatug vedotin (AZD0901)", "Arcotatug tavatecan (IBI343)",
+    }
+    assert [(program.name, program.modality) for program in cldn18.other_modalities] == [
+        ("Zolbetuximab", "antibody"),
+    ]
+    dll3 = union["DLL3"]
+    assert dll3.tier == Actionability.CLINICAL_ACTIVITY
+    assert all(program.modality == "adc" for program in dll3.adcs)
+    tarlatamab, = dll3.other_modalities
+    assert (tarlatamab.name, tarlatamab.modality, tarlatamab.status) == (
+        "Tarlatamab", "bispecific_t_cell_engager", "approved",
+    )
+    assert any(p.sheet == "Cross-cancer subtypes" and p.row == 2 for p in tarlatamab.provenance)
+    assert any(
+        program.name == "Briquilimab" and program.modality == "antibody"
+        for program in union["KIT"].other_modalities
+    )
+    assert union["KIT"].tier == Actionability.DISCONTINUED_PRECLINICAL
+    assert union["ITGB6"].adcs[0].modality == "adc"
+
+
+def test_workbook_non_adc_modalities():
+    kb = load_knowledge()
+    assert all(program.modality == "adc" for program in kb.adcs)
+    expected = {
+        "Dinutuximab": ("GD2", "antibody"),
+        "Naxitamab": ("GD2", "antibody"),
+        "Tebentafusp": ("PMEL", "bispecific_t_cell_engager"),
+        "Zanidatamab": ("ERBB2", "antibody"),
+        "Lu-177 vipivotide tetraxetan": ("FOLH1", "radioligand"),
+    }
+    actual = {
+        program.name: (program.target_symbol, program.modality) for program in kb.other_programs
+        if any(p.source == "workbook" for p in program.provenance)
+    }
+    assert expected.items() <= actual.items()

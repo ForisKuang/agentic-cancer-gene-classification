@@ -7674,6 +7674,7 @@
       "name": "Gemtuzumab ozogamicin",
       "target_symbol": "CD33",
       "raw_target": "CD33",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "CD33+ AML"
@@ -7695,6 +7696,7 @@
       "name": "Brentuximab vedotin",
       "target_symbol": "TNFRSF8",
       "raw_target": "TNFRSF8 (CD30)",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "Classical Hodgkin lymphoma; sALCL; CD30+ PTCL; pcALCL/CD30+ mycosis fungoides; LBCL with lenalidomide + rituximab"
@@ -7716,6 +7718,7 @@
       "name": "Ado-trastuzumab emtansine",
       "target_symbol": "ERBB2",
       "raw_target": "ERBB2",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "HER2+ breast cancer (metastatic; adjuvant residual disease)"
@@ -7737,6 +7740,7 @@
       "name": "Inotuzumab ozogamicin",
       "target_symbol": "CD22",
       "raw_target": "CD22",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "Relapsed/refractory B-ALL"
@@ -7758,6 +7762,7 @@
       "name": "Polatuzumab vedotin",
       "target_symbol": "CD79B",
       "raw_target": "CD79B",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "DLBCL (1L with R-CHP; relapsed with BR)"
@@ -7779,6 +7784,7 @@
       "name": "Enfortumab vedotin",
       "target_symbol": "NECTIN4",
       "raw_target": "NECTIN4",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "Locally advanced/metastatic urothelial (1L with pembrolizumab; later lines); MIBC perioperative with pembrolizumab"
@@ -7802,6 +7808,7 @@
       "name": "Trastuzumab deruxtecan",
       "target_symbol": "ERBB2",
       "raw_target": "ERBB2",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "HER2+ breast (metastatic incl. 1L with pertuzumab; neoadjuvant and adjuvant May 2026); HER2-low and HER2-ultralow breast; HER2-mutant NSCLC; HER2+ gastric/GEJ; HER2 IHC 3+ solid tumors (tumor-agnostic)"
@@ -7825,6 +7832,7 @@
       "name": "Sacituzumab govitecan",
       "target_symbol": "TACSTD2",
       "raw_target": "TACSTD2 (TROP2)",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "TNBC (incl. 1L, Jun 2026); HR+/HER2- breast"
@@ -7848,6 +7856,7 @@
       "name": "Loncastuximab tesirine",
       "target_symbol": "CD19",
       "raw_target": "CD19",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "Relapsed/refractory DLBCL"
@@ -7869,6 +7878,7 @@
       "name": "Tisotumab vedotin",
       "target_symbol": "F3",
       "raw_target": "F3 (tissue factor)",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "Recurrent/metastatic cervical cancer"
@@ -7890,6 +7900,7 @@
       "name": "Mirvetuximab soravtansine",
       "target_symbol": "FOLR1",
       "raw_target": "FOLR1 (FR-alpha)",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "FR-alpha-high platinum-resistant ovarian, fallopian tube, primary peritoneal"
@@ -7911,6 +7922,7 @@
       "name": "Datopotamab deruxtecan",
       "target_symbol": "TACSTD2",
       "raw_target": "TACSTD2 (TROP2)",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "HR+/HER2- breast; EGFR-mutated NSCLC (accelerated); 1L TNBC not eligible for PD-(L)1 (May 2026)"
@@ -7933,6 +7945,7 @@
       "name": "Telisotuzumab vedotin",
       "target_symbol": "MET",
       "raw_target": "MET (c-Met)",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "Nonsquamous NSCLC with high c-Met protein (IHC 3+ in ≥50% of cells), previously treated (accelerated, May 2025)"
@@ -7954,6 +7967,7 @@
       "name": "Belantamab mafodotin",
       "target_symbol": "TNFRSF17",
       "raw_target": "TNFRSF17 (BCMA)",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "RRMM after ≥2 prior lines, with bortezomib-dexamethasone (Oct 2025)"
@@ -7977,6 +7991,7 @@
       "name": "Pivekimab sunirine",
       "target_symbol": "IL3RA",
       "raw_target": "IL3RA (CD123)",
+      "modality": "adc",
       "status": "approved",
       "indications": [
         "Blastic plasmacytoid dendritic cell neoplasm (May 2026)"
@@ -7996,6 +8011,7 @@
       "name": "Ifinatamab deruxtecan",
       "target_symbol": "CD276",
       "raw_target": "CD276 (B7-H3)",
+      "modality": "adc",
       "status": "late_stage",
       "indications": [],
       "notes": [
@@ -8015,6 +8031,7 @@
       "name": "Sonesitatug vedotin (AZD0901)",
       "target_symbol": "CLDN18",
       "raw_target": "CLDN18 (CLDN18.2)",
+      "modality": "adc",
       "status": "late_stage",
       "indications": [],
       "notes": [
@@ -8034,6 +8051,7 @@
       "name": "Arcotatug tavatecan (IBI343)",
       "target_symbol": "CLDN18",
       "raw_target": "CLDN18 (CLDN18.2)",
+      "modality": "adc",
       "status": "late_stage",
       "indications": [],
       "notes": [
@@ -8053,6 +8071,7 @@
       "name": "Rovalpituzumab tesirine",
       "target_symbol": "DLL3",
       "raw_target": "",
+      "modality": "adc",
       "status": "discontinued",
       "indications": [],
       "notes": [
@@ -8078,6 +8097,7 @@
       "name": "ZL-1310",
       "target_symbol": "DLL3",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8103,6 +8123,7 @@
       "name": "ABBV-706",
       "target_symbol": "SEZ6",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8128,6 +8149,7 @@
       "name": "Patritumab deruxtecan",
       "target_symbol": "ERBB3",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8159,6 +8181,7 @@
       "name": "Tusamitamab ravtansine",
       "target_symbol": "CEACAM5",
       "raw_target": "",
+      "modality": "adc",
       "status": "discontinued",
       "indications": [],
       "notes": [
@@ -8178,6 +8201,7 @@
       "name": "Enapotamab vedotin",
       "target_symbol": "AXL",
       "raw_target": "",
+      "modality": "adc",
       "status": "discontinued",
       "indications": [],
       "notes": [
@@ -8197,6 +8221,7 @@
       "name": "Glembatumumab vedotin",
       "target_symbol": "GPNMB",
       "raw_target": "",
+      "modality": "adc",
       "status": "discontinued",
       "indications": [],
       "notes": [
@@ -8216,6 +8241,7 @@
       "name": "SGN-CD228A",
       "target_symbol": "MELTF",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8235,6 +8261,7 @@
       "name": "BAY 79-4620",
       "target_symbol": "CA9",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8254,6 +8281,7 @@
       "name": "LOP628",
       "target_symbol": "KIT",
       "raw_target": "",
+      "modality": "adc",
       "status": "discontinued",
       "indications": [],
       "notes": [
@@ -8273,6 +8301,7 @@
       "name": "Vorsetuzumab mafodotin",
       "target_symbol": "CD70",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8292,6 +8321,7 @@
       "name": "SGN-CD70A",
       "target_symbol": "CD70",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8311,6 +8341,7 @@
       "name": "AGS-16C3F",
       "target_symbol": "ENPP3",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8330,6 +8361,7 @@
       "name": "Zilovertamab vedotin",
       "target_symbol": "ROR1",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8349,6 +8381,7 @@
       "name": "Ladiratuzumab vedotin",
       "target_symbol": "SLC39A6",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8368,6 +8401,7 @@
       "name": "Disitamab vedotin",
       "target_symbol": "ERBB2",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8405,6 +8439,7 @@
       "name": "PCA062",
       "target_symbol": "CDH3",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8424,6 +8459,7 @@
       "name": "Sofituzumab vedotin",
       "target_symbol": "MUC16",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8443,6 +8479,7 @@
       "name": "Raludotatug deruxtecan",
       "target_symbol": "CDH6",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8462,6 +8499,7 @@
       "name": "Luveltamab tazevibulin",
       "target_symbol": "FOLR1",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8481,6 +8519,7 @@
       "name": "Rina-S",
       "target_symbol": "FOLR1",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8500,6 +8539,7 @@
       "name": "Anetumab ravtansine",
       "target_symbol": "MSLN",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8525,6 +8565,7 @@
       "name": "TORL-1-23",
       "target_symbol": "CLDN6",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8544,6 +8585,7 @@
       "name": "MRG003",
       "target_symbol": "EGFR",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8569,6 +8611,7 @@
       "name": "Depatuxizumab mafodotin",
       "target_symbol": "EGFR",
       "raw_target": "",
+      "modality": "adc",
       "status": "discontinued",
       "indications": [],
       "notes": [
@@ -8588,6 +8631,7 @@
       "name": "Precemtabart tocentecan",
       "target_symbol": "CEACAM5",
       "raw_target": "",
+      "modality": "adc",
       "status": "late_stage",
       "indications": [],
       "notes": [
@@ -8613,6 +8657,7 @@
       "name": "ARR-217",
       "target_symbol": "CDH17",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8638,6 +8683,7 @@
       "name": "AMT-676",
       "target_symbol": "CDH17",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8663,6 +8709,7 @@
       "name": "Telisotuzumab adizutecan",
       "target_symbol": "MET",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8682,6 +8729,7 @@
       "name": "Indusatumab vedotin",
       "target_symbol": "GUCY2C",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8701,6 +8749,7 @@
       "name": "ARX517",
       "target_symbol": "FOLH1",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8720,6 +8769,7 @@
       "name": "MLN2704",
       "target_symbol": "FOLH1",
       "raw_target": "",
+      "modality": "adc",
       "status": "discontinued",
       "indications": [],
       "notes": [
@@ -8739,6 +8789,7 @@
       "name": "Vandortuzumab vedotin",
       "target_symbol": "STEAP1",
       "raw_target": "",
+      "modality": "adc",
       "status": "clinical_activity",
       "indications": [],
       "notes": [
@@ -8753,6 +8804,285 @@
       ],
       "approval_cancers": [],
       "tumor_agnostic": false
+    },
+    {
+      "name": "ADC used in NMIBC",
+      "target_symbol": "ITGB6",
+      "raw_target": "",
+      "status": "unknown",
+      "modality": "adc",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [
+        "ADC used in NMIBC"
+      ],
+      "provenance": [
+        {
+          "source": "dmt",
+          "detail": "Bladder | David Aggen | ADC used in NMIBC"
+        },
+        {
+          "source": "curated_override",
+          "detail": "DMT notes explicitly identify an ADC but supply no drug name or grading evidence"
+        }
+      ]
+    }
+  ],
+  "other_programs": [
+    {
+      "name": "Zolbetuximab",
+      "target_symbol": "CLDN18",
+      "raw_target": "",
+      "status": "unknown",
+      "modality": "antibody",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [
+        "— (zolbetuximab targets CLDN18.2 but is an antibody, not an ADC)"
+      ],
+      "provenance": [
+        {
+          "source": "workbook",
+          "sheet": "Subtypes x ADCs",
+          "row": 63
+        },
+        {
+          "source": "curated_override",
+          "detail": "Workbook identifies a CLDN18.2 antibody"
+        }
+      ]
+    },
+    {
+      "name": "Tarlatamab",
+      "target_symbol": "DLL3",
+      "raw_target": "",
+      "status": "approved",
+      "modality": "bispecific_t_cell_engager",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [
+        "— (tarlatamab targets DLL3 but is a T-cell engager, not an ADC)",
+        "DLL3 ADCs: early phase (tarlatamab, a T-cell engager, has activity)",
+        "NA (tarlatamab, DLL3, is FDA-approved in SCLC but is a T-cell engager, not an ADC)"
+      ],
+      "provenance": [
+        {
+          "source": "workbook",
+          "sheet": "Subtypes x ADCs",
+          "row": 11
+        },
+        {
+          "source": "workbook",
+          "sheet": "Subtypes x ADCs",
+          "row": 104
+        },
+        {
+          "source": "workbook",
+          "sheet": "Cross-cancer subtypes",
+          "row": 2
+        },
+        {
+          "source": "curated_override",
+          "detail": "Workbook identifies an FDA-approved DLL3 T-cell engager"
+        }
+      ]
+    },
+    {
+      "name": "Tebentafusp",
+      "target_symbol": "PMEL",
+      "raw_target": "",
+      "status": "unknown",
+      "modality": "bispecific_t_cell_engager",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [
+        "— (tebentafusp targets gp100/PMEL but is a T-cell engager, not an ADC)"
+      ],
+      "provenance": [
+        {
+          "source": "workbook",
+          "sheet": "Subtypes x ADCs",
+          "row": 27
+        },
+        {
+          "source": "curated_override",
+          "detail": "Workbook identifies a gp100/PMEL T-cell engager"
+        }
+      ]
+    },
+    {
+      "name": "Dinutuximab",
+      "target_symbol": "GD2",
+      "raw_target": "",
+      "status": "approved",
+      "modality": "antibody",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [
+        "— (anti-GD2 dinutuximab and naxitamab are approved but are antibodies, not ADCs)"
+      ],
+      "provenance": [
+        {
+          "source": "workbook",
+          "sheet": "Subtypes x ADCs",
+          "row": 10
+        },
+        {
+          "source": "curated_override",
+          "detail": "Workbook identifies an approved anti-GD2 antibody"
+        }
+      ]
+    },
+    {
+      "name": "Naxitamab",
+      "target_symbol": "GD2",
+      "raw_target": "",
+      "status": "approved",
+      "modality": "antibody",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [
+        "— (anti-GD2 dinutuximab and naxitamab are approved but are antibodies, not ADCs)"
+      ],
+      "provenance": [
+        {
+          "source": "workbook",
+          "sheet": "Subtypes x ADCs",
+          "row": 10
+        },
+        {
+          "source": "curated_override",
+          "detail": "Workbook identifies an approved anti-GD2 antibody"
+        }
+      ]
+    },
+    {
+      "name": "Zanidatamab",
+      "target_symbol": "ERBB2",
+      "raw_target": "",
+      "status": "approved",
+      "modality": "antibody",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [
+        "Trastuzumab deruxtecan: activity in HER2+ biliary cancer (HERB; DESTINY-PanTumor02). Zanidatamab (approved, HER2+ BTC) is a bispecific antibody, not an ADC"
+      ],
+      "provenance": [
+        {
+          "source": "workbook",
+          "sheet": "Subtypes x ADCs",
+          "row": 75
+        },
+        {
+          "source": "curated_override",
+          "detail": "Workbook identifies an approved HER2 bispecific antibody"
+        }
+      ]
+    },
+    {
+      "name": "Lu-177 vipivotide tetraxetan",
+      "target_symbol": "FOLH1",
+      "raw_target": "",
+      "status": "unknown",
+      "modality": "radioligand",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [
+        "— (Lu-177 vipivotide tetraxetan targets PSMA but is a radioligand, not an ADC)"
+      ],
+      "provenance": [
+        {
+          "source": "workbook",
+          "sheet": "Subtypes x ADCs",
+          "row": 101
+        },
+        {
+          "source": "curated_override",
+          "detail": "Workbook identifies a PSMA radioligand"
+        }
+      ]
+    },
+    {
+      "name": "ROBO1-targeted BiCAR NKT cells",
+      "target_symbol": "ROBO1",
+      "raw_target": "",
+      "status": "unknown",
+      "modality": "cell_therapy",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [],
+      "provenance": [
+        {
+          "source": "curated_override",
+          "detail": "Reference report identifies a ROBO1-targeted NKT cell program"
+        }
+      ]
+    },
+    {
+      "name": "OS2966",
+      "target_symbol": "ITGB1",
+      "raw_target": "",
+      "status": "unknown",
+      "modality": "antibody",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [],
+      "provenance": [
+        {
+          "source": "curated_override",
+          "detail": "Reference report identifies an ITGB1 antibody"
+        }
+      ]
+    },
+    {
+      "name": "Briquilimab",
+      "target_symbol": "KIT",
+      "raw_target": "",
+      "status": "unknown",
+      "modality": "antibody",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [],
+      "provenance": [
+        {
+          "source": "curated_override",
+          "detail": "Reference report identifies a KIT antibody"
+        }
+      ]
+    },
+    {
+      "name": "ERBB3/EGFR bi-specific in development",
+      "target_symbol": "ERBB3",
+      "raw_target": "",
+      "status": "unknown",
+      "modality": "unknown",
+      "indications": [],
+      "approval_cancers": [],
+      "tumor_agnostic": false,
+      "notes": [
+        "ERBB3/EGFR bi-specific in development"
+      ],
+      "provenance": [
+        {
+          "source": "dmt",
+          "detail": "Bladder | David Aggen | ERBB3/EGFR bi-specific in development"
+        },
+        {
+          "source": "curated_override",
+          "detail": "DMT notes identify a bispecific program without a payload or engager mechanism"
+        }
+      ]
     }
   ],
   "unresolved_tokens": [

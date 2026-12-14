@@ -2,7 +2,8 @@
 
 `src.expression_context.adc_knowledge` provides workbook-backed annotations
 for report consumers. The v1 package data contains the source workbook, a JSON
-snapshot with its SHA-256 digest, and a separate bladder lineage supplement.
+snapshot with its SHA-256 digest, a bladder lineage supplement, and
+`modality_overrides.v1.json` with provenance for manual classifications.
 
 - `get_cancer_type("BLCA")` resolves cancer names, IDs and TCGA cohorts and
   exposes the subtype records, pan-target rows and source notes.
@@ -18,13 +19,20 @@ snapshot with its SHA-256 digest, and a separate bladder lineage supplement.
   EGFR. The any-cancer union includes DMT entries and their submitted tissue
   and notes. DMT entries explicitly flagged as non-ADC or ligands are omitted.
 
-Each target tier uses the highest-ranked named program in the snapshot:
+Each target tier uses the highest-ranked program with `modality="adc"`:
 `approved_this_cancer`, `approved_other`, `late_stage`, `clinical_activity`,
-or `discontinued_preclinical`. A target with only an ungraded index entry
-receives the last tier. Approval tiers summarize cancer-level indications
-including HER2 IHC 3+ solid tumors. Product-specific eligibility, indication
-text and trial outcomes are retained in the source evidence. The tiers are
-annotations for a report and confer no individual treatment eligibility.
+or `discontinued_preclinical`. `no_adc` is tier zero. It applies to
+non-ADC-only targets and to entries with candidate evidence but no classified
+ADC program. Approval tiers summarize cancer-level indications including HER2
+IHC 3+ solid tumors. Product-specific eligibility, indication text and trial
+outcomes remain in the source evidence.
+
+`load_knowledge().adcs` and `load_knowledge().other_programs` expose typed
+programs with modality and provenance. In the target union, each target
+exposes its `adcs` and `other_modalities` programs. The panel's
+`other_modalities` contains non-ADC-only targets with tier `no_adc`, including
+ROBO1 and ITGB1. A gene-only DMT entry can contribute candidate provenance.
+Explicit non-ADC classifications take precedence over ungraded DMT entries.
 
 The snapshot contains cancer and subtype records, cross-cancer classes with
 resolved member links, an ADC catalog and an `unresolved_tokens` report. Each

@@ -302,6 +302,16 @@ def convert(path):
     unresolved = []
     mentions = defaultdict(list)
     adcs = []
+    overrides = json.loads((DATA / "modality_overrides.v1.json").read_text(encoding="utf-8"))
+    override_mentions = defaultdict(list)
+    dmt_path = DATA.parents[1] / "dmt_adc_index.json"
+    dmt = json.loads(dmt_path.read_text(encoding="utf-8"))
+
+    def collect_override_mentions(cells, source):
+        for override in overrides:
+            for cell in cells:
+                if override["name"].casefold() in cell.casefold():
+                    override_mentions[override["name"]].append((source, cell))
 
     def markers(value, source, field):
         parsed, unknown = parse_markers(value)
@@ -312,11 +322,12 @@ def convert(path):
         if row not in APPROVAL_CANCERS and row not in (23, 24, 25):
             continue
         source = provenance(SHEETS[2], row)
+        collect_override_mentions((name, target, indication, note), source)
         parsed = markers(target, source, "target_symbol")
         if len(parsed) != 1 or parsed[0]["kind"] != "gene":
             raise ValueError(f"Expected one ADC target at {source}")
         adcs.append(dict(
-            name=name, target_symbol=parsed[0]["symbol"], raw_target=target,
+            name=name, target_symbol=parsed[0]["symbol"], raw_target=target, modality="adc",
             status="approved" if row in APPROVAL_CANCERS else "late_stage",
             indications=notes(indication), notes=notes(note), provenance=[source],
             approval_cancers=APPROVAL_CANCERS.get(row, []), tumor_agnostic=row == 12,
@@ -350,6 +361,7 @@ def convert(path):
             )
         entry = cancer_types[cancer_id]
         source = provenance(SHEETS[0], row)
+        collect_override_mentions(cells, source)
         parsed_targets = markers(targets, source, "adc_targets")
         parsed_genes = markers(genes, source, "markers")
         target_symbols = list(dict.fromkeys(m["symbol"] for m in parsed_targets if m["kind"] == "gene"))
@@ -378,6 +390,7 @@ def convert(path):
         if row == 1:
             continue
         source = provenance(SHEETS[1], row)
+        collect_override_mentions(sheets[SHEETS[1]][row], source)
         classes.append(dict(
             name=name, members=[member_refs[index] for index in CLASS_MEMBERS[row]],
             defining_genes=markers(genes, source, "defining_genes"),
@@ -390,15 +403,31 @@ def convert(path):
         if name not in mentions:
             raise ValueError(f"No source row for {name}")
         adcs.append(dict(
-            name=name, target_symbol=symbol, raw_target="", status=status, indications=[],
+            name=name, target_symbol=symbol, raw_target="", modality="adc", status=status, indications=[],
             notes=list(dict.fromkeys(value for _, value in mentions[name])),
             provenance=[source for source, _ in mentions[name]],
             approval_cancers=[], tumor_agnostic=False,
         ))
+    other_programs = []
+    for override in overrides:
+        name, symbol = override["name"], override["target_symbol"]
+        found = override_mentions[name]
+        for row in dmt["genes"].get(symbol, []):
+            if name.casefold() in row["notes"].casefold():
+                detail = " | ".join(filter(None, (row["tissue_type"], row["from"], row["notes"])))
+                found.append((dict(source="dmt", detail=detail), row["notes"]))
+        record = dict(
+            name=name, target_symbol=symbol, raw_target="", status=override["status"],
+            modality=override["modality"], indications=[], approval_cancers=[], tumor_agnostic=False,
+            notes=list(dict.fromkeys(value for _, value in found)),
+            provenance=[*(source for source, _ in found), override["provenance"]],
+        )
+        (adcs if record["modality"] == "adc" else other_programs).append(record)
+
     return dict(
         version=1, workbook=path.name, workbook_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
         cancer_types=list(cancer_types.values()), cross_cancer_classes=classes, adcs=adcs,
-        unresolved_tokens=unresolved,
+        other_programs=other_programs, unresolved_tokens=unresolved,
     )
 
 

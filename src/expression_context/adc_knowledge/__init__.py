@@ -18,7 +18,7 @@ class Record(BaseModel):
 
 
 class Provenance(Record):
-    source: Literal["workbook", "dmt", "curated_supplement"]
+    source: Literal["workbook", "dmt", "curated_supplement", "curated_override"]
     sheet: str | None = None
     row: int | None = None
     detail: str | None = None
@@ -72,11 +72,15 @@ class CrossCancerClass(Record):
     provenance: Provenance
 
 
-class ADC(Record):
+class TherapeuticProgram(Record):
     name: str
     target_symbol: str
     raw_target: str
-    status: Literal["approved", "late_stage", "clinical_activity", "discontinued"]
+    modality: Literal[
+        "adc", "antibody", "bispecific_t_cell_engager", "cell_therapy",
+        "radioligand", "small_molecule", "other", "unknown",
+    ]
+    status: Literal["approved", "late_stage", "clinical_activity", "discontinued", "unknown"]
     indications: tuple[str, ...]
     notes: tuple[str, ...]
     provenance: tuple[Provenance, ...]
@@ -96,7 +100,8 @@ class KnowledgeBase(Record):
     workbook_sha256: str
     cancer_types: tuple[CancerType, ...]
     cross_cancer_classes: tuple[CrossCancerClass, ...]
-    adcs: tuple[ADC, ...]
+    adcs: tuple[TherapeuticProgram, ...]
+    other_programs: tuple[TherapeuticProgram, ...]
     unresolved_tokens: tuple[UnresolvedToken, ...]
 
 
@@ -124,13 +129,15 @@ class Actionability(StrEnum):
     LATE_STAGE = "late_stage"
     CLINICAL_ACTIVITY = "clinical_activity"
     DISCONTINUED_PRECLINICAL = "discontinued_preclinical"
+    NO_ADC = "no_adc"
 
 
 class ADCTarget(Record):
     symbol: str
     tier: Actionability
     provenance: tuple[Provenance, ...]
-    adcs: tuple[ADC, ...]
+    adcs: tuple[TherapeuticProgram, ...]
+    other_modalities: tuple[TherapeuticProgram, ...] = ()
     subtypes: tuple[str, ...] = ()
     classes: tuple[str, ...] = ()
 
@@ -141,6 +148,7 @@ class ADCTargetPanel(Record):
     subtype_targets: tuple[ADCTarget, ...]
     class_linked_targets: tuple[ADCTarget, ...]
     any_cancer_targets: tuple[ADCTarget, ...]
+    other_modalities: tuple[ADCTarget, ...]
 
 
 class DMTEntry(Record):
@@ -258,14 +266,18 @@ def _lineage_panel(cancer_id: str) -> tuple[LineageGroup, ...]:
 
 
 @cache
-def _adc_by_symbol() -> dict[str, tuple[ADC, ...]]:
+def _programs_by_symbol() -> dict[str, tuple[TherapeuticProgram, ...]]:
     index = defaultdict(list)
-    for adc in load_knowledge().adcs:
-        index[adc.target_symbol].append(adc)
+    kb = load_knowledge()
+    for program in (*kb.adcs, *kb.other_programs):
+        index[program.target_symbol].append(program)
     return {symbol: tuple(adcs) for symbol, adcs in index.items()}
 
 
-def _tier(cancer: CancerType, adcs: tuple[ADC, ...]) -> Actionability:
+def _tier(cancer: CancerType, programs: tuple[TherapeuticProgram, ...]) -> Actionability:
+    adcs = tuple(program for program in programs if program.modality == "adc")
+    if not adcs:
+        return Actionability.NO_ADC
     solid = cancer.id not in {"leukemia", "mature-b-cell"}
     if any(cancer.id in adc.approval_cancers or (solid and adc.tumor_agnostic) for adc in adcs):
         return Actionability.APPROVED_THIS_CANCER
@@ -288,34 +300,46 @@ def adc_targets(cancer_type: str) -> ADCTargetPanel:
 @cache
 def _adc_targets(cancer_id: str) -> ADCTargetPanel:
     cancer = get_cancer_type(cancer_id)
-    by_symbol = _adc_by_symbol()
+    by_symbol = _programs_by_symbol()
     pan = defaultdict(list)
     local = defaultdict(list)
     shared = defaultdict(list)
     all_sources = defaultdict(list)
+    dmt_sources = defaultdict(list)
 
     def target(
         symbol: str, sources: list[Provenance], *,
         subtypes: tuple[str, ...] = (), classes: tuple[str, ...] = (),
     ) -> ADCTarget:
-        adcs = by_symbol.get(symbol, ())
-        provenance = dict.fromkeys([*sources, *(p for adc in adcs for p in adc.provenance)])
-        return ADCTarget(symbol=symbol, tier=_tier(cancer, adcs), provenance=tuple(provenance),
-                         adcs=adcs, subtypes=subtypes, classes=classes)
+        programs = by_symbol.get(symbol, ())
+        provenance = dict.fromkeys([*sources, *(p for program in programs for p in program.provenance)])
+        return ADCTarget(
+            symbol=symbol, tier=_tier(cancer, programs), provenance=tuple(provenance),
+            adcs=tuple(program for program in programs if program.modality == "adc"),
+            other_modalities=tuple(program for program in programs if program.modality != "adc"),
+            subtypes=subtypes, classes=classes,
+        )
 
     for entry in load_knowledge().cancer_types:
         for row in (*entry.pan_rows, *entry.subtypes):
             for symbol in row.adc_targets:
                 all_sources[symbol].append(row.provenance)
-    for symbol in by_symbol:
-        all_sources.setdefault(symbol, [])
+    for program in load_knowledge().adcs:
+        if program.modality == "adc":
+            all_sources.setdefault(program.target_symbol, [])
     for symbol, rows in _dmt().genes.items():
         for row in rows:
             note = row.notes.casefold()
             if "not an adc" in note or "not for adc" in note or note == "type: ligands":
                 continue
             detail = " | ".join(filter(None, (row.tissue_type, row.submitted_by, row.notes)))
-            all_sources[symbol].append(Provenance(source="dmt", detail=detail))
+            dmt_sources[symbol].append(Provenance(source="dmt", detail=detail))
+
+    for symbol, sources in dmt_sources.items():
+        # Gene-only DMT rows retain candidate provenance. A known non-ADC
+        # program cannot turn an otherwise unsupported symbol into a candidate.
+        if symbol in all_sources or symbol not in by_symbol:
+            all_sources[symbol].extend(sources)
 
     for row in cancer.pan_rows:
         for symbol in row.adc_targets:
@@ -352,5 +376,9 @@ def _adc_targets(cancer_id: str) -> ADCTargetPanel:
         ),
         any_cancer_targets=tuple(
             target(symbol, sources) for symbol, sources in sorted(all_sources.items())
+        ),
+        other_modalities=tuple(
+            target(symbol, dmt_sources.get(symbol, []))
+            for symbol in sorted(by_symbol) if symbol not in all_sources
         ),
     )
