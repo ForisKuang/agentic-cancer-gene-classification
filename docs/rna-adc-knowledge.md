@@ -23,9 +23,18 @@ Each target tier uses the highest-ranked program with `modality="adc"`:
 `approved_this_cancer`, `approved_other`, `late_stage`, `clinical_activity`,
 or `discontinued_preclinical`. `no_adc` is tier zero. It applies to
 non-ADC-only targets and to entries with candidate evidence but no classified
-ADC program. Approval tiers summarize cancer-level indications including HER2
-IHC 3+ solid tumors. Product-specific eligibility, indication text and trial
-outcomes remain in the source evidence.
+ADC program. Programs with status `unknown` explicitly map to `no_adc`. A `discontinued`
+classification for an older program can reflect limited or negative source
+evidence. The program's `status_basis` indicates whether the workbook reports
+formal discontinuation. `late_stage` identifies a program's development phase,
+independent of the cancer associated with a DMT row. For example, the ITGB6
+bladder note maps to sigvotatug vedotin, whose phase 3 evidence is in NSCLC.
+
+The tumor-agnostic trastuzumab deruxtecan approval surfaces its HER2 IHC 3+
+condition through `ADCTarget.approval_conditions` and the program record.
+Pivekimab sunirine remains approved for BPDCN, which has no entry in the
+workbook cancer taxonomy. The Leukemia entry covers AML and B-ALL and receives
+no BPDCN-specific approval mapping.
 
 `load_knowledge().adcs` and `load_knowledge().other_programs` expose typed
 programs with modality and provenance. In the target union, each target
@@ -40,7 +49,13 @@ report entry gives the sheet, row, field and original fragment. Group descriptio
 such as “low endothelial genes” remain in that report. Named examples extracted
 from those fragments can also appear among the markers. Recognized gene
 families, non-gene markers and genomic events have their own marker kinds.
-Cross-references like “See pan-B row” remain in the evidence notes.
+Cross-references like “See pan-B row” remain in the evidence notes. The
+`normalization_fragments` report records prefixes, suffixes and parenthetical
+text removed during parsing. Each entry retains its original fragment and
+sheet/row provenance. Every expression gene is checked offline against the
+bundled HGNC approved-symbol list derived from the repository's pinned HGNC
+snapshot. The converter rejects a workbook checksum mismatch and records the
+digest of the DMT index used to generate the snapshot.
 
 Regenerate from the package workbook with Python's isolated mode:
 

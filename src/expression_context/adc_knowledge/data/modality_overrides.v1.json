@@ -3,84 +3,125 @@
     "name": "Zolbetuximab",
     "target_symbol": "CLDN18",
     "modality": "antibody",
-    "status": "unknown",
-    "provenance": {"source": "curated_override", "detail": "Workbook identifies a CLDN18.2 antibody"}
+    "status": "approved",
+    "provenance": {
+      "source": "curated_override",
+      "detail": "Workbook identifies a CLDN18.2 antibody"
+    },
+    "status_basis": "FDA original approval 2024-10-18. https://www.fda.gov/drugs/drug-approvals-and-databases/drug-trials-snapshots-vyloy"
   },
   {
     "name": "Tarlatamab",
     "target_symbol": "DLL3",
     "modality": "bispecific_t_cell_engager",
     "status": "approved",
-    "provenance": {"source": "curated_override", "detail": "Workbook identifies an FDA-approved DLL3 T-cell engager"}
+    "provenance": {
+      "source": "curated_override",
+      "detail": "Workbook identifies an FDA-approved DLL3 T-cell engager"
+    }
   },
   {
     "name": "Tebentafusp",
     "target_symbol": "PMEL",
     "modality": "bispecific_t_cell_engager",
-    "status": "unknown",
-    "provenance": {"source": "curated_override", "detail": "Workbook identifies a gp100/PMEL T-cell engager"}
+    "status": "approved",
+    "provenance": {
+      "source": "curated_override",
+      "detail": "Workbook identifies a gp100/PMEL T-cell engager"
+    },
+    "status_basis": "FDA original approval 2022-01-25. https://www.fda.gov/drugs/novel-drug-approvals-fda/new-drug-therapy-approvals-2022"
   },
   {
     "name": "Dinutuximab",
     "target_symbol": "GD2",
     "modality": "antibody",
     "status": "approved",
-    "provenance": {"source": "curated_override", "detail": "Workbook identifies an approved anti-GD2 antibody"}
+    "provenance": {
+      "source": "curated_override",
+      "detail": "Workbook identifies an approved anti-GD2 antibody"
+    }
   },
   {
     "name": "Naxitamab",
     "target_symbol": "GD2",
     "modality": "antibody",
     "status": "approved",
-    "provenance": {"source": "curated_override", "detail": "Workbook identifies an approved anti-GD2 antibody"}
+    "provenance": {
+      "source": "curated_override",
+      "detail": "Workbook identifies an approved anti-GD2 antibody"
+    }
   },
   {
     "name": "Zanidatamab",
     "target_symbol": "ERBB2",
     "modality": "antibody",
     "status": "approved",
-    "provenance": {"source": "curated_override", "detail": "Workbook identifies an approved HER2 bispecific antibody"}
+    "provenance": {
+      "source": "curated_override",
+      "detail": "Workbook identifies an approved HER2 bispecific antibody"
+    }
   },
   {
     "name": "Lu-177 vipivotide tetraxetan",
     "target_symbol": "FOLH1",
     "modality": "radioligand",
-    "status": "unknown",
-    "provenance": {"source": "curated_override", "detail": "Workbook identifies a PSMA radioligand"}
+    "status": "approved",
+    "provenance": {
+      "source": "curated_override",
+      "detail": "Workbook identifies a PSMA radioligand"
+    },
+    "status_basis": "FDA original approval 2022-03-23. https://www.fda.gov/drugs/novel-drug-approvals-fda/new-drug-therapy-approvals-2022"
   },
   {
     "name": "ROBO1-targeted BiCAR NKT cells",
     "target_symbol": "ROBO1",
     "modality": "cell_therapy",
     "status": "unknown",
-    "provenance": {"source": "curated_override", "detail": "Reference report identifies a ROBO1-targeted NKT cell program"}
+    "provenance": {
+      "source": "curated_override",
+      "detail": "Reference report identifies a ROBO1-targeted NKT cell program"
+    }
   },
   {
     "name": "OS2966",
     "target_symbol": "ITGB1",
     "modality": "antibody",
     "status": "unknown",
-    "provenance": {"source": "curated_override", "detail": "Reference report identifies an ITGB1 antibody"}
+    "provenance": {
+      "source": "curated_override",
+      "detail": "Reference report identifies an ITGB1 antibody"
+    }
   },
   {
     "name": "Briquilimab",
     "target_symbol": "KIT",
     "modality": "antibody",
     "status": "unknown",
-    "provenance": {"source": "curated_override", "detail": "Reference report identifies a KIT antibody"}
+    "provenance": {
+      "source": "curated_override",
+      "detail": "Reference report identifies a KIT antibody"
+    }
   },
   {
     "name": "ERBB3/EGFR bi-specific in development",
     "target_symbol": "ERBB3",
     "modality": "unknown",
     "status": "unknown",
-    "provenance": {"source": "curated_override", "detail": "DMT notes identify a bispecific program without a payload or engager mechanism"}
+    "provenance": {
+      "source": "curated_override",
+      "detail": "DMT notes identify a bispecific program without a payload or engager mechanism"
+    }
   },
   {
-    "name": "ADC used in NMIBC",
+    "name": "Sigvotatug vedotin",
     "target_symbol": "ITGB6",
     "modality": "adc",
-    "status": "unknown",
-    "provenance": {"source": "curated_override", "detail": "DMT notes explicitly identify an ADC but supply no drug name or grading evidence"}
+    "status": "late_stage",
+    "provenance": {
+      "source": "curated_override",
+      "detail": "ITGB6 mapping from cross-review; phase 3 confirmed by Pfizer SigVie-002 (NCT06012435)."
+    },
+    "dmt_note": "ADC used in NMIBC",
+    "status_basis": "Phase 3 SigVie-002 in NSCLC. The DMT note provides bladder context without identifying a trial or NMIBC indication."
   }
 ]

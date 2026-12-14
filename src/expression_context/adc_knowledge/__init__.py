@@ -86,6 +86,9 @@ class TherapeuticProgram(Record):
     provenance: tuple[Provenance, ...]
     approval_cancers: tuple[str, ...]
     tumor_agnostic: bool
+    tumor_agnostic_condition: str | None = None
+    status_basis: str | None = None
+    approval_mapping_note: str | None = None
 
 
 class UnresolvedToken(Record):
@@ -94,15 +97,21 @@ class UnresolvedToken(Record):
     raw: str
 
 
+class NormalizationFragment(UnresolvedToken):
+    removed: str
+
+
 class KnowledgeBase(Record):
     version: Literal[1]
     workbook: str
     workbook_sha256: str
+    dmt_adc_index_sha256: str
     cancer_types: tuple[CancerType, ...]
     cross_cancer_classes: tuple[CrossCancerClass, ...]
     adcs: tuple[TherapeuticProgram, ...]
     other_programs: tuple[TherapeuticProgram, ...]
     unresolved_tokens: tuple[UnresolvedToken, ...]
+    normalization_fragments: tuple[NormalizationFragment, ...]
 
 
 class LineageMarker(Record):
@@ -137,6 +146,7 @@ class ADCTarget(Record):
     tier: Actionability
     provenance: tuple[Provenance, ...]
     adcs: tuple[TherapeuticProgram, ...]
+    approval_conditions: tuple[str, ...] = ()
     other_modalities: tuple[TherapeuticProgram, ...] = ()
     subtypes: tuple[str, ...] = ()
     classes: tuple[str, ...] = ()
@@ -274,11 +284,15 @@ def _programs_by_symbol() -> dict[str, tuple[TherapeuticProgram, ...]]:
     return {symbol: tuple(adcs) for symbol, adcs in index.items()}
 
 
+def _is_solid(cancer: CancerType) -> bool:
+    return cancer.id not in {"leukemia", "mature-b-cell"}
+
+
 def _tier(cancer: CancerType, programs: tuple[TherapeuticProgram, ...]) -> Actionability:
     adcs = tuple(program for program in programs if program.modality == "adc")
     if not adcs:
         return Actionability.NO_ADC
-    solid = cancer.id not in {"leukemia", "mature-b-cell"}
+    solid = _is_solid(cancer)
     if any(cancer.id in adc.approval_cancers or (solid and adc.tumor_agnostic) for adc in adcs):
         return Actionability.APPROVED_THIS_CANCER
     statuses = {adc.status for adc in adcs}
@@ -286,10 +300,12 @@ def _tier(cancer: CancerType, programs: tuple[TherapeuticProgram, ...]) -> Actio
         ("approved", Actionability.APPROVED_OTHER),
         ("late_stage", Actionability.LATE_STAGE),
         ("clinical_activity", Actionability.CLINICAL_ACTIVITY),
+        ("discontinued", Actionability.DISCONTINUED_PRECLINICAL),
+        ("unknown", Actionability.NO_ADC),
     ):
         if status in statuses:
             return tier
-    return Actionability.DISCONTINUED_PRECLINICAL
+    raise ValueError(f"Unmapped ADC statuses: {statuses}")
 
 
 def adc_targets(cancer_type: str) -> ADCTargetPanel:
@@ -316,6 +332,11 @@ def _adc_targets(cancer_id: str) -> ADCTargetPanel:
         return ADCTarget(
             symbol=symbol, tier=_tier(cancer, programs), provenance=tuple(provenance),
             adcs=tuple(program for program in programs if program.modality == "adc"),
+            approval_conditions=tuple(dict.fromkeys(
+                program.tumor_agnostic_condition for program in programs
+                if program.modality == "adc" and program.status == "approved"
+                and _is_solid(cancer) and program.tumor_agnostic and program.tumor_agnostic_condition
+            )),
             other_modalities=tuple(program for program in programs if program.modality != "adc"),
             subtypes=subtypes, classes=classes,
         )

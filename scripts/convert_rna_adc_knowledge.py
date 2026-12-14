@@ -5,12 +5,16 @@ import hashlib
 import json
 import re
 from collections import defaultdict
+from functools import cache
+from io import BytesIO
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 DATA = Path(__file__).resolve().parents[1] / "src/expression_context/adc_knowledge/data"
 WORKBOOK = "rna_subtypes_adc_targets.xlsx"
+WORKBOOK_SHA256 = "2d628490bac9af892ac8dd2d9695a07a7501696fe0dc3955ec666469b46e606d"
+HGNC = DATA / "hgnc_approved_symbols.txt"
 OUTPUT = "rna_subtypes_adc_targets.v1.json"
 SHEETS = ("Subtypes x ADCs", "Cross-cancer subtypes", "FDA-approved ADCs")
 
@@ -60,6 +64,7 @@ ALIASES = {
     "CLDN18.2": "CLDN18", "CA IX": "CA9", "PCADHERIN": "CDH3", "NECTIN-4": "NECTIN4",
     "PSMA": "FOLH1", "P16": "CDKN2A", "PD-1": "PDCD1", "PD-L2": "PDCD1LG2",
     "B7-H4": "VTCN1", "NRF2": "NFE2L2",
+    "LRMP": "IRAG2", "NDUFA4L2": "COXFA4L2", "CGB": "CGB3",
 }
 MISSING = {"", "—", "na", "n/a"}
 CROSS_REF = re.compile(r"^(?:see\b|as\s+[a-z])", re.I)
@@ -103,8 +108,18 @@ GENOMIC_CLAUSES = {
 }
 
 
-def parse_markers(value):
-    """Return marker records and unresolved fragments, with direction reset at semicolons."""
+@cache
+def hgnc_symbols():
+    return frozenset(
+        line for line in HGNC.read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#")
+    )
+
+
+def parse_markers(value, removed=None):
+    """Parse markers and collect unresolved fragments and normalization context."""
+    if removed is None:
+        removed = []
     markers, unresolved = [], []
     direction = "high"
     genomic_symbols = set().union(*(
@@ -123,8 +138,8 @@ def parse_markers(value):
                 if explicit:
                     direction = explicit[1]
                     fragment = fragment[explicit.end():]
-                for symbol, kind in parse_token(fragment):
-                    if symbol is None:
+                for symbol, kind in parse_token(fragment, raw, removed):
+                    if symbol is None or (kind == "gene" and symbol not in hgnc_symbols()):
                         unresolved.append(raw)
                     else:
                         if symbol in genomic_symbols:
@@ -135,7 +150,14 @@ def parse_markers(value):
     return markers, list(dict.fromkeys(unresolved))
 
 
-def parse_token(token):
+def parse_token(token, raw, removed):
+    def strip(pattern, value):
+        def record(match):
+            removed.append((raw, match[0].strip()))
+            return ""
+        return re.sub(pattern, record, value)
+
+
     if token in GENOMIC_CLAUSES:
         for symbol in GENOMIC_CLAUSES[token]:
             yield symbol, "genomic"
@@ -154,22 +176,24 @@ def parse_token(token):
     if aliases := ALIASES.get(token.upper()):
         yield aliases, "gene"
         return
-    token = GENE_PREFIX.sub("", token)
-    token = token.removesuffix(" where B cells or TLS")
-    token = re.sub(r" high(?= \(|$)", "", token).removesuffix(" signaling")
-    token = re.sub(r" luminal-enriched.*$", "", token)
+    token = strip(GENE_PREFIX, token)
+    token = strip(r" where B cells or TLS$", token)
+    token = strip(r" high(?= \(|$)| signaling$", token)
+    token = strip(r" luminal-enriched.*$", token)
     kind = "genomic" if GENOMIC.search(token) else "gene"
     # Plain parentheticals describe the leading gene, or supply a known alias.
-    leading = token.split(" (", 1)[0]
+    leading, opening, parenthetical = token.partition(" (")
+    if opening:
+        removed.append((raw, "(" + parenthetical))
     if SYMBOL.fullmatch(leading) and leading not in {"HY", "LB", "PR", "EMT", "ARHGAP"}:
         yield ALIASES.get(leading, leading), kind
         return
     # Slash shorthand and compound marker lists have a small, explicit grammar.
-    candidate = re.sub(
+    candidate = strip(
         r"\s+(?:co-mutation|mutations?|loss|silencing|amplification|fusions?|deletion|V600E)(?:\s.*)?$",
-        "", leading,
+        leading,
     )
-    candidate = candidate.removesuffix("-mutant enriched")
+    candidate = strip(r"-mutant enriched$", candidate)
     candidate = candidate.replace("HLA-A/B/C", "HLA-A/HLA-B/HLA-C").replace("IDH1/2", "IDH1/IDH2")
     parts = re.split(r"/| \+ | and | plus proliferation genes ", candidate)
     if all(SYMBOL.fullmatch(part) or part in ALIASES for part in parts):
@@ -254,39 +278,72 @@ def notes(value):
 # Named programs found outside the approval table. Status describes the program
 # in the workbook snapshot, while evidence and outcomes remain attached to rows.
 PROGRAMS = {
-    "Rovalpituzumab tesirine": ("DLL3", "discontinued"),
-    "ZL-1310": ("DLL3", "clinical_activity"),
-    "ABBV-706": ("SEZ6", "clinical_activity"),
-    "Patritumab deruxtecan": ("ERBB3", "clinical_activity"),
-    "Tusamitamab ravtansine": ("CEACAM5", "discontinued"),
-    "Enapotamab vedotin": ("AXL", "discontinued"),
-    "Glembatumumab vedotin": ("GPNMB", "discontinued"),
-    "SGN-CD228A": ("MELTF", "clinical_activity"),
-    "BAY 79-4620": ("CA9", "clinical_activity"),
-    "LOP628": ("KIT", "discontinued"),
-    "Vorsetuzumab mafodotin": ("CD70", "clinical_activity"),
-    "SGN-CD70A": ("CD70", "clinical_activity"),
-    "AGS-16C3F": ("ENPP3", "clinical_activity"),
-    "Zilovertamab vedotin": ("ROR1", "clinical_activity"),
-    "Ladiratuzumab vedotin": ("SLC39A6", "clinical_activity"),
-    "Disitamab vedotin": ("ERBB2", "clinical_activity"),
-    "PCA062": ("CDH3", "clinical_activity"),
-    "Sofituzumab vedotin": ("MUC16", "clinical_activity"),
-    "Raludotatug deruxtecan": ("CDH6", "clinical_activity"),
-    "Luveltamab tazevibulin": ("FOLR1", "clinical_activity"),
-    "Rina-S": ("FOLR1", "clinical_activity"),
-    "Anetumab ravtansine": ("MSLN", "clinical_activity"),
-    "TORL-1-23": ("CLDN6", "clinical_activity"),
-    "MRG003": ("EGFR", "clinical_activity"),
-    "Depatuxizumab mafodotin": ("EGFR", "discontinued"),
-    "Precemtabart tocentecan": ("CEACAM5", "late_stage"),
-    "ARR-217": ("CDH17", "clinical_activity"),
-    "AMT-676": ("CDH17", "clinical_activity"),
-    "Telisotuzumab adizutecan": ("MET", "clinical_activity"),
-    "Indusatumab vedotin": ("GUCY2C", "clinical_activity"),
-    "ARX517": ("FOLH1", "clinical_activity"),
-    "MLN2704": ("FOLH1", "discontinued"),
-    "Vandortuzumab vedotin": ("STEAP1", "clinical_activity"),
+    "Rovalpituzumab tesirine": ("DLL3", "discontinued",
+        "Workbook reports phase 3 failure."),
+    "ZL-1310": ("DLL3", "clinical_activity",
+        "Workbook reports early clinical activity."),
+    "ABBV-706": ("SEZ6", "clinical_activity",
+        "Workbook reports early SCLC activity."),
+    "Patritumab deruxtecan": ("ERBB3", "clinical_activity",
+        "Workbook reports activity in NSCLC and breast cancer."),
+    "Tusamitamab ravtansine": ("CEACAM5", "discontinued",
+        "Workbook reports a negative phase 3 trial."),
+    "Enapotamab vedotin": ("AXL", "discontinued",
+        "Workbook reports that development stopped."),
+    "Glembatumumab vedotin": ("GPNMB", "discontinued",
+        "Workbook says the program was discontinued."),
+    "SGN-CD228A": ("MELTF", "clinical_activity",
+        "Workbook lists an early-phase program."),
+    "BAY 79-4620": ("CA9", "discontinued",
+        "Workbook reports minimal phase 1 activity."),
+    "LOP628": ("KIT", "discontinued",
+        "Workbook reports a halt in phase 1."),
+    "Vorsetuzumab mafodotin": ("CD70", "discontinued",
+        "Workbook reports limited activity for CD70 ADCs."),
+    "SGN-CD70A": ("CD70", "discontinued",
+        "Workbook reports limited activity for CD70 ADCs."),
+    "AGS-16C3F": ("ENPP3", "discontinued",
+        "Workbook reports no superiority to axitinib in phase 2."),
+    "Zilovertamab vedotin": ("ROR1", "late_stage",
+        "Phase 3 waveLINE-010 (Merck)."),
+    "Ladiratuzumab vedotin": ("SLC39A6", "clinical_activity",
+        "Workbook reports activity in TNBC."),
+    "Disitamab vedotin": ("ERBB2", "clinical_activity",
+        "Workbook reports activity and approval in China."),
+    "PCA062": ("CDH3", "discontinued",
+        "Workbook lists phase 1 only."),
+    "Sofituzumab vedotin": ("MUC16", "discontinued",
+        "Workbook reports modest phase 1 activity only."),
+    "Raludotatug deruxtecan": ("CDH6", "late_stage",
+        "Phase 2/3 REJOICE-Ovarian01 (NCT06161025)."),
+    "Luveltamab tazevibulin": ("FOLR1", "clinical_activity",
+        "Workbook reports ovarian cancer activity."),
+    "Rina-S": ("FOLR1", "late_stage",
+        "Phase 3 RAINFOL-02 development."),
+    "Anetumab ravtansine": ("MSLN", "discontinued",
+        "Workbook reports inactivity or no benefit."),
+    "TORL-1-23": ("CLDN6", "clinical_activity",
+        "Workbook lists an early-phase program."),
+    "MRG003": ("EGFR", "clinical_activity",
+        "Workbook reports head and neck cancer activity."),
+    "Depatuxizumab mafodotin": ("EGFR", "discontinued",
+        "Workbook reports negative phase 3 INTELLANCE-1."),
+    "Precemtabart tocentecan": ("CEACAM5", "late_stage",
+        "Workbook lists the ongoing phase 3 PROCEADE-CRC-03 trial."),
+    "ARR-217": ("CDH17", "clinical_activity",
+        "Workbook reports phase 1 responses."),
+    "AMT-676": ("CDH17", "clinical_activity",
+        "Workbook reports phase 1 responses."),
+    "Telisotuzumab adizutecan": ("MET", "late_stage",
+        "Phase 2/3 AndroMETa-Lung-713 in NSCLC (NCT07155187)."),
+    "Indusatumab vedotin": ("GUCY2C", "discontinued",
+        "Workbook reports modest activity without later-stage evidence."),
+    "ARX517": ("FOLH1", "clinical_activity",
+        "Workbook reports early clinical activity."),
+    "MLN2704": ("FOLH1", "discontinued",
+        "Workbook says the program was stopped."),
+    "Vandortuzumab vedotin": ("STEAP1", "discontinued",
+        "Workbook reports modest PSA responses only."),
 }
 
 APPROVAL_CANCERS = {
@@ -298,14 +355,20 @@ APPROVAL_CANCERS = {
 
 
 def convert(path):
-    sheets = read_workbook(path)
+    workbook_bytes = path.read_bytes()
+    workbook_digest = hashlib.sha256(workbook_bytes).hexdigest()
+    if workbook_digest != WORKBOOK_SHA256:
+        raise ValueError(f"Workbook SHA-256 mismatch: {workbook_digest}")
+    sheets = read_workbook(BytesIO(workbook_bytes))
     unresolved = []
+    normalization_fragments = []
     mentions = defaultdict(list)
     adcs = []
     overrides = json.loads((DATA / "modality_overrides.v1.json").read_text(encoding="utf-8"))
     override_mentions = defaultdict(list)
     dmt_path = DATA.parents[1] / "dmt_adc_index.json"
-    dmt = json.loads(dmt_path.read_text(encoding="utf-8"))
+    dmt_bytes = dmt_path.read_bytes()
+    dmt = json.loads(dmt_bytes)
 
     def collect_override_mentions(cells, source):
         for override in overrides:
@@ -314,7 +377,12 @@ def convert(path):
                     override_mentions[override["name"]].append((source, cell))
 
     def markers(value, source, field):
-        parsed, unknown = parse_markers(value)
+        removed = []
+        parsed, unknown = parse_markers(value, removed)
+        normalization_fragments.extend(
+            dict(provenance=source, field=field, raw=raw, removed=fragment)
+            for raw, fragment in dict.fromkeys(removed)
+        )
         unresolved.extend(dict(provenance=source, field=field, raw=raw) for raw in unknown)
         return parsed
 
@@ -330,6 +398,12 @@ def convert(path):
             name=name, target_symbol=parsed[0]["symbol"], raw_target=target, modality="adc",
             status="approved" if row in APPROVAL_CANCERS else "late_stage",
             indications=notes(indication), notes=notes(note), provenance=[source],
+            tumor_agnostic_condition="HER2 IHC 3+ solid tumors" if row == 12 else None,
+            approval_mapping_note=(
+                "BPDCN has no cancer type in this workbook taxonomy. The Leukemia mapping "
+                "covers AML and B-ALL, so the BPDCN indication is not mapped to it."
+                if row == 20 else None
+            ),
             approval_cancers=APPROVAL_CANCERS.get(row, []), tumor_agnostic=row == 12,
         ))
 
@@ -399,11 +473,12 @@ def convert(path):
             provenance=source,
         ))
 
-    for name, (symbol, status) in PROGRAMS.items():
+    for name, (symbol, status, basis) in PROGRAMS.items():
         if name not in mentions:
             raise ValueError(f"No source row for {name}")
         adcs.append(dict(
-            name=name, target_symbol=symbol, raw_target="", modality="adc", status=status, indications=[],
+            name=name, target_symbol=symbol, raw_target="", modality="adc", status=status,
+            status_basis=basis, indications=[],
             notes=list(dict.fromkeys(value for _, value in mentions[name])),
             provenance=[source for source, _ in mentions[name]],
             approval_cancers=[], tumor_agnostic=False,
@@ -413,21 +488,24 @@ def convert(path):
         name, symbol = override["name"], override["target_symbol"]
         found = override_mentions[name]
         for row in dmt["genes"].get(symbol, []):
-            if name.casefold() in row["notes"].casefold():
+            if override.get("dmt_note", name).casefold() in row["notes"].casefold():
                 detail = " | ".join(filter(None, (row["tissue_type"], row["from"], row["notes"])))
                 found.append((dict(source="dmt", detail=detail), row["notes"]))
         record = dict(
             name=name, target_symbol=symbol, raw_target="", status=override["status"],
             modality=override["modality"], indications=[], approval_cancers=[], tumor_agnostic=False,
+            status_basis=override.get("status_basis"),
             notes=list(dict.fromkeys(value for _, value in found)),
             provenance=[*(source for source, _ in found), override["provenance"]],
         )
         (adcs if record["modality"] == "adc" else other_programs).append(record)
 
     return dict(
-        version=1, workbook=path.name, workbook_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        version=1, workbook=path.name, workbook_sha256=workbook_digest,
+        dmt_adc_index_sha256=hashlib.sha256(dmt_bytes).hexdigest(),
         cancer_types=list(cancer_types.values()), cross_cancer_classes=classes, adcs=adcs,
         other_programs=other_programs, unresolved_tokens=unresolved,
+        normalization_fragments=normalization_fragments,
     )
 
 

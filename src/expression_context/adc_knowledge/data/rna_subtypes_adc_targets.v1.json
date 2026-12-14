@@ -2,6 +2,7 @@
   "version": 1,
   "workbook": "rna_subtypes_adc_targets.xlsx",
   "workbook_sha256": "2d628490bac9af892ac8dd2d9695a07a7501696fe0dc3955ec666469b46e606d",
+  "dmt_adc_index_sha256": "25257033c7984921f3f481b59b132e0d918e0e5f60edc65f219af6284004e1df",
   "cancer_types": [
     {
       "id": "sarcoma",
@@ -1603,7 +1604,7 @@
               "kind": "gene"
             },
             {
-              "symbol": "NDUFA4L2",
+              "symbol": "COXFA4L2",
               "direction": "high",
               "raw": "NDUFA4L2",
               "kind": "gene"
@@ -1971,7 +1972,7 @@
               "kind": "gene"
             },
             {
-              "symbol": "LRMP",
+              "symbol": "IRAG2",
               "direction": "high",
               "raw": "LRMP",
               "kind": "gene"
@@ -4491,7 +4492,7 @@
               "kind": "gene"
             },
             {
-              "symbol": "CGB",
+              "symbol": "CGB3",
               "direction": "high",
               "raw": "CGB (choriocarcinoma)",
               "kind": "gene"
@@ -7687,6 +7688,8 @@
           "row": 6
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "leukemia"
       ],
@@ -7709,6 +7712,8 @@
           "row": 7
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "mature-b-cell"
       ],
@@ -7731,6 +7736,8 @@
           "row": 8
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "breast"
       ],
@@ -7753,6 +7760,8 @@
           "row": 9
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "leukemia"
       ],
@@ -7775,6 +7784,8 @@
           "row": 10
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "mature-b-cell"
       ],
@@ -7799,6 +7810,8 @@
           "row": 11
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "bladder"
       ],
@@ -7821,6 +7834,8 @@
           "row": 12
         }
       ],
+      "tumor_agnostic_condition": "HER2 IHC 3+ solid tumors",
+      "approval_mapping_note": null,
       "approval_cancers": [
         "breast",
         "nsclc",
@@ -7847,6 +7862,8 @@
           "row": 13
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "breast"
       ],
@@ -7869,6 +7886,8 @@
           "row": 14
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "mature-b-cell"
       ],
@@ -7891,6 +7910,8 @@
           "row": 15
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "cervical"
       ],
@@ -7913,6 +7934,8 @@
           "row": 16
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "ovarian"
       ],
@@ -7935,6 +7958,8 @@
           "row": 17
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "breast",
         "nsclc"
@@ -7958,6 +7983,8 @@
           "row": 18
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "nsclc"
       ],
@@ -7982,6 +8009,8 @@
           "row": 19
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [
         "mature-b-cell"
       ],
@@ -8004,6 +8033,8 @@
           "row": 20
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": "BPDCN has no cancer type in this workbook taxonomy. The Leukemia mapping covers AML and B-ALL, so the BPDCN indication is not mapped to it.",
       "approval_cancers": [],
       "tumor_agnostic": false
     },
@@ -8024,6 +8055,8 @@
           "row": 23
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [],
       "tumor_agnostic": false
     },
@@ -8044,6 +8077,8 @@
           "row": 24
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [],
       "tumor_agnostic": false
     },
@@ -8064,6 +8099,8 @@
           "row": 25
         }
       ],
+      "tumor_agnostic_condition": null,
+      "approval_mapping_note": null,
       "approval_cancers": [],
       "tumor_agnostic": false
     },
@@ -8073,6 +8110,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "discontinued",
+      "status_basis": "Workbook reports phase 3 failure.",
       "indications": [],
       "notes": [
         "DLL3: rovalpituzumab tesirine failed phase 3; ZL-1310 early activity. SEZ6: ABBV-706 early activity",
@@ -8099,6 +8137,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook reports early clinical activity.",
       "indications": [],
       "notes": [
         "DLL3: rovalpituzumab tesirine failed phase 3; ZL-1310 early activity. SEZ6: ABBV-706 early activity",
@@ -8125,6 +8164,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook reports early SCLC activity.",
       "indications": [],
       "notes": [
         "DLL3: rovalpituzumab tesirine failed phase 3; ZL-1310 early activity. SEZ6: ABBV-706 early activity",
@@ -8151,6 +8191,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook reports activity in NSCLC and breast cancer.",
       "indications": [],
       "notes": [
         "Patritumab deruxtecan (HER3): activity in EGFR-mutant NSCLC; ifinatamab deruxtecan (B7-H3): activity in squamous NSCLC; tusamitamab ravtansine (CEACAM5): phase 3 negative; sacituzumab govitecan: phase 3 EVOKE-01 no OS gain",
@@ -8183,6 +8224,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "discontinued",
+      "status_basis": "Workbook reports a negative phase 3 trial.",
       "indications": [],
       "notes": [
         "Patritumab deruxtecan (HER3): activity in EGFR-mutant NSCLC; ifinatamab deruxtecan (B7-H3): activity in squamous NSCLC; tusamitamab ravtansine (CEACAM5): phase 3 negative; sacituzumab govitecan: phase 3 EVOKE-01 no OS gain"
@@ -8203,6 +8245,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "discontinued",
+      "status_basis": "Workbook reports that development stopped.",
       "indications": [],
       "notes": [
         "Enapotamab vedotin (AXL): limited activity; development stopped"
@@ -8223,6 +8266,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "discontinued",
+      "status_basis": "Workbook says the program was discontinued.",
       "indications": [],
       "notes": [
         "Glembatumumab vedotin (GPNMB): modest phase 2 activity, discontinued; SGN-CD228A (MELTF): early phase"
@@ -8243,6 +8287,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook lists an early-phase program.",
       "indications": [],
       "notes": [
         "Glembatumumab vedotin (GPNMB): modest phase 2 activity, discontinued; SGN-CD228A (MELTF): early phase"
@@ -8262,7 +8307,8 @@
       "target_symbol": "CA9",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "discontinued",
+      "status_basis": "Workbook reports minimal phase 1 activity.",
       "indications": [],
       "notes": [
         "CA IX ADC (BAY 79-4620): minimal activity, phase 1"
@@ -8283,6 +8329,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "discontinued",
+      "status_basis": "Workbook reports a halt in phase 1.",
       "indications": [],
       "notes": [
         "LOP628 (KIT ADC): halted in phase 1"
@@ -8302,7 +8349,8 @@
       "target_symbol": "CD70",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "discontinued",
+      "status_basis": "Workbook reports limited activity for CD70 ADCs.",
       "indications": [],
       "notes": [
         "CD70 ADCs (vorsetuzumab mafodotin, SGN-CD70A): limited activity; AGS-16C3F (ENPP3): not superior to axitinib in phase 2"
@@ -8322,7 +8370,8 @@
       "target_symbol": "CD70",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "discontinued",
+      "status_basis": "Workbook reports limited activity for CD70 ADCs.",
       "indications": [],
       "notes": [
         "CD70 ADCs (vorsetuzumab mafodotin, SGN-CD70A): limited activity; AGS-16C3F (ENPP3): not superior to axitinib in phase 2"
@@ -8342,7 +8391,8 @@
       "target_symbol": "ENPP3",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "discontinued",
+      "status_basis": "Workbook reports no superiority to axitinib in phase 2.",
       "indications": [],
       "notes": [
         "CD70 ADCs (vorsetuzumab mafodotin, SGN-CD70A): limited activity; AGS-16C3F (ENPP3): not superior to axitinib in phase 2"
@@ -8362,7 +8412,8 @@
       "target_symbol": "ROR1",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "late_stage",
+      "status_basis": "Phase 3 waveLINE-010 (Merck).",
       "indications": [],
       "notes": [
         "Zilovertamab vedotin (ROR1): activity in DLBCL and MCL; inotuzumab ozogamicin (CD22): NHL activity, approved only in B-ALL"
@@ -8383,6 +8434,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook reports activity in TNBC.",
       "indications": [],
       "notes": [
         "Ladiratuzumab vedotin (LIV-1): activity in TNBC; not approved"
@@ -8403,6 +8455,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook reports activity and approval in China.",
       "indications": [],
       "notes": [
         "Disitamab vedotin: approved in China",
@@ -8440,7 +8493,8 @@
       "target_symbol": "CDH3",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "discontinued",
+      "status_basis": "Workbook lists phase 1 only.",
       "indications": [],
       "notes": [
         "P-cadherin (CDH3) ADC PCA062: phase 1 only; no EGFR ADC activity in breast"
@@ -8460,7 +8514,8 @@
       "target_symbol": "MUC16",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "discontinued",
+      "status_basis": "Workbook reports modest phase 1 activity only.",
       "indications": [],
       "notes": [
         "Sofituzumab vedotin (MUC16): modest phase 1 activity; MUC1 ADCs early phase"
@@ -8480,7 +8535,8 @@
       "target_symbol": "CDH6",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "late_stage",
+      "status_basis": "Phase 2/3 REJOICE-Ovarian01 (NCT06161025).",
       "indications": [],
       "notes": [
         "Raludotatug deruxtecan (CDH6): activity; luveltamab tazevibulin and Rina-S (FR-alpha): activity; anetumab ravtansine (MSLN): no benefit"
@@ -8501,6 +8557,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook reports ovarian cancer activity.",
       "indications": [],
       "notes": [
         "Raludotatug deruxtecan (CDH6): activity; luveltamab tazevibulin and Rina-S (FR-alpha): activity; anetumab ravtansine (MSLN): no benefit"
@@ -8520,7 +8577,8 @@
       "target_symbol": "FOLR1",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "late_stage",
+      "status_basis": "Phase 3 RAINFOL-02 development.",
       "indications": [],
       "notes": [
         "Raludotatug deruxtecan (CDH6): activity; luveltamab tazevibulin and Rina-S (FR-alpha): activity; anetumab ravtansine (MSLN): no benefit"
@@ -8540,7 +8598,8 @@
       "target_symbol": "MSLN",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "discontinued",
+      "status_basis": "Workbook reports inactivity or no benefit.",
       "indications": [],
       "notes": [
         "Raludotatug deruxtecan (CDH6): activity; luveltamab tazevibulin and Rina-S (FR-alpha): activity; anetumab ravtansine (MSLN): no benefit",
@@ -8567,6 +8626,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook lists an early-phase program.",
       "indications": [],
       "notes": [
         "Brentuximab vedotin: isolated responses in CD30+ nonseminoma (phase 2); CLDN6 ADC TORL-1-23: early phase"
@@ -8587,6 +8647,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook reports head and neck cancer activity.",
       "indications": [],
       "notes": [
         "EGFR ADC MRG003: activity in nasopharyngeal and head and neck SCC (China)",
@@ -8613,6 +8674,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "discontinued",
+      "status_basis": "Workbook reports negative phase 3 INTELLANCE-1.",
       "indications": [],
       "notes": [
         "Depatuxizumab mafodotin (EGFR): phase 2 signal; phase 3 INTELLANCE-1 negative"
@@ -8633,6 +8695,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "late_stage",
+      "status_basis": "Workbook lists the ongoing phase 3 PROCEADE-CRC-03 trial.",
       "indications": [],
       "notes": [
         "Precemtabart tocentecan (M9140, CEACAM5): activity, phase 3 PROCEADE-CRC-03 ongoing; CDH17: ARR-217 ORR 45%, AMT-676 ORR 20% (phase 1); trastuzumab deruxtecan: activity in HER2+ CRC (DESTINY-CRC02)",
@@ -8659,6 +8722,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook reports phase 1 responses.",
       "indications": [],
       "notes": [
         "Precemtabart tocentecan (M9140, CEACAM5): activity, phase 3 PROCEADE-CRC-03 ongoing; CDH17: ARR-217 ORR 45%, AMT-676 ORR 20% (phase 1); trastuzumab deruxtecan: activity in HER2+ CRC (DESTINY-CRC02)",
@@ -8685,6 +8749,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook reports phase 1 responses.",
       "indications": [],
       "notes": [
         "Precemtabart tocentecan (M9140, CEACAM5): activity, phase 3 PROCEADE-CRC-03 ongoing; CDH17: ARR-217 ORR 45%, AMT-676 ORR 20% (phase 1); trastuzumab deruxtecan: activity in HER2+ CRC (DESTINY-CRC02)",
@@ -8710,7 +8775,8 @@
       "target_symbol": "MET",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "late_stage",
+      "status_basis": "Phase 2/3 AndroMETa-Lung-713 in NSCLC (NCT07155187).",
       "indications": [],
       "notes": [
         "Telisotuzumab adizutecan (MET): ORR 37.5% in c-Met-high mCRC (phase 1), randomized trial ongoing; indusatumab vedotin (GUCY2C): modest"
@@ -8730,7 +8796,8 @@
       "target_symbol": "GUCY2C",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "discontinued",
+      "status_basis": "Workbook reports modest activity without later-stage evidence.",
       "indications": [],
       "notes": [
         "Telisotuzumab adizutecan (MET): ORR 37.5% in c-Met-high mCRC (phase 1), randomized trial ongoing; indusatumab vedotin (GUCY2C): modest"
@@ -8751,6 +8818,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "clinical_activity",
+      "status_basis": "Workbook reports early clinical activity.",
       "indications": [],
       "notes": [
         "PSMA ADCs: ARX517 early activity; MLN2704 stopped"
@@ -8771,6 +8839,7 @@
       "raw_target": "",
       "modality": "adc",
       "status": "discontinued",
+      "status_basis": "Workbook says the program was stopped.",
       "indications": [],
       "notes": [
         "PSMA ADCs: ARX517 early activity; MLN2704 stopped"
@@ -8790,7 +8859,8 @@
       "target_symbol": "STEAP1",
       "raw_target": "",
       "modality": "adc",
-      "status": "clinical_activity",
+      "status": "discontinued",
+      "status_basis": "Workbook reports modest PSA responses only.",
       "indications": [],
       "notes": [
         "Vandortuzumab vedotin (STEAP1): modest PSA responses"
@@ -8806,14 +8876,15 @@
       "tumor_agnostic": false
     },
     {
-      "name": "ADC used in NMIBC",
+      "name": "Sigvotatug vedotin",
       "target_symbol": "ITGB6",
       "raw_target": "",
-      "status": "unknown",
+      "status": "late_stage",
       "modality": "adc",
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": "Phase 3 SigVie-002 in NSCLC. The DMT note provides bladder context without identifying a trial or NMIBC indication.",
       "notes": [
         "ADC used in NMIBC"
       ],
@@ -8824,7 +8895,7 @@
         },
         {
           "source": "curated_override",
-          "detail": "DMT notes explicitly identify an ADC but supply no drug name or grading evidence"
+          "detail": "ITGB6 mapping from cross-review; phase 3 confirmed by Pfizer SigVie-002 (NCT06012435)."
         }
       ]
     }
@@ -8834,11 +8905,12 @@
       "name": "Zolbetuximab",
       "target_symbol": "CLDN18",
       "raw_target": "",
-      "status": "unknown",
+      "status": "approved",
       "modality": "antibody",
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": "FDA original approval 2024-10-18. https://www.fda.gov/drugs/drug-approvals-and-databases/drug-trials-snapshots-vyloy",
       "notes": [
         "— (zolbetuximab targets CLDN18.2 but is an antibody, not an ADC)"
       ],
@@ -8863,6 +8935,7 @@
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": null,
       "notes": [
         "— (tarlatamab targets DLL3 but is a T-cell engager, not an ADC)",
         "DLL3 ADCs: early phase (tarlatamab, a T-cell engager, has activity)",
@@ -8894,11 +8967,12 @@
       "name": "Tebentafusp",
       "target_symbol": "PMEL",
       "raw_target": "",
-      "status": "unknown",
+      "status": "approved",
       "modality": "bispecific_t_cell_engager",
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": "FDA original approval 2022-01-25. https://www.fda.gov/drugs/novel-drug-approvals-fda/new-drug-therapy-approvals-2022",
       "notes": [
         "— (tebentafusp targets gp100/PMEL but is a T-cell engager, not an ADC)"
       ],
@@ -8923,6 +8997,7 @@
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": null,
       "notes": [
         "— (anti-GD2 dinutuximab and naxitamab are approved but are antibodies, not ADCs)"
       ],
@@ -8947,6 +9022,7 @@
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": null,
       "notes": [
         "— (anti-GD2 dinutuximab and naxitamab are approved but are antibodies, not ADCs)"
       ],
@@ -8971,6 +9047,7 @@
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": null,
       "notes": [
         "Trastuzumab deruxtecan: activity in HER2+ biliary cancer (HERB; DESTINY-PanTumor02). Zanidatamab (approved, HER2+ BTC) is a bispecific antibody, not an ADC"
       ],
@@ -8990,11 +9067,12 @@
       "name": "Lu-177 vipivotide tetraxetan",
       "target_symbol": "FOLH1",
       "raw_target": "",
-      "status": "unknown",
+      "status": "approved",
       "modality": "radioligand",
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": "FDA original approval 2022-03-23. https://www.fda.gov/drugs/novel-drug-approvals-fda/new-drug-therapy-approvals-2022",
       "notes": [
         "— (Lu-177 vipivotide tetraxetan targets PSMA but is a radioligand, not an ADC)"
       ],
@@ -9019,6 +9097,7 @@
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": null,
       "notes": [],
       "provenance": [
         {
@@ -9036,6 +9115,7 @@
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": null,
       "notes": [],
       "provenance": [
         {
@@ -9053,6 +9133,7 @@
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": null,
       "notes": [],
       "provenance": [
         {
@@ -9070,6 +9151,7 @@
       "indications": [],
       "approval_cancers": [],
       "tumor_agnostic": false,
+      "status_basis": null,
       "notes": [
         "ERBB3/EGFR bi-specific in development"
       ],
@@ -9382,6 +9464,1148 @@
       },
       "field": "markers",
       "raw": "immune genes"
+    }
+  ],
+  "normalization_fragments": [
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 7
+      },
+      "field": "target_symbol",
+      "raw": "TNFRSF8 (CD30)",
+      "removed": "(CD30)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 13
+      },
+      "field": "target_symbol",
+      "raw": "TACSTD2 (TROP2)",
+      "removed": "(TROP2)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 15
+      },
+      "field": "target_symbol",
+      "raw": "F3 (tissue factor)",
+      "removed": "(tissue factor)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 16
+      },
+      "field": "target_symbol",
+      "raw": "FOLR1 (FR-alpha)",
+      "removed": "(FR-alpha)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 17
+      },
+      "field": "target_symbol",
+      "raw": "TACSTD2 (TROP2)",
+      "removed": "(TROP2)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 18
+      },
+      "field": "target_symbol",
+      "raw": "MET (c-Met)",
+      "removed": "(c-Met)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 19
+      },
+      "field": "target_symbol",
+      "raw": "TNFRSF17 (BCMA)",
+      "removed": "(BCMA)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 20
+      },
+      "field": "target_symbol",
+      "raw": "IL3RA (CD123)",
+      "removed": "(CD123)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 23
+      },
+      "field": "target_symbol",
+      "raw": "CD276 (B7-H3)",
+      "removed": "(B7-H3)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 24
+      },
+      "field": "target_symbol",
+      "raw": "CLDN18 (CLDN18.2)",
+      "removed": "(CLDN18.2)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "FDA-approved ADCs",
+        "row": 25
+      },
+      "field": "target_symbol",
+      "raw": "CLDN18 (CLDN18.2)",
+      "removed": "(CLDN18.2)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 3
+      },
+      "field": "markers",
+      "raw": "fibroblast/ECM genes (COL1A1, COL3A1, FAP)",
+      "removed": "(COL1A1, COL3A1, FAP)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 6
+      },
+      "field": "adc_targets",
+      "raw": "CD19 (on infiltrating B cells, not tumor cells)",
+      "removed": "(on infiltrating B cells, not tumor cells)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 7
+      },
+      "field": "markers",
+      "raw": "e.g. AURKA",
+      "removed": "e.g."
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 10
+      },
+      "field": "markers",
+      "raw": "CD276 (B7-H3)",
+      "removed": "(B7-H3)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 15
+      },
+      "field": "markers",
+      "raw": "CD276 (B7-H3)",
+      "removed": "(B7-H3)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 15
+      },
+      "field": "markers",
+      "raw": "TACSTD2 (TROP2)",
+      "removed": "(TROP2)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 16
+      },
+      "field": "markers",
+      "raw": "EGFR-mutant enriched",
+      "removed": "-mutant enriched"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 17
+      },
+      "field": "markers",
+      "raw": "NF1 + TP53 co-mutation",
+      "removed": "co-mutation"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 18
+      },
+      "field": "markers",
+      "raw": "KRAS + STK11 mutation",
+      "removed": "mutation"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 19
+      },
+      "field": "markers",
+      "raw": "KEAP1/NRF2 targets AKR1C1",
+      "removed": "KEAP1/NRF2 targets"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 21
+      },
+      "field": "markers",
+      "raw": "Immune-response genes: HLA-DRA",
+      "removed": "Immune-response genes:"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 22
+      },
+      "field": "markers",
+      "raw": "Proliferation genes MKI67",
+      "removed": "Proliferation genes"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 27
+      },
+      "field": "markers",
+      "raw": "MELTF (CD228)",
+      "removed": "(CD228)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 28
+      },
+      "field": "markers",
+      "raw": "PECAM1 (angiogenesis, hypoxia, metabolism)",
+      "removed": "(angiogenesis, hypoxia, metabolism)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 29
+      },
+      "field": "markers",
+      "raw": "MKI67 (EMT, cell cycle, Wnt targets)",
+      "removed": "(EMT, cell cycle, Wnt targets)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 30
+      },
+      "field": "markers",
+      "raw": "angiogenic (VEGFA, KDR, CD34)",
+      "removed": "(VEGFA, KDR, CD34)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 30
+      },
+      "field": "markers",
+      "raw": "T-effector/proliferative (CD8A, GZMB, MKI67)",
+      "removed": "(CD8A, GZMB, MKI67)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 31
+      },
+      "field": "markers",
+      "raw": "MET (gain/mutation)",
+      "removed": "(gain/mutation)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 32
+      },
+      "field": "markers",
+      "raw": "NRF2-ARE targets NQO1",
+      "removed": "NRF2-ARE targets"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 32
+      },
+      "field": "markers",
+      "raw": "CDKN2A silencing",
+      "removed": "silencing"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 32
+      },
+      "field": "markers",
+      "raw": "FH loss",
+      "removed": "loss"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 33
+      },
+      "field": "markers",
+      "raw": "ATP6V0D2 (intercalated-cell genes)",
+      "removed": "(intercalated-cell genes)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 35
+      },
+      "field": "markers",
+      "raw": "MME (CD10)",
+      "removed": "(CD10)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 36
+      },
+      "field": "markers",
+      "raw": "CD79B (BCR-pathway mutations)",
+      "removed": "(BCR-pathway mutations)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 37
+      },
+      "field": "markers",
+      "raw": "TNFRSF8 (CD30)",
+      "removed": "(CD30)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 38
+      },
+      "field": "markers",
+      "raw": "U-CLL (unmutated IGHV, poorer outcome): ZAP70",
+      "removed": "(unmutated IGHV, poorer outcome): ZAP70"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 38
+      },
+      "field": "markers",
+      "raw": "LPL high",
+      "removed": "high"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 39
+      },
+      "field": "markers",
+      "raw": "CCND3 (CD-1/2)",
+      "removed": "(CD-1/2)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 39
+      },
+      "field": "markers",
+      "raw": "ITGB7 (MF)",
+      "removed": "(MF)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 39
+      },
+      "field": "markers",
+      "raw": "FGFR3 (MS)",
+      "removed": "(MS)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 40
+      },
+      "field": "markers",
+      "raw": "Hyperdiploid (HY)",
+      "removed": "(HY)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 40
+      },
+      "field": "markers",
+      "raw": "proliferation MKI67",
+      "removed": "proliferation"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 40
+      },
+      "field": "markers",
+      "raw": "TOP2A (PR, poor outcome)",
+      "removed": "(PR, poor outcome)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 40
+      },
+      "field": "markers",
+      "raw": "low-bone-disease (LB)",
+      "removed": "(LB)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 41
+      },
+      "field": "markers",
+      "raw": "ROR1 (B-cell lymphomas)",
+      "removed": "(B-cell lymphomas)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 41
+      },
+      "field": "markers",
+      "raw": "TNFRSF17 (BCMA; myeloma)",
+      "removed": "(BCMA; myeloma)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 42
+      },
+      "field": "adc_targets",
+      "raw": "CD19 (aberrant)",
+      "removed": "(aberrant)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 46
+      },
+      "field": "markers",
+      "raw": "ADGRG1 (GPR56)",
+      "removed": "(GPR56)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 47
+      },
+      "field": "markers",
+      "raw": "IL3RA (CD123)",
+      "removed": "(CD123)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 49
+      },
+      "field": "markers",
+      "raw": "ABL1/ABL2/PDGFRB fusions",
+      "removed": "fusions"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 49
+      },
+      "field": "markers",
+      "raw": "IKZF1 deletion",
+      "removed": "deletion"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 50
+      },
+      "field": "markers",
+      "raw": "CSPG4 (NG2)",
+      "removed": "(NG2)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 52
+      },
+      "field": "markers",
+      "raw": "SLC39A6 (LIV-1)",
+      "removed": "(LIV-1)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 56
+      },
+      "field": "markers",
+      "raw": "TACSTD2 (TROP2)",
+      "removed": "(TROP2)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 56
+      },
+      "field": "markers",
+      "raw": "ERBB3 (HER3)",
+      "removed": "(HER3)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 59
+      },
+      "field": "markers",
+      "raw": "Glandular genes (e.g. KRT7)",
+      "removed": "(e.g. KRT7)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 59
+      },
+      "field": "markers",
+      "raw": "PTEN mutations",
+      "removed": "mutations"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 60
+      },
+      "field": "markers",
+      "raw": "F3 (tissue factor)",
+      "removed": "(tissue factor)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 61
+      },
+      "field": "markers",
+      "raw": "JAK2 (amplified)",
+      "removed": "(amplified)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 61
+      },
+      "field": "markers",
+      "raw": "PIK3CA mutation",
+      "removed": "mutation"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 61
+      },
+      "field": "markers",
+      "raw": "CDKN2A silencing",
+      "removed": "silencing"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 62
+      },
+      "field": "markers",
+      "raw": "MLH1 silencing",
+      "removed": "silencing"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 63
+      },
+      "field": "markers",
+      "raw": "CLDN18::ARHGAP fusions",
+      "removed": "fusions"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 63
+      },
+      "field": "markers",
+      "raw": "EMT genes VIM",
+      "removed": "EMT genes"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 64
+      },
+      "field": "markers",
+      "raw": "VEGFA amplification",
+      "removed": "amplification"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 64
+      },
+      "field": "markers",
+      "raw": "TP53 mutation",
+      "removed": "mutation"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 69
+      },
+      "field": "markers",
+      "raw": "COL11A1 (TGF-beta pathway)",
+      "removed": "(TGF-beta pathway)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 71
+      },
+      "field": "markers",
+      "raw": "TGF-beta target genes (e.g. SERPINE1, COL1A1)",
+      "removed": "(e.g. SERPINE1, COL1A1)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 72
+      },
+      "field": "markers",
+      "raw": "MKI67 (AKT activation)",
+      "removed": "(AKT activation)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 75
+      },
+      "field": "markers",
+      "raw": "KRAS/BRAF mutation",
+      "removed": "mutation"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 75
+      },
+      "field": "markers",
+      "raw": "MET and ERBB2 signaling",
+      "removed": "signaling"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 76
+      },
+      "field": "markers",
+      "raw": "ERBB2 amplification",
+      "removed": "amplification"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 76
+      },
+      "field": "markers",
+      "raw": "TP53 mutation",
+      "removed": "mutation"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 77
+      },
+      "field": "markers",
+      "raw": "FGFR2 fusions",
+      "removed": "fusions"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 77
+      },
+      "field": "markers",
+      "raw": "IDH1/2 and BAP1 mutations",
+      "removed": "mutations"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 77
+      },
+      "field": "markers",
+      "raw": "PD-1/PD-L2 high (cluster 4)",
+      "removed": "high"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 77
+      },
+      "field": "markers",
+      "raw": "PD-1/PD-L2 high (cluster 4)",
+      "removed": "(cluster 4)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 79
+      },
+      "field": "markers",
+      "raw": "TNFRSF8 (CD30)",
+      "removed": "(CD30)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 81
+      },
+      "field": "markers",
+      "raw": "CGB (choriocarcinoma)",
+      "removed": "(choriocarcinoma)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 81
+      },
+      "field": "markers",
+      "raw": "lineage differentiation genes and miR-375 (teratoma)",
+      "removed": "(teratoma)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 83
+      },
+      "field": "markers",
+      "raw": "immune infiltration genes (CD8A)",
+      "removed": "(CD8A)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 84
+      },
+      "field": "markers",
+      "raw": "CDKN2A (p16 high)",
+      "removed": "(p16 high)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 85
+      },
+      "field": "markers",
+      "raw": "NRF2/KEAP1 targets AKR1C1",
+      "removed": "NRF2/KEAP1 targets"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 86
+      },
+      "field": "markers",
+      "raw": "F3 (tissue factor)",
+      "removed": "(tissue factor)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 89
+      },
+      "field": "markers",
+      "raw": "Activated: FAP",
+      "removed": "Activated:"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 89
+      },
+      "field": "markers",
+      "raw": "normal: ACTA2",
+      "removed": "normal:"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 93
+      },
+      "field": "markers",
+      "raw": "NF1 loss",
+      "removed": "loss"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 94
+      },
+      "field": "markers",
+      "raw": "TP53 (astrocytoma)",
+      "removed": "(astrocytoma)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 94
+      },
+      "field": "markers",
+      "raw": "FUBP1 (oligodendroglioma)",
+      "removed": "(oligodendroglioma)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 95
+      },
+      "field": "markers",
+      "raw": "CD276 (B7-H3)",
+      "removed": "(B7-H3)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 96
+      },
+      "field": "markers",
+      "raw": "MLH1 silencing",
+      "removed": "silencing"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 96
+      },
+      "field": "markers",
+      "raw": "BRAF V600E",
+      "removed": "V600E"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 97
+      },
+      "field": "markers",
+      "raw": "enriched for ERBB2 amplification (CIN)",
+      "removed": "enriched for"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 97
+      },
+      "field": "markers",
+      "raw": "enriched for ERBB2 amplification (CIN)",
+      "removed": "(CIN)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 97
+      },
+      "field": "markers",
+      "raw": "enriched for ERBB2 amplification (CIN)",
+      "removed": "amplification"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 98
+      },
+      "field": "markers",
+      "raw": "KRAS mutation",
+      "removed": "mutation"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 98
+      },
+      "field": "markers",
+      "raw": "epithelial CEACAM5",
+      "removed": "epithelial"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 101
+      },
+      "field": "markers",
+      "raw": "AR targets KLK3",
+      "removed": "AR targets"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 101
+      },
+      "field": "markers",
+      "raw": "FOLH1 (PSMA)",
+      "removed": "(PSMA)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 102
+      },
+      "field": "markers",
+      "raw": "AR targets plus proliferation MKI67",
+      "removed": "AR targets plus proliferation"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 105
+      },
+      "field": "markers",
+      "raw": "CD276 (B7-H3)",
+      "removed": "(B7-H3)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 106
+      },
+      "field": "markers",
+      "raw": "FGFR3 (mutated)",
+      "removed": "(mutated)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 106
+      },
+      "field": "markers",
+      "raw": "NECTIN4 luminal-enriched (not a classifier gene)",
+      "removed": "luminal-enriched (not a classifier gene)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 108
+      },
+      "field": "markers",
+      "raw": "ERBB2 amplification",
+      "removed": "amplification"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 109
+      },
+      "field": "markers",
+      "raw": "CNN1 (smooth muscle)",
+      "removed": "(smooth muscle)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 109
+      },
+      "field": "markers",
+      "raw": "POSTN (fibroblast)",
+      "removed": "(fibroblast)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 111
+      },
+      "field": "markers",
+      "raw": "TP53 and RB1 loss",
+      "removed": "loss"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 114
+      },
+      "field": "markers",
+      "raw": "MLH1 silencing",
+      "removed": "silencing"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 116
+      },
+      "field": "markers",
+      "raw": "ERBB2 amplification",
+      "removed": "amplification"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Subtypes x ADCs",
+        "row": 117
+      },
+      "field": "markers",
+      "raw": "VTCN1 (B7-H4)",
+      "removed": "(B7-H4)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Cross-cancer subtypes",
+        "row": 8
+      },
+      "field": "defining_genes",
+      "raw": "MS4A1/CXCL13 where B cells or TLS",
+      "removed": "where B cells or TLS"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Cross-cancer subtypes",
+        "row": 9
+      },
+      "field": "defining_genes",
+      "raw": "GPC3 (HCC)",
+      "removed": "(HCC)"
+    },
+    {
+      "provenance": {
+        "source": "workbook",
+        "sheet": "Cross-cancer subtypes",
+        "row": 9
+      },
+      "field": "defining_genes",
+      "raw": "CD34 (AML)",
+      "removed": "(AML)"
     }
   ]
 }

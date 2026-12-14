@@ -5,9 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from scripts.convert_rna_adc_knowledge import DATA, OUTPUT, WORKBOOK, parse_markers
+from scripts.convert_rna_adc_knowledge import (
+    DATA, OUTPUT, PROGRAMS, WORKBOOK, convert, hgnc_symbols, parse_markers,
+)
 from src.expression_context.adc_knowledge import (
     Actionability,
+    _tier,
     adc_targets,
     get_cancer_type,
     lineage_panel,
@@ -53,7 +56,7 @@ def test_snapshot_and_lookup():
     assert len(kb.cancer_types) == 21
     assert len(kb.cross_cancer_classes) == 10
     assert sum(adc.status == "approved" for adc in kb.adcs) == 15
-    assert sum(adc.status == "late_stage" for adc in kb.adcs) == 4  # Includes a row in CRC.
+    assert sum(adc.status == "late_stage" for adc in kb.adcs) == 9
     assert kb.unresolved_tokens
     assert {item.provenance.sheet for item in kb.unresolved_tokens} == {"Subtypes x ADCs"}
     assert get_cancer_type("Bladder") is get_cancer_type("BLCA")
@@ -106,6 +109,9 @@ def test_esophagogastric_fixed_target_fallback():
     assert set(targets) == {"CLDN18", "ERBB2", "MET", "EGFR"}
     assert targets["CLDN18"].tier == Actionability.LATE_STAGE
     assert targets["ERBB2"].tier == Actionability.APPROVED_THIS_CANCER
+    assert targets["ERBB2"].approval_conditions == ("HER2 IHC 3+ solid tumors",)
+    assert next(adc for adc in targets["ERBB2"].adcs if adc.tumor_agnostic
+                ).tumor_agnostic_condition == "HER2 IHC 3+ solid tumors"
     for cancer in ("EG", "Hepatobiliary", "Germ cell", "Soft tissue sarcoma"):
         assert not get_cancer_type(cancer).pan_rows
 
@@ -158,7 +164,11 @@ def test_non_adc_programs_do_not_contribute_actionability():
         for program in union["KIT"].other_modalities
     )
     assert union["KIT"].tier == Actionability.DISCONTINUED_PRECLINICAL
-    assert union["ITGB6"].adcs[0].modality == "adc"
+    sigvotatug, = union["ITGB6"].adcs
+    assert (sigvotatug.name, sigvotatug.modality, union["ITGB6"].tier) == (
+        "Sigvotatug vedotin", "adc", Actionability.LATE_STAGE,
+    )
+    assert any(p.source == "dmt" for p in sigvotatug.provenance)
 
 
 def test_workbook_non_adc_modalities():
@@ -176,3 +186,53 @@ def test_workbook_non_adc_modalities():
         if any(p.source == "workbook" for p in program.provenance)
     }
     assert expected.items() <= actual.items()
+
+
+def test_tier_precedence_and_unknown():
+    cancer = get_cancer_type("BLCA")
+    met_programs = tuple(adc for adc in load_knowledge().adcs if adc.target_symbol == "MET")
+    assert {adc.status for adc in met_programs} == {"approved", "late_stage"}
+    approved = next(adc for adc in met_programs if adc.status == "approved")
+    assert _tier(cancer, met_programs) == Actionability.APPROVED_OTHER
+    assert _tier(cancer, tuple(reversed(met_programs))) == Actionability.APPROVED_OTHER
+    assert _tier(cancer, (approved.model_copy(update={"status": "unknown"}),)) == Actionability.NO_ADC
+
+
+def test_curated_adc_statuses():
+    kb = load_knowledge()
+    programs = {adc.name: adc for adc in kb.adcs}
+    assert all(programs[name].status_basis for name in PROGRAMS)
+    panel = adc_targets("RCC")
+    ca9 = next(target for target in panel.subtype_targets if target.symbol == "CA9")
+    assert ca9.tier == Actionability.DISCONTINUED_PRECLINICAL
+    pivekimab = programs["Pivekimab sunirine"]
+    assert pivekimab.status == "approved" and not pivekimab.approval_cancers
+    assert "BPDCN" in (pivekimab.approval_mapping_note or "")
+    assert {p.name for p in kb.other_programs if p.status == "approved"} >= {
+        "Zolbetuximab", "Tebentafusp", "Lu-177 vipivotide tetraxetan",
+    }
+
+
+def test_hgnc_allow_list_and_normalization_report():
+    kb = load_knowledge()
+    markers = [
+        marker
+        for cancer in kb.cancer_types for row in (*cancer.subtypes, *cancer.pan_rows)
+        for marker in row.markers
+    ]
+    markers.extend(marker for group in kb.cross_cancer_classes for marker in group.defining_genes)
+    assert {m.symbol for m in markers if m.kind == "gene"} <= hgnc_symbols()
+    assert parse_markers("MSI, TLS") == ([], ["MSI", "TLS"])
+    assert "where B cells or TLS" in {entry.removed for entry in kb.normalization_fragments}
+    assert any(entry.removed.casefold() == "immune-response genes:"
+               for entry in kb.normalization_fragments)
+
+
+def test_provenance_and_workbook_checksum_rejection(tmp_path):
+    snapshot = load_knowledge()
+    dmt = ROOT / "src/expression_context/dmt_adc_index.json"
+    assert snapshot.dmt_adc_index_sha256 == hashlib.sha256(dmt.read_bytes()).hexdigest()
+    corrupted = tmp_path / WORKBOOK
+    corrupted.write_bytes((DATA / WORKBOOK).read_bytes() + b"invalid")
+    with pytest.raises(ValueError, match="Workbook SHA-256 mismatch"):
+        convert(corrupted)
