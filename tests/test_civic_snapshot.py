@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import build_civic_snapshot as builder_module
 from scripts.build_civic_snapshot import (
     CompletenessValidationError,
     DigestMismatchError,
@@ -231,6 +232,88 @@ def test_final_index_completeness_fails_when_fusion_assertion_dropped(tmp_path: 
     assert not output_db.exists()
 
 
+def test_final_index_completeness_fails_when_fusion_mp_dropped_before_population(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Build fails if an eligible fusion MP (MP4566 / AID87) is dropped during admission."""
+    orig_admit = builder_module._admit_simple_molecular_profiles
+
+    def drop_mp4566_during_admission(**kwargs):
+        filtered_mps = [
+            row for row in kwargs["raw_mps"] if int(row["molecular_profile_id"]) != 4566
+        ]
+        return orig_admit(**{**kwargs, "raw_mps": filtered_mps})
+
+    monkeypatch.setattr(
+        builder_module,
+        "_admit_simple_molecular_profiles",
+        drop_mp4566_during_admission,
+    )
+
+    output_db = tmp_path / "dropped_pre_populate.sqlite"
+    with pytest.raises(CompletenessValidationError) as exc_info:
+        build_snapshot(
+            pinned_manifest_path=FIXTURE_MANIFEST,
+            source_dir=FIXTURE_DIR,
+            output_db=output_db,
+        )
+    msg = str(exc_info.value)
+    assert "4566" in msg
+    assert "87" in msg
+    assert not output_db.exists()
+
+
+def test_civic_urls_stored_verbatim_without_stripping(tmp_path: Path):
+    """evidence_civic_url and assertion_civic_url round-trip byte-for-byte including whitespace."""
+    src_copy = tmp_path / "sources"
+    shutil.copytree(FIXTURE_DIR, src_copy)
+
+    raw_eid_url = "  https://civicdb.org/links/evidence_items/262  "
+    raw_aid_url = " https://civicdb.org/links/assertions/87  "
+
+    eids_path = src_copy / "AcceptedClinicalEvidenceSummaries.tsv"
+    eids_text = eids_path.read_text(encoding="utf-8")
+    assert "https://civicdb.org/links/evidence_items/262" in eids_text
+    eids_path.write_text(
+        eids_text.replace("https://civicdb.org/links/evidence_items/262", raw_eid_url, 1),
+        encoding="utf-8",
+    )
+
+    aids_path = src_copy / "AcceptedAssertionSummaries.tsv"
+    aids_text = aids_path.read_text(encoding="utf-8")
+    assert "https://civicdb.org/links/assertions/87" in aids_text
+    aids_path.write_text(
+        aids_text.replace("https://civicdb.org/links/assertions/87", raw_aid_url, 1),
+        encoding="utf-8",
+    )
+
+    manifest_path = src_copy / "manifest.pinned.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["sources"]["accepted_clinical_evidence_summaries"]["sha256"] = hashlib.sha256(
+        eids_path.read_bytes()
+    ).hexdigest()
+    manifest["sources"]["accepted_assertion_summaries"]["sha256"] = hashlib.sha256(
+        aids_path.read_bytes()
+    ).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    output_db = tmp_path / "verbatim_urls.sqlite"
+    build_snapshot(
+        pinned_manifest_path=manifest_path,
+        source_dir=src_copy,
+        output_db=output_db,
+    )
+
+    with CivicSnapshotIndex(output_db) as idx:
+        eid262 = idx.get_evidence_item(262)
+        assert eid262 is not None
+        assert eid262.evidence_civic_url == raw_eid_url
+
+        aid87 = idx.get_assertion(87)
+        assert aid87 is not None
+        assert aid87.assertion_civic_url == raw_aid_url
+
+
 def test_digest_mismatch_fails_build(tmp_path: Path):
     """Tampering any source file causes DigestMismatchError and produces no output DB."""
     src_copy = tmp_path / "sources"
@@ -279,15 +362,33 @@ def test_unaccepted_evidence_status_fails_build(tmp_path: Path):
 
 
 def test_loader_is_strictly_read_only(built_fixture_index):
-    """CivicSnapshotIndex opens the SQLite DB read-only and refuses any write."""
+    """CivicSnapshotIndex enforces both PRAGMA query_only=1 and SQLite mode=ro."""
     db_path, _, _ = built_fixture_index
     with CivicSnapshotIndex(db_path) as idx:
+        assert idx.connection.execute("PRAGMA query_only").fetchone()[0] == 1
         with pytest.raises(sqlite3.OperationalError):
             idx.connection.execute(
                 "INSERT INTO snapshot_meta (key, value) VALUES ('tamper', '1')"
             )
         with pytest.raises(sqlite3.OperationalError):
             idx.connection.execute("DELETE FROM accepted_eids WHERE evidence_id = 262")
+
+        # Even if PRAGMA query_only is turned off, mode=ro still refuses writes.
+        idx.connection.execute("PRAGMA query_only = OFF")
+        assert idx.connection.execute("PRAGMA query_only").fetchone()[0] == 0
+        with pytest.raises(sqlite3.OperationalError):
+            idx.connection.execute(
+                "INSERT INTO snapshot_meta (key, value) VALUES ('tamper2', '1')"
+            )
+        with pytest.raises(sqlite3.OperationalError):
+            idx.connection.execute("DELETE FROM accepted_eids WHERE evidence_id = 262")
+
+
+def test_loader_missing_file_raises_file_not_found(tmp_path: Path):
+    """CivicSnapshotIndex raises FileNotFoundError when the index file does not exist."""
+    missing_path = tmp_path / "does_not_exist.sqlite"
+    with pytest.raises(FileNotFoundError, match="does_not_exist.sqlite"):
+        CivicSnapshotIndex(missing_path)
 
 
 def test_default_config_inert_and_app_does_not_import_civic_index():
@@ -365,6 +466,9 @@ def test_live_pinned_01_dec_2026_release_build(tmp_path: Path):
     assert counts["raw_pubmed_eids"] == 5007
     assert counts["pubmed_valid_pmids"] == 5007
     assert counts["raw_mps"] == 2025
+    assert counts["simple_fusion_mps"] == 229
+    assert counts["simple_fusion_eids"] == 726
+    assert counts["simple_fusion_assertions"] == 101
 
     with CivicSnapshotIndex(output_db) as idx:
         assert idx.get_molecular_profile(4566) is not None
