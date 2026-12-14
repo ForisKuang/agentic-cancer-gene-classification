@@ -995,23 +995,34 @@ How `DB_URL`'s query string is read (names and values are case-insensitive):
 | --- | --- | --- |
 | `sslMode=VERIFY_IDENTITY` | TLS, full verify, baked RDS bundle | TLS, full verify, `MYSQL_SSL_CA` bundle |
 | `sslMode=VERIFY_CA` or `sslMode=REQUIRED` | same as `VERIFY_IDENTITY` (deliberately upgraded) | same |
-| `useSSL=true` or `requireSSL=true` (legacy) | same as `VERIFY_IDENTITY` | same |
+| `useSSL=true`, `requireSSL=true` or `verifyServerCertificate=true` (legacy) | same as `VERIFY_IDENTITY` | same |
 | no TLS parameter | plaintext (unchanged) | TLS (unchanged) |
 | `sslMode=DISABLED`, `sslMode=PREFERRED`, `useSSL=false` | plaintext | TLS stays on (warning logged) |
 | any other `sslMode` value | startup fails | startup fails |
-| TLS parameters that disagree (e.g. `sslMode=VERIFY_IDENTITY&useSSL=false`) | startup fails | startup fails |
+| TLS parameters that disagree (e.g. `sslMode=VERIFY_IDENTITY&useSSL=false`, `sslMode=DISABLED&verifyServerCertificate=true`) | startup fails | startup fails |
+| `allowPublicKeyRetrieval` (`true` or `false`) | startup fails unless the URL also turns TLS on | accepted (no effect over TLS) |
+| `user`, `password`, or `user[:password]@` in the URL | startup fails (use `DB_USERNAME`/`DB_PASSWORD` or `MYSQL_USER`/`MYSQL_PASSWORD`) | same |
+| `;` in the query, a `#` fragment, several hosts, a bad port | startup fails | same |
 
 - `REQUIRED` and `VERIFY_CA` are upgraded to full certificate and hostname
   verification: ACGC has no encrypt-without-verify mode (and rejects
   `verifyServerCertificate=false`).
 - `PREFERRED` does **not** encrypt; ACGC never uses opportunistic TLS.
 - A URL can't turn off TLS that `MYSQL_SSL_CA` turned on.
-- Any other query parameter fails startup with an error naming it (never its
-  value), so nothing security-relevant (`ssl*`, `trust*`,
-  `clientCertificate*`, `tls*`, ...) is silently dropped. Exception: these
-  harmless Connector/J parameters are ignored with a warning:
-  `characterEncoding`, `useUnicode`, `serverTimezone`, `connectTimeout`,
-  `autoReconnect`, `allowPublicKeyRetrieval=true`.
+- `allowPublicKeyRetrieval` affects authentication, so it is never ignored:
+  over TLS it is harmless (PyMySQL sends the password inside the verified TLS
+  channel and never fetches the server's RSA key); without TLS the key would
+  be fetched unauthenticated, so it is refused.
+- Any other query parameter fails startup with an error naming it, so nothing
+  security-relevant (`ssl*`, `trust*`, `clientCertificate*`, `tls*`, ...) is
+  silently dropped. Exception: these harmless Connector/J parameters are
+  ignored with a warning, if their value has the expected shape (a boolean
+  for `useUnicode`/`autoReconnect`, an integer for `connectTimeout`, a simple
+  token for `characterEncoding`/`serverTimezone`): `characterEncoding`,
+  `useUnicode`, `serverTimezone`, `connectTimeout`, `autoReconnect`.
+- `DB_URL` errors and logs never include the URL, a parameter value or
+  credentials: only parameter names and a fixed description.
+- A bracketed IPv6 host (`jdbc:mysql://[::1]:3306`) is unbracketed.
 - If TLS is requested but the CA bundle can't be loaded (e.g. the baked bundle
   is missing outside the image), startup fails naming the path.
 
