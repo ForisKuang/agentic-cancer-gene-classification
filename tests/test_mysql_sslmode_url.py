@@ -132,7 +132,8 @@ def test_percent_encoded_and_trailing_ampersand_query():
     ("useSSL=true&requireSSL=true&verifyServerCertificate=true", True),
     ("sslMode=VERIFY_IDENTITY&useSSL=true", True),
     ("sslMode=DISABLED&useSSL=false", False),
-    ("verifyServerCertificate=true", None),
+    ("verifyServerCertificate=true", True),
+    ("verifyServerCertificate=TRUE&sslMode=VERIFY_IDENTITY", True),
 ])
 def test_legacy_ssl_params(query, enabled):
     assert _request(query).enabled is enabled
@@ -143,6 +144,9 @@ def test_legacy_ssl_params(query, enabled):
     "sslMode=DISABLED&useSSL=true",
     "sslMode=PREFERRED&requireSSL=true",
     "useSSL=false&requireSSL=true",
+    "sslMode=DISABLED&verifyServerCertificate=true",
+    "useSSL=false&verifyServerCertificate=true",
+    "sslMode=PREFERRED&verifyServerCertificate=true",
 ])
 def test_conflicting_tls_params_fail_loudly(query):
     with pytest.raises(MySQLURLError, match="conflict"):
@@ -171,10 +175,10 @@ def test_duplicate_param_with_different_values_fails():
 
 def test_unknown_params_rejected_listing_names_but_not_values():
     with pytest.raises(MySQLURLError) as excinfo:
-        _request("sslMode=REQUIRED&zeroDateTimeBehavior=CONVERT_TO_NULL&password=hunter2")
+        _request("sslMode=REQUIRED&zeroDateTimeBehavior=CONVERT_TO_NULL&rewriteBatchedStatements=true")
     message = str(excinfo.value)
-    assert "zerodatetimebehavior" in message and "password" in message
-    assert "hunter2" not in message and "CONVERT_TO_NULL" not in message
+    assert "zerodatetimebehavior" in message and "rewritebatchedstatements" in message
+    assert "CONVERT_TO_NULL" not in message
 
 
 @pytest.mark.parametrize("query", [
@@ -183,9 +187,9 @@ def test_unknown_params_rejected_listing_names_but_not_values():
     "serverTimezone=UTC",
     "connectTimeout=5000",
     "autoReconnect=true",
-    "allowPublicKeyRetrieval=true",
+    "serverTimezone=America/New_York",
     "characterEncoding=utf8&useUnicode=true&serverTimezone=UTC&connectTimeout=10000"
-    "&autoReconnect=true&allowPublicKeyRetrieval=TRUE",
+    "&autoReconnect=true",
 ])
 def test_allowlisted_params_are_ignored_with_a_warning(query, caplog):
     with caplog.at_level(logging.WARNING, logger="src.mysql_tls"):
@@ -193,9 +197,8 @@ def test_allowlisted_params_are_ignored_with_a_warning(query, caplog):
     assert "Ignoring DB_URL connection parameter" in caplog.text
 
 
-def test_allow_public_key_retrieval_false_is_rejected_not_ignored():
-    with pytest.raises(MySQLURLError, match="allowpublickeyretrieval=false"):
-        _request("allowPublicKeyRetrieval=false")
+def test_allow_public_key_retrieval_is_not_on_the_ignore_list():
+    assert "allowpublickeyretrieval" not in IGNORED_DB_URL_PARAMS
 
 
 @pytest.mark.parametrize("key", [
@@ -452,3 +455,147 @@ async def test_migrate_script_refuses_unencrypted_session(monkeypatch, default_c
     assert await script._run(script.parse_args([])) == 2
     assert pool.closed
     assert "TLS check failed" in capsys.readouterr().err
+
+
+# --- review fixes: smuggling, secrets, no-effect security params ----------------
+
+SECRETS = ("demo-secret", "another-secret")
+
+
+def _assert_no_secret(exc: BaseException, *texts: str) -> None:
+    chain = []
+    while exc is not None:
+        chain += [str(exc), repr(exc)]
+        exc = exc.__cause__ or exc.__context__
+    for text in chain + list(texts):
+        for secret in SECRETS:
+            assert secret not in text, text
+
+
+@pytest.mark.parametrize("db_url,match", [
+    # ';' would make "true;sslMode=VERIFY_IDENTITY" the value of useUnicode.
+    ("jdbc:mysql://db:3306/acgc?useUnicode=true;sslMode=VERIFY_IDENTITY", "';'"),
+    ("jdbc:mysql://db:3306/acgc?sslMode=VERIFY_IDENTITY;useUnicode=true", "';'"),
+    # Fragment text must never be read as a query.
+    ("jdbc:mysql://db:3306/acgc#fragment?sslMode=REQUIRED", "fragment"),
+    ("jdbc:mysql://db:3306/acgc?sslMode=REQUIRED#x", "fragment"),
+    # Percent-encoded separators inside an ignored parameter's value.
+    ("jdbc:mysql://db:3306/acgc?useUnicode=true%3BsslMode%3DVERIFY_IDENTITY", "unexpected shape"),
+    ("jdbc:mysql://db:3306/acgc?characterEncoding=utf8%26sslMode%3DDISABLED", "unexpected shape"),
+    ("jdbc:mysql://db:3306/acgc?serverTimezone=UTC%20x", "unexpected shape"),
+    ("jdbc:mysql://db:3306/acgc?connectTimeout=10s", "unexpected shape"),
+    ("jdbc:mysql://db:3306/acgc?autoReconnect=maybe", "unexpected shape"),
+])
+def test_smuggled_parameters_fail_startup(monkeypatch, db_url, match):
+    _configure(monkeypatch, db_url=db_url)
+    with pytest.raises(MySQLURLError, match=match):
+        _mysql_connection_kwargs()
+
+
+@pytest.mark.parametrize("db_url,match", [
+    ("mysql://svc:demo-secret@db:3306/acgc?password=another-secret", "unsupported scheme"),
+    ("jdbc:mysql://svc:demo-secret@db:3306/acgc", "DB_USERNAME/DB_PASSWORD"),
+    ("jdbc:mysql://svc@db:3306/acgc?password=demo-secret", "DB_USERNAME/DB_PASSWORD"),
+    ("jdbc:mysql://db:3306/acgc?=demo-secret", "name=value"),
+    ("jdbc:mysql://db:3306/acgc?demo-secret", "name=value"),
+    ("jdbc:mysql://db:3306/acgc?password=demo-secret", "credentials \\(password\\)"),
+    ("jdbc:mysql://db:3306/acgc?user=svc&password=demo-secret", "credentials \\(password, user\\)"),
+    ("jdbc:mysql://db:3306/acgc?sslMode=demo-secret", "sslMode has an unsupported value"),
+    ("jdbc:mysql://db:3306/acgc?useSSL=demo-secret", "useSSL has an unsupported value"),
+    ("jdbc:mysql://db:3306/acgc?requireSSL=demo-secret", "requireSSL"),
+    ("jdbc:mysql://db:3306/acgc?verifyServerCertificate=demo-secret", "verifyServerCertificate"),
+    ("jdbc:mysql://db:3306/acgc?allowPublicKeyRetrieval=demo-secret", "allowPublicKeyRetrieval"),
+    ("jdbc:mysql://db:3306/acgc?useUnicode=demo-secret", "useunicode"),
+    ("jdbc:mysql://db:3306/acgc?sslMode=REQUIRED&sslMode=demo-secret", "more than once"),
+    ("jdbc:mysql://db:demo-secret/acgc", "invalid port"),
+    ("jdbc:mysql://db:3306/acgc?sslCa=demo-secret", "sslca"),
+])
+def test_errors_and_logs_never_contain_url_values_or_userinfo(monkeypatch, caplog, db_url, match):
+    _configure(monkeypatch, db_url=db_url)
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(MySQLURLError, match=match) as excinfo:
+            _mysql_connection_kwargs()
+    _assert_no_secret(excinfo.value, caplog.text)
+    assert db_url not in str(excinfo.value)
+
+
+def test_userinfo_is_never_passed_to_the_driver_as_host(monkeypatch):
+    _configure(monkeypatch, db_url="jdbc:mysql://svc:demo-secret@db:3306/acgc")
+    with pytest.raises(MySQLURLError):
+        _mysql_connection_kwargs()
+
+
+async def test_migrate_script_never_prints_url_secrets(monkeypatch, capsys):
+    from src.scripts import migrate_users_to_mysql as script
+
+    _configure(monkeypatch, db_url="jdbc:mysql://svc:demo-secret@db:3306/acgc?password=another-secret")
+    assert await script._run(script.parse_args([])) == 2
+    err = capsys.readouterr().err
+    assert "DB_USERNAME/DB_PASSWORD" in err
+    for secret in SECRETS:
+        assert secret not in err
+
+
+def test_verify_server_certificate_true_alone_enables_tls(monkeypatch, default_ca):
+    _configure(monkeypatch, db_url=f"{BASE}?verifyServerCertificate=true")
+    context = _mysql_connection_kwargs()["ssl"]
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+
+@pytest.mark.parametrize("query", [
+    "allowPublicKeyRetrieval=true",
+    "allowPublicKeyRetrieval=false",
+    "sslMode=DISABLED&allowPublicKeyRetrieval=true",
+    "sslMode=PREFERRED&allowPublicKeyRetrieval=true",
+])
+def test_allow_public_key_retrieval_rejected_without_tls(monkeypatch, default_ca, query):
+    _configure(monkeypatch, db_url=f"{BASE}?{query}")
+    with pytest.raises(MySQLURLError, match="allowPublicKeyRetrieval is only accepted with MySQL TLS on"):
+        _mysql_connection_kwargs()
+
+
+@pytest.mark.parametrize("value", ["true", "FALSE"])
+def test_allow_public_key_retrieval_accepted_with_url_tls(monkeypatch, default_ca, value):
+    _configure(monkeypatch, db_url=f"{BASE}?sslMode=VERIFY_IDENTITY&allowPublicKeyRetrieval={value}")
+    assert isinstance(_mysql_connection_kwargs()["ssl"], ssl.SSLContext)
+
+
+def test_allow_public_key_retrieval_accepted_with_mysql_ssl_ca(monkeypatch, custom_ca):
+    _configure(monkeypatch, db_url=f"{BASE}?allowPublicKeyRetrieval=true", mysql_ssl_ca=custom_ca)
+    assert isinstance(_mysql_connection_kwargs()["ssl"], ssl.SSLContext)
+
+
+async def test_migrate_script_prints_missing_bundle_path(monkeypatch, tmp_path, capsys):
+    from src.scripts import migrate_users_to_mysql as script
+
+    missing = str(tmp_path / "no-such-bundle.pem")
+    monkeypatch.setattr(mysql_tls, "DEFAULT_MYSQL_SSL_CA", missing)
+    _configure(monkeypatch, db_url=f"{BASE}?sslMode=VERIFY_IDENTITY")
+    assert await script._run(script.parse_args([])) == 2
+    err = capsys.readouterr().err
+    assert missing in err and "MYSQL_SSL_CA" in err and "sslMode=VERIFY_IDENTITY" in err
+
+
+# --- host/port shape ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("db_url,host", [
+    ("jdbc:mysql://[::1]:3306/acgc", "::1"),
+    ("jdbc:mysql://[2001:db8::5]:3307", "2001:db8::5"),
+    (f"{BASE}?sslMode=DISABLED", HOST),
+])
+def test_host_parsing(db_url, host):
+    assert parse_jdbc_mysql_url(db_url).host == host
+
+
+@pytest.mark.parametrize("db_url,match", [
+    ("jdbc:mysql://:3306/acgc", "missing a host"),
+    ("jdbc:mysql://[]:3306/acgc", "missing a host"),
+    ("jdbc:mysql://h1:3306,h2:3306/acgc", "single host"),
+    ("jdbc:mysql://db:0/acgc", "invalid port"),
+    ("jdbc:mysql://db:70000/acgc", "invalid port"),
+    ("jdbc:mysql://db:/acgc", "invalid port"),
+])
+def test_bad_host_or_port_fails(db_url, match):
+    with pytest.raises(MySQLURLError, match=match):
+        parse_jdbc_mysql_url(db_url)

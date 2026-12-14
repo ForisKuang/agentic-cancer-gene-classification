@@ -513,7 +513,7 @@ async def _run(args: argparse.Namespace) -> int:
     import redis.asyncio as redis_asyncio
 
     from src.config import settings
-    from src.mysql_tls import create_mysql_pool, verify_pool_tls
+    from src.mysql_tls import MySQLTLSError, MySQLURLError, create_mysql_pool, verify_pool_tls
     from src.pipeline.run_store import RunStore, _mysql_connection_kwargs
 
     redis_url = (args.redis_url or settings.redis_url).strip()
@@ -532,6 +532,12 @@ async def _run(args: argparse.Namespace) -> int:
         # Same TLS policy as the app (MYSQL_SSL_CA or DB_URL sslMode).
         connection_kwargs = _mysql_connection_kwargs()
         pool = await create_mysql_pool(**connection_kwargs, autocommit=True, minsize=1, maxsize=2)
+    except (MySQLTLSError, MySQLURLError) as exc:
+        # Configuration errors: their messages name the CA path / parameter
+        # names and how to fix them, never the URL, values or credentials.
+        await client.aclose()
+        print(f"Cannot connect to MySQL: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:
         await client.aclose()
         print(f"Cannot connect to MySQL: {type(exc).__name__}", file=sys.stderr)
@@ -543,7 +549,8 @@ async def _run(args: argparse.Namespace) -> int:
             pool.close()
             await pool.wait_closed()
             await client.aclose()
-            print(f"MySQL TLS check failed: {type(exc).__name__}", file=sys.stderr)
+            detail = str(exc) if isinstance(exc, MySQLTLSError) else type(exc).__name__
+            print(f"MySQL TLS check failed: {detail}", file=sys.stderr)
             return 2
     store = RunStore(pool)
     try:

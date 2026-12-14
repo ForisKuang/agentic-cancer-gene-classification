@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import re
 import ssl
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -116,35 +117,42 @@ _SSL_MODES = {
 _TRUE = frozenset({"true", "yes"})
 _FALSE = frozenset({"false", "no"})
 
+# Shapes for the values of ignored parameters, so a value can never smuggle in
+# another parameter (no ';', '&', '=', '#', spaces...).
+_BOOL_VALUE = re.compile(r"(?i)true|false|yes|no")
+_INT_VALUE = re.compile(r"[0-9]{1,9}")
+_TOKEN_VALUE = re.compile(r"[A-Za-z0-9_+\-/.:]{1,64}")
+
 # Harmless Connector/J parameters often present in shared URLs; ignored with a
-# warning. Keep this small: anything that changes security must be honoured or
-# rejected, never listed here. Lower-cased name -> allowed lower-cased values
-# (None: any value).
+# warning once their value has the expected shape. Keep this small: anything
+# that changes security or authentication must be honoured or rejected, never
+# listed here. Lower-cased name -> value shape.
 # - characterEncoding/useUnicode: aiomysql negotiates its own charset; ACGC's
 #   tables declare utf8mb4 themselves.
 # - serverTimezone: ACGC converts every datetime to UTC itself.
 # - connectTimeout/autoReconnect: aiomysql has its own connect timeout, and the
 #   pools replace dead connections (pool_recycle, reconnect on acquire).
-# - allowPublicKeyRetrieval=true: PyMySQL already requests the RSA key for
-#   caching_sha2_password when needed; "false" would ask for something PyMySQL
-#   can't do, so it is rejected rather than ignored.
-IGNORED_DB_URL_PARAMS: Dict[str, Optional[frozenset]] = {
-    "characterencoding": None,
-    "useunicode": None,
-    "servertimezone": None,
-    "connecttimeout": None,
-    "autoreconnect": None,
-    "allowpublickeyretrieval": frozenset({"true"}),
+IGNORED_DB_URL_PARAMS: Dict[str, "re.Pattern[str]"] = {
+    "characterencoding": _TOKEN_VALUE,
+    "useunicode": _BOOL_VALUE,
+    "servertimezone": _TOKEN_VALUE,
+    "connecttimeout": _INT_VALUE,
+    "autoreconnect": _BOOL_VALUE,
 }
 
-# Honoured TLS parameters (lower-cased).
+# Honoured TLS / authentication parameters (lower-cased).
 _TLS_PARAMS = frozenset({"sslmode", "usessl", "requiressl", "verifyservercertificate"})
+_PUBLIC_KEY_RETRIEVAL = "allowpublickeyretrieval"
+# Credentials never belong in DB_URL (it is logged/shared as a connection string).
+_CREDENTIAL_PARAMS = frozenset({"user", "password", "password1", "password2", "password3"})
 
 
 def _is_security_param(key: str) -> bool:
     return (
         key.startswith(("ssl", "trust", "clientcertificate", "tls", "enabledtls", "enabledssl"))
         or key in _TLS_PARAMS
+        or key == _PUBLIC_KEY_RETRIEVAL
+        or key in _CREDENTIAL_PARAMS
     )
 
 
@@ -156,19 +164,47 @@ class JdbcMySQLUrl:
     params: Tuple[Tuple[str, str], ...]
 
 
+def _url_error(problem: str) -> MySQLURLError:
+    # Never include the URL, a parameter value or userinfo: DB_URL may embed
+    # credentials, and these messages end up in logs.
+    return MySQLURLError(f"DB_URL {problem}")
+
+
 def parse_jdbc_mysql_url(url: str) -> JdbcMySQLUrl:
     """Split ``jdbc:mysql://host:port[/db][?k=v&...]`` into host, port and params.
 
-    Only splits: which params are acceptable is ``db_url_tls_request``'s job.
-    Parameter values are never put in error messages (a URL may carry a password).
+    Rejects (with messages that never echo the URL or any value): another
+    scheme, userinfo (``user:pass@``), a fragment (``#``), ``;`` in the query,
+    several hosts, a missing host or a bad port, and query segments that are
+    not ``name=value``. A bracketed IPv6 literal (``[::1]``) is unbracketed.
+    Which params are acceptable is ``db_url_tls_request``'s job.
     """
     if not url.startswith(_JDBC_PREFIX):
-        raise MySQLURLError(f"Expected a jdbc:mysql:// URL, got {url!r}")
+        raise _url_error("has an unsupported scheme. Expected a jdbc:mysql:// URL")
+    if "#" in url:
+        raise _url_error("must not contain a fragment ('#')")
     rest, _, query = url[len(_JDBC_PREFIX):].partition("?")
-    host_port = rest.split("/", 1)[0]
-    host, sep, port = host_port.rpartition(":")
+    authority = rest.split("/", 1)[0]
+    if "@" in authority:
+        raise _url_error(
+            "must not contain credentials (user[:password]@); set DB_USERNAME/DB_PASSWORD "
+            "(or MYSQL_USER/MYSQL_PASSWORD) instead"
+        )
+    if "," in authority:
+        raise _url_error("must name a single host (multi-host URLs are not supported)")
+    host, sep, port = authority.rpartition(":")
     if not sep:
-        raise MySQLURLError(f"jdbc:mysql URL missing port: {url.split('?', 1)[0]!r}")
+        raise _url_error("is missing port: expected jdbc:mysql://host:port")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host:
+        raise _url_error("is missing a host: expected jdbc:mysql://host:port")
+    if not port.isascii() or not port.isdigit() or not 0 < int(port) < 65536:
+        raise _url_error("has an invalid port: expected 1-65535")
+    if ";" in query:
+        raise _url_error(
+            "query must not contain ';' (separate parameters with '&')"
+        )
     params = []
     for segment in query.split("&"):
         if not segment:
@@ -176,9 +212,7 @@ def parse_jdbc_mysql_url(url: str) -> JdbcMySQLUrl:
         key, eq, value = segment.partition("=")
         key = unquote(key).strip()
         if not eq or not key:
-            raise MySQLURLError(
-                f"DB_URL query parameter {key or segment!r} is not of the form name=value"
-            )
+            raise _url_error("has a query parameter that is not of the form name=value")
         params.append((key.lower(), unquote(value).strip()))
     return JdbcMySQLUrl(host=host, port=int(port), params=tuple(params))
 
@@ -189,7 +223,7 @@ def _bool_param(name: str, value: str) -> bool:
         return True
     if lowered in _FALSE:
         return False
-    raise MySQLURLError(f"DB_URL parameter {name} must be true or false, got {value!r}")
+    raise _url_error(f"{name} has an unsupported value; expected true or false")
 
 
 @dataclass(frozen=True)
@@ -197,11 +231,15 @@ class DbUrlTLSRequest:
     """What DB_URL's query string says about TLS.
 
     ``enabled`` is None when the URL says nothing about TLS; ``reason`` names
-    the parameter that decided it (e.g. "DB_URL sslMode=VERIFY_IDENTITY").
+    the parameter that decided it (e.g. "DB_URL sslMode=VERIFY_IDENTITY", only
+    ever a canonical value, never the raw text). ``public_key_retrieval`` is
+    True when allowPublicKeyRetrieval was given, which ``resolve_mysql_tls``
+    only accepts with TLS on.
     """
 
     enabled: Optional[bool]
     reason: str = ""
+    public_key_retrieval: bool = False
 
 
 def db_url_tls_request(params: Tuple[Tuple[str, str], ...]) -> DbUrlTLSRequest:
@@ -210,81 +248,102 @@ def db_url_tls_request(params: Tuple[Tuple[str, str], ...]) -> DbUrlTLSRequest:
     - sslMode (case-insensitive name and value): VERIFY_IDENTITY, VERIFY_CA,
       REQUIRED -> TLS with full verification; DISABLED, PREFERRED -> no TLS;
       anything else -> MySQLURLError.
-    - Legacy useSSL=true / requireSSL=true -> as VERIFY_IDENTITY; useSSL=false
-      -> no TLS; requireSSL=false expresses nothing.
-    - verifyServerCertificate=true is accepted (ACGC always verifies);
-      =false is rejected (no encrypt-without-verify mode).
-    - If sslMode, useSSL and requireSSL disagree on TLS on/off -> MySQLURLError
-      (fail loudly rather than guess which one was meant).
+    - Legacy useSSL=true / requireSSL=true / verifyServerCertificate=true ->
+      as VERIFY_IDENTITY; useSSL=false -> no TLS; requireSSL=false expresses
+      nothing; verifyServerCertificate=false is rejected (no
+      encrypt-without-verify mode).
+    - If sslMode, useSSL, requireSSL and verifyServerCertificate disagree on
+      TLS on/off -> MySQLURLError (fail loudly rather than guess).
+    - allowPublicKeyRetrieval (true or false) is recorded for
+      ``resolve_mysql_tls``, which accepts it only with TLS on.
+    - user/password -> MySQLURLError (credentials don't belong in DB_URL).
     - The same parameter twice with different values -> MySQLURLError.
-    - IGNORED_DB_URL_PARAMS are logged and ignored; any other parameter ->
-      MySQLURLError listing the parameter names (never their values).
+    - IGNORED_DB_URL_PARAMS with a value of the expected shape are logged and
+      ignored; any other parameter -> MySQLURLError naming the parameters.
+
+    Error messages carry parameter names and fixed text only, never values.
     """
     seen: Dict[str, str] = {}
     for key, value in params:
         if key in seen and seen[key].lower() != value.lower():
-            raise MySQLURLError(f"DB_URL sets {key!r} more than once with different values")
+            raise _url_error(f"sets {key!r} more than once with different values")
         seen[key] = value
 
-    opinions = []  # (enabled, reason)
+    credentials = sorted(key for key in seen if key in _CREDENTIAL_PARAMS)
+    if credentials:
+        raise _url_error(
+            f"must not carry credentials ({', '.join(credentials)}); set "
+            "DB_USERNAME/DB_PASSWORD (or MYSQL_USER/MYSQL_PASSWORD) instead"
+        )
+
+    opinions = []  # (enabled, parameter name, canonical reason)
     unsupported = []
     ignored = []
+    public_key_retrieval = False
     for key, value in seen.items():
         if key == "sslmode":
             mode = value.upper()
             if mode not in _SSL_MODES:
-                raise MySQLURLError(
-                    f"DB_URL sslMode={value!r} is not supported; use one of "
-                    f"{', '.join(_SSL_MODES)}"
+                raise _url_error(
+                    f"sslMode has an unsupported value; expected one of {', '.join(_SSL_MODES)}"
                 )
-            opinions.append((_SSL_MODES[mode], f"DB_URL sslMode={mode}"))
+            opinions.append((_SSL_MODES[mode], "sslMode", f"DB_URL sslMode={mode}"))
         elif key == "usessl":
-            opinions.append((_bool_param("useSSL", value), f"DB_URL useSSL={value.lower()}"))
+            on = _bool_param("useSSL", value)
+            opinions.append((on, "useSSL", f"DB_URL useSSL={'true' if on else 'false'}"))
         elif key == "requiressl":
             if _bool_param("requireSSL", value):
-                opinions.append((True, "DB_URL requireSSL=true"))
+                opinions.append((True, "requireSSL", "DB_URL requireSSL=true"))
         elif key == "verifyservercertificate":
             if not _bool_param("verifyServerCertificate", value):
-                raise MySQLURLError(
-                    "DB_URL verifyServerCertificate=false is not supported: ACGC never "
-                    "encrypts without verifying the server certificate"
+                raise _url_error(
+                    "verifyServerCertificate=false is not supported: ACGC never encrypts "
+                    "without verifying the server certificate"
                 )
+            # Asking for certificate verification is asking for TLS: treat it
+            # as a trigger (Connector/J would silently stay plaintext here).
+            opinions.append(
+                (True, "verifyServerCertificate", "DB_URL verifyServerCertificate=true")
+            )
+        elif key == _PUBLIC_KEY_RETRIEVAL:
+            _bool_param("allowPublicKeyRetrieval", value)
+            public_key_retrieval = True
         elif key in IGNORED_DB_URL_PARAMS:
-            allowed = IGNORED_DB_URL_PARAMS[key]
-            if allowed is not None and value.lower() not in allowed:
-                unsupported.append(f"{key}={value}")
-            else:
-                ignored.append(key)
+            if not IGNORED_DB_URL_PARAMS[key].fullmatch(value):
+                raise _url_error(f"parameter {key!r} has a value of an unexpected shape")
+            ignored.append(key)
         else:
             unsupported.append(key)
 
     if unsupported:
-        security = [name for name in unsupported if _is_security_param(name.split("=", 1)[0])]
+        security = [name for name in unsupported if _is_security_param(name)]
         hint = (
             f" (security-relevant, not supported: {', '.join(security)}; TLS is set with "
             "sslMode, and a custom CA bundle with MYSQL_SSL_CA)"
             if security else ""
         )
-        raise MySQLURLError(
-            f"DB_URL has unsupported connection parameter(s): {', '.join(unsupported)}"
-            f"{hint}. Supported: sslMode, useSSL, requireSSL, verifyServerCertificate=true; "
-            f"ignored: {', '.join(sorted(IGNORED_DB_URL_PARAMS))}"
+        raise _url_error(
+            f"has unsupported connection parameter(s): {', '.join(unsupported)}{hint}. "
+            "Supported: sslMode, useSSL, requireSSL, verifyServerCertificate=true, "
+            "allowPublicKeyRetrieval (with TLS on); ignored: "
+            f"{', '.join(sorted(IGNORED_DB_URL_PARAMS))}"
         )
     if ignored:
         logger.warning("Ignoring DB_URL connection parameter(s) with no effect in ACGC: %s",
                        ", ".join(ignored))
 
     if not opinions:
-        return DbUrlTLSRequest(enabled=None)
-    if len({enabled for enabled, _ in opinions}) > 1:
-        raise MySQLURLError(
-            "DB_URL TLS parameters conflict: "
-            + ", ".join(reason.removeprefix("DB_URL ") for _, reason in opinions)
+        return DbUrlTLSRequest(enabled=None, public_key_retrieval=public_key_retrieval)
+    if len({enabled for enabled, _, _ in opinions}) > 1:
+        raise _url_error(
+            "TLS parameters conflict: " + ", ".join(name for _, name, _ in opinions)
         )
     enabled = opinions[0][0]
     # Prefer naming sslMode when present.
-    reason = next((r for _, r in opinions if "sslMode" in r), opinions[0][1])
-    return DbUrlTLSRequest(enabled=enabled, reason=reason)
+    reason = next((r for _, name, r in opinions if name == "sslMode"), opinions[0][2])
+    return DbUrlTLSRequest(
+        enabled=enabled, reason=reason, public_key_retrieval=public_key_retrieval,
+    )
 
 
 @dataclass(frozen=True)
@@ -325,13 +384,26 @@ def resolve_mysql_tls(
                 "%s does not enable TLS, but MYSQL_SSL_CA is set: MySQL TLS stays on "
                 "(the URL can't downgrade an explicit TLS config)", request.reason,
             )
-        return MySQLTLSConfig(ca_path=mysql_ssl_ca, source=f"MYSQL_SSL_CA={mysql_ssl_ca!r}")
-    if request.enabled:
-        return MySQLTLSConfig(
+        config = MySQLTLSConfig(ca_path=mysql_ssl_ca, source=f"MYSQL_SSL_CA={mysql_ssl_ca!r}")
+    elif request.enabled:
+        config = MySQLTLSConfig(
             ca_path=default_ca,
             source=f"{request.reason} (default CA bundle; set MYSQL_SSL_CA to use another)",
         )
-    return MySQLTLSConfig(ca_path="", source="")
+    else:
+        config = MySQLTLSConfig(ca_path="", source="")
+    # allowPublicKeyRetrieval is authentication-relevant, so it is never just
+    # ignored. With TLS on it is harmless whatever its value: PyMySQL sends
+    # caching_sha2_password's password inside the verified TLS channel and never
+    # fetches the server's RSA key. Without TLS, PyMySQL would fetch that key
+    # unauthenticated (a MITM could substitute its own), and it can't honour
+    # "false" either, so the parameter is refused.
+    if request.public_key_retrieval and not config.enabled:
+        raise _url_error(
+            "allowPublicKeyRetrieval is only accepted with MySQL TLS on "
+            "(sslMode=VERIFY_IDENTITY or MYSQL_SSL_CA); remove it or enable TLS"
+        )
+    return config
 
 
 def effective_mysql_tls(acgc_settings: Any) -> MySQLTLSConfig:
