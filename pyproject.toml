@@ -18,7 +18,10 @@ dependencies = [
     "pydantic-settings>=2.0.0",
     "python-dotenv>=1.0.0",
     "tenacity>=8.2.0",
-    "aiomysql>=0.2.0",
+    # Verified TLS relies on driver handshake internals.
+    # Re-run tests/test_mysql_tls.py before bumping either pin.
+    "aiomysql==0.3.2",
+    "PyMySQL==1.2.3",
     "cryptography>=41.0.0",
     "redis>=5.0.0",
     "datadog>=0.55.0",
