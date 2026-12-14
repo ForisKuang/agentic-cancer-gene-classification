@@ -5,6 +5,7 @@ import ctypes
 import errno
 import json
 import os
+import shutil
 import sys
 import threading
 
@@ -46,7 +47,21 @@ def test_native_exclusive_rename_is_used_on_supported_platforms():
         assert atomic.NATIVE is not None
 
 
-def test_rename_noreplace_refuses_an_empty_destination(tmp_path, mode):
+@pytest.fixture
+def native():
+    if atomic.NATIVE is None:
+        pytest.skip("no exclusive rename on this platform")
+
+
+def unsupported(code):
+    def call(src, dst):
+        ctypes.set_errno(code)
+        return -1
+
+    return call
+
+
+def test_rename_noreplace_refuses_an_empty_destination(tmp_path, native):
     staging, out = staged(tmp_path), tmp_path / "out"
     out.mkdir()  # plain os.rename would silently replace this empty directory
     with pytest.raises(FileExistsError):
@@ -73,44 +88,72 @@ def test_rename_noreplace_files_and_unrelated_errors(tmp_path, mode):
         atomic.rename_noreplace(tmp_path / "missing", tmp_path / "c")
 
 
-def test_unsupported_native_rename_falls_back(tmp_path, monkeypatch):
-    def unsupported(src, dst):
-        ctypes.set_errno(errno.EINVAL)
-        return -1
-
-    monkeypatch.setattr(atomic, "NATIVE", unsupported)
+@pytest.mark.parametrize("code", [errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP])
+def test_unsupported_filesystem_refuses_directories_before_touching_destination(
+    tmp_path, monkeypatch, code
+):
+    monkeypatch.setattr(atomic, "NATIVE", unsupported(code))
     staging, out = staged(tmp_path), tmp_path / "out"
-    out.mkdir()
-    with pytest.raises(FileExistsError):
+    with pytest.raises(atomic.ExclusiveRenameUnsupported, match="atomically without replacing"):
         atomic.rename_noreplace(staging, out)
-    out.rmdir()
-    atomic.rename_noreplace(staging, out)
-    assert (out / "manifest.json").exists()
+    assert not out.exists()  # no half-populated destination to block later builds
+    assert sorted(p.name for p in staging.iterdir()) == ["data.npz", "manifest.json"]
+
+
+def test_no_native_call_refuses_directories_but_links_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(atomic, "NATIVE", None)
+    staging, out = staged(tmp_path), tmp_path / "out"
+    with pytest.raises(atomic.ExclusiveRenameUnsupported):
+        atomic.rename_noreplace(staging, out)
+    assert not out.exists()
+    source = tmp_path / "file"
+    source.write_text("x")
+    atomic.rename_noreplace(source, tmp_path / "linked")  # atomic hard-link fallback
+    assert (tmp_path / "linked").read_text() == "x" and not source.exists()
+
+
+def test_unsupported_native_still_falls_back_for_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(atomic, "NATIVE", unsupported(errno.EINVAL))
+    source, target = tmp_path / "a", tmp_path / "b"
+    source.write_text("new")
+    target.write_text("old")
+    with pytest.raises(FileExistsError):
+        atomic.rename_noreplace(source, target)
+    target.unlink()
+    atomic.rename_noreplace(source, target)
+    assert target.read_text() == "new"
 
 
 def test_native_errors_other_than_unsupported_propagate(tmp_path, monkeypatch):
-    def denied(src, dst):
-        ctypes.set_errno(errno.EACCES)
-        return -1
-
-    monkeypatch.setattr(atomic, "NATIVE", denied)
+    monkeypatch.setattr(atomic, "NATIVE", unsupported(errno.EACCES))
     with pytest.raises(PermissionError):
         atomic.rename_noreplace(staged(tmp_path), tmp_path / "out")
 
 
-def test_fallback_moves_the_manifest_last(tmp_path, monkeypatch):
-    monkeypatch.setattr(atomic, "NATIVE", None)
-    moved = []
-    rename = atomic.os.rename
-    monkeypatch.setattr(
-        atomic.os, "rename", lambda a, b: (moved.append(b.rsplit("/", 1)[-1]), rename(a, b))
-    )
-    atomic.rename_noreplace(staged(tmp_path), tmp_path / "out")
-    assert moved == ["data.npz", "manifest.json"]
+def test_unsupported_filesystem_fails_fast_before_building(tmp_path, monkeypatch):
+    monkeypatch.setattr(atomic, "NATIVE", unsupported(errno.ENOTSUP))
+    out = tmp_path / "v1"
+    embedded = []
+    with pytest.raises(atomic.ExclusiveRenameUnsupported):
+        build_from_matrix(synthetic(), out, params=SMALL_PARAMS, panel=PANEL,
+                          embed=lambda c: embedded.append(1) or first_two(c))  # fmt: skip
+    assert embedded == []  # the preflight probe stopped it before any work
+    assert list(tmp_path.iterdir()) == []  # no destination, no staging, no probe left
+
+
+def test_unsupported_rename_at_publication_leaves_no_destination(tmp_path, monkeypatch):
+    # The preflight passed (e.g. the filesystem changed under us); publication fails.
+    monkeypatch.setattr(builds.atomic, "check_directory_support", lambda parent: None)
+    monkeypatch.setattr(atomic, "NATIVE", unsupported(errno.EOPNOTSUPP))
+    out = tmp_path / "v1"
+    with pytest.raises(atomic.ExclusiveRenameUnsupported):
+        build_from_matrix(synthetic(), out, params=SMALL_PARAMS, panel=PANEL, embed=first_two)
+    assert not out.exists()
+    assert list(tmp_path.iterdir()) == []  # own staging cleaned
 
 
 def test_empty_destination_appearing_at_publication_fails_and_is_untouched(
-    tmp_path, mode, monkeypatch
+    tmp_path, native, monkeypatch
 ):
     out = tmp_path / "v1"
     exclusive = atomic.rename_noreplace
@@ -222,6 +265,17 @@ def stub_inputs(tmp_path, monkeypatch):
 
     monkeypatch.setattr(builds, "parse_matrix", parse)
     return tmp_path / "cache", calls
+
+
+def test_regular_file_at_cache_entry_path_is_replaced(stub_inputs):
+    cache, calls = stub_inputs
+    builds.prepare_matrix(cache, "a" * 40)
+    (entry,) = [p for p in (cache / "matrix").iterdir() if p.is_dir()]
+    shutil.rmtree(entry)
+    entry.write_text("not a directory")  # e.g. a stray file from a manual copy
+    _, _, _, timings = builds.prepare_matrix(cache, "a" * 40)
+    assert len(calls) == 2 and timings["matrix_cache"] == "miss" and entry.is_dir()
+    assert builds.load_cached_matrix(entry) is not None
 
 
 def test_prepare_matrix_reparses_on_malformed_metadata_and_cleans_stale_staging(stub_inputs):

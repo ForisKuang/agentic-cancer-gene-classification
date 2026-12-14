@@ -6,6 +6,7 @@ import errno
 import fcntl
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 RENAME_EXCL = 0x4  # macOS <stdio.h>: renamex_np flag
@@ -38,18 +39,31 @@ def _native():
 NATIVE = _native()
 
 
-def rename_noreplace(src, dst, *, last=("manifest.json",)):
+class ExclusiveRenameUnsupported(OSError):
+    """The platform or filesystem cannot rename a directory without replacing."""
+
+
+def rename_noreplace(src, dst):
     """Rename ``src`` to ``dst`` atomically, raising FileExistsError if ``dst`` exists.
 
     Unlike ``os.rename`` this never replaces anything, not even an empty directory. It
     uses the kernel's exclusive rename (macOS ``renamex_np(RENAME_EXCL)``, Linux
-    ``renameat2(RENAME_NOREPLACE)``). Where neither is available it falls back to
-    claiming ``dst`` with an exclusive ``os.mkdir`` (directories) or ``os.link`` (files),
-    both of which fail if ``dst`` exists; a directory's children are then moved in with
-    the names in ``last`` moved last, so readers that require e.g. the manifest never
-    accept a half-moved directory. Other errors propagate unchanged.
+    ``renameat2(RENAME_NOREPLACE)``).
+
+    Without it (no such libc call, or the filesystem answers ENOSYS/EINVAL/ENOTSUP/
+    EOPNOTSUPP):
+
+    - a **directory** is refused with :class:`ExclusiveRenameUnsupported` *before*
+      anything is created at ``dst``. There is no fallback, because any non-atomic one
+      (create ``dst``, then move children) can leave a half-populated destination that
+      blocks every later build;
+    - a **file** uses ``os.link`` (atomic, fails if ``dst`` exists) then unlinks ``src``.
+
+    Other errors propagate unchanged.
     """
     src, dst = os.fspath(src), os.fspath(dst)
+    directory = os.path.isdir(src)
+    code = None
     if NATIVE is not None:
         if NATIVE(os.fsencode(src), os.fsencode(dst)) == 0:
             return
@@ -58,19 +72,32 @@ def rename_noreplace(src, dst, *, last=("manifest.json",)):
             raise FileExistsError(code, os.strerror(code), dst)
         if code not in UNSUPPORTED:
             raise OSError(code, os.strerror(code), src)
-    _fallback(src, dst, last)
+    if directory:
+        reason = os.strerror(code) if code is not None else f"no exclusive rename on {sys.platform}"
+        raise ExclusiveRenameUnsupported(
+            code or errno.ENOTSUP,
+            f"Cannot publish {dst} atomically without replacing ({reason}); build on a local "
+            "filesystem that supports renamex_np(RENAME_EXCL) or renameat2(RENAME_NOREPLACE), "
+            "e.g. APFS, ext4, xfs or btrfs",
+        )
+    os.link(src, dst)  # atomic; FileExistsError if dst exists
+    os.unlink(src)
 
 
-def _fallback(src, dst, last):
-    if not os.path.isdir(src):
-        os.link(src, dst)  # FileExistsError if dst exists
-        os.unlink(src)
-        return
-    os.mkdir(dst)  # FileExistsError if dst exists, including an empty directory
-    names = sorted(os.listdir(src), key=lambda name: (name in last, name))
-    for name in names:
-        os.rename(os.path.join(src, name), os.path.join(dst, name))
-    os.rmdir(src)
+def check_directory_support(parent):
+    """Fail fast if ``parent`` cannot host an exclusive directory rename.
+
+    Renames a scratch directory to a fresh name inside ``parent`` (both removed
+    afterwards) so an unsupported filesystem is reported before hours of work.
+    """
+    probe = tempfile.mkdtemp(prefix=".exclusive-rename-probe.", dir=parent)
+    target = probe + ".renamed"
+    try:
+        rename_noreplace(probe, target)
+    finally:
+        for path in (probe, target):
+            if os.path.isdir(path):
+                os.rmdir(path)
 
 
 @contextlib.contextmanager

@@ -97,14 +97,17 @@ def save_cached_matrix(entry, result, mapping, parse_seconds):
             parse_seconds=parse_seconds,
         )
         (staging / CACHE_META).write_text(json.dumps(meta, indent=2))
-        atomic.rename_noreplace(staging, entry, last=(CACHE_META,))
+        atomic.rename_noreplace(staging, entry)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
 
 def discard_cache_entry(entry):
     """Remove an invalid entry and stale staging left by interrupted writers (lock held)."""
-    if entry.exists():
+    if entry.is_symlink() or entry.is_file():
+        print(f"Discarding non-directory at cache entry {entry}", flush=True)
+        entry.unlink()
+    elif entry.exists():
         print(f"Discarding unverifiable cached matrix {entry}", flush=True)
         shutil.rmtree(entry)
     for stale in entry.parent.glob(f".{entry.name}.*.tmp"):
@@ -211,6 +214,7 @@ def build_from_matrix(
     if out.exists():
         raise FileExistsError(f"{out} exists; choose a new output directory")
     out.parent.mkdir(parents=True, exist_ok=True)
+    atomic.check_directory_support(out.parent)  # fail in seconds, not after the build
     # Unique per build, beside the destination (same filesystem, so the final rename is
     # atomic); only this build's own staging directory is ever removed.
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", suffix=".partial", dir=out.parent))

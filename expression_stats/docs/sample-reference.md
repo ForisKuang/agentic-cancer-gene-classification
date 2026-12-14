@@ -31,7 +31,8 @@ python -m sample_reference place ~/.cache/acgc-sample-reference/bundle-v1 sample
   directory `matrix/<key>/` holding `matrix.npz` and `meta.json` (its SHA-256 and size,
   the gene-mapping counts and the parse time). The pair is written to a private staging
   directory and published with one exclusive rename, so readers see a complete entry or
-  none. A per-key `flock` (`matrix/<key>.lock`) serialises validate/discard/parse/publish,
+  none (the same exclusive rename; a stray non-directory at the entry path is removed
+  before re-parsing). A per-key `flock` (`matrix/<key>.lock`) serialises validate/discard/parse/publish,
   so a concurrent build waits and then reuses the entry. Any defect (missing file,
   checksum mismatch, malformed or incomplete metadata, unreadable archive, or the older
   sidecar format) is a cache miss: the entry and any staging left by a killed writer are
@@ -46,12 +47,14 @@ python -m sample_reference place ~/.cache/acgc-sample-reference/bundle-v1 sample
   with an **exclusive** rename (`sample_reference/atomic.py`): macOS
   `renamex_np(RENAME_EXCL)`, Linux `renameat2(RENAME_NOREPLACE)`. Unlike `os.rename`, it
   never replaces anything at the destination, not even an empty directory that appears
-  after the existence checks; the build then fails and leaves it untouched. Where the
-  kernel or filesystem lacks an exclusive rename, the fallback claims the destination
-  with an exclusive `os.mkdir` and moves the files in with `manifest.json` last (a
-  reader that requires the manifest, as `verify` does, never accepts a partial
-  directory). Other rename errors propagate. A failed build removes only its own
-  staging directory, so concurrent builds cannot clobber each other.
+  after the existence checks; the build then fails and leaves it untouched. There is
+  **no** directory fallback: where the platform or filesystem lacks an exclusive rename
+  (ENOSYS/EINVAL/ENOTSUP/EOPNOTSUPP), the build fails with `ExclusiveRenameUnsupported`
+  before anything is created at the destination, because a non-atomic fallback could
+  leave a half-populated output that blocks later builds. A preflight probe beside the
+  destination reports this in seconds, before the build starts. Use a local filesystem
+  such as APFS, ext4, xfs or btrfs. Other rename errors propagate. A failed build
+  removes only its own staging directory, so concurrent builds cannot clobber each other.
 - **`place`** verifies the whole bundle (digests, layouts, `bundle_id`) before loading
   the model. Nothing is published: no workflow or release uses this package yet.
 
