@@ -36,6 +36,8 @@ SNAPSHOT_URL = (
 )
 SNAPSHOT_SHA256 = "93072525b78fe9af096a1ce20faf94aaa2f82344ee45bf690bd7111cf8937d6f"
 FORMAT_VERSION = "2"
+GZIP_OS_OFFSET = 9  # RFC 1952: ID1 ID2 CM FLG MTIME(4) XFL OS
+GZIP_OS_UNKNOWN = 255
 OUTPUT = Path(__file__).with_name("ensembl_hgnc.tsv.gz")
 
 
@@ -65,7 +67,12 @@ def render(raw: bytes, *, source_url: str, source_date: str) -> bytes:
         "# license: HGNC data are freely available (https://www.genenames.org/about/license/)",
     ]
     body = "\n".join(header + ["ensembl_gene_id\tsymbol\tprev_symbols"] + ["\t".join(r) for r in rows])
-    return gzip.compress((body + "\n").encode("utf-8"), compresslevel=9, mtime=0)
+    packed = bytearray(gzip.compress((body + "\n").encode("utf-8"), compresslevel=9, mtime=0))
+    # The gzip header's OS byte depends on the platform/Python that wrote it
+    # (RFC 1952 §2.3.1); pin it to 255 ("unknown") so rebuilds are
+    # byte-identical everywhere. The CRC covers only the data, not the header.
+    packed[GZIP_OS_OFFSET] = GZIP_OS_UNKNOWN
+    return bytes(packed)
 
 
 def build(

@@ -66,6 +66,38 @@ CREATE TABLE IF NOT EXISTS {SAMPLE_RUNS_TABLE} (
 )
 """
 
+# (existence check, DDL, MySQL errno meaning "already exists").
+SCHEMA_UPGRADES: Tuple[Tuple[str, str, int], ...] = (
+    (f"SHOW COLUMNS FROM {SAMPLE_RUNS_TABLE} LIKE 'deletion_requested_at'",
+     f"ALTER TABLE {SAMPLE_RUNS_TABLE} ADD COLUMN deletion_requested_at DATETIME(6) NULL",
+     1060),
+    (f"SHOW INDEX FROM {SAMPLE_RUNS_TABLE} WHERE Key_name = 'idx_expression_context_sample_runs_created'",
+     f"ALTER TABLE {SAMPLE_RUNS_TABLE} ADD INDEX idx_expression_context_sample_runs_created "
+     "(created_at, id)",
+     1061),
+    (f"SHOW INDEX FROM {SAMPLE_RUNS_TABLE} WHERE Key_name = 'idx_expression_context_sample_runs_deletion'",
+     f"ALTER TABLE {SAMPLE_RUNS_TABLE} ADD INDEX idx_expression_context_sample_runs_deletion "
+     "(deletion_requested_at, created_at, id)",
+     1061),
+)
+
+# Before the marker existed, pending deletion was a 'deleting' status. Its
+# prior analysis state is unknown; such runs are hidden and about to go, so
+# 'uploaded' is only a placeholder that keeps status within the four states.
+BACKFILL_LEGACY_DELETING_SQL = (
+    f"UPDATE {SAMPLE_RUNS_TABLE} "
+    "SET deletion_requested_at = COALESCE(deletion_requested_at, updated_at), status = 'uploaded' "
+    "WHERE status = 'deleting'"
+)
+
+
+def _mysql_errno(exc: Exception) -> Any:
+    errno = getattr(exc, "errno", None)
+    if errno is None and getattr(exc, "args", None):
+        errno = exc.args[0]
+    return errno
+
+
 _COLUMNS = (
     "id, owner, sample_id, cancer_type_raw, cancer_type_resolved, assay, notes, gene_id_type, "
     "value_column, n_genes, n_unmapped, warnings_json, report_json, status, original_filename, "
@@ -178,9 +210,24 @@ class MySQLSampleRunStore:
         self._pool = pool
 
     async def ensure_schema(self) -> None:
+        """Create the table, then upgrade one created by an earlier version of
+        this module (idempotent; the same pattern as the module's main store):
+        add ``deletion_requested_at`` and the paging indexes if missing, and
+        turn legacy ``status = 'deleting'`` rows into pending deletions."""
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute(CREATE_SAMPLE_RUNS_SQL)
+                for check, ddl, duplicate in SCHEMA_UPGRADES:
+                    await cursor.execute(check)
+                    if await cursor.fetchone():
+                        continue
+                    try:
+                        await cursor.execute(ddl)
+                    except Exception as exc:
+                        # Swallow ONLY "already there" (a concurrent upgrade).
+                        if _mysql_errno(exc) != duplicate:
+                            raise
+                await cursor.execute(BACKFILL_LEGACY_DELETING_SQL)
 
     @staticmethod
     def _row(row: Tuple[Any, ...]) -> SampleRunRecord:
