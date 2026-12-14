@@ -1113,3 +1113,53 @@ def test_column_override_form_fields(harness, client):
     response = upload(client, data=ambiguous, value_column="x" * 256)
     assert response.status_code == 422 and "value_column is longer than 255" in response.text
     assert len(harness.store.runs) == 1
+
+
+@pytest.mark.parametrize("header,spec,message", [
+    ("gene,TPM,counts", "3", "conflicts with the TPM-labelled column"),
+    ("gene,TPM,counts", "counts", "conflicts with the TPM-labelled column"),
+    ("gene,TPM,sample.TPM", "2", "several TPM columns"),
+])
+def test_value_override_respects_tpm_labels(harness, client, header, spec, message):
+    data = (header + "\n" + "".join(f"GENE{i},{TPM},7\n" for i in range(N))).encode()
+    response = upload(client, data=data, name="sample.csv", value_column=spec)
+    assert response.status_code == 422
+    report = response.json()["detail"]["report"]
+    assert report["accepted"] is False
+    assert message in report["errors"][0]
+    assert not harness.store.runs
+
+
+@pytest.mark.parametrize("first,field,spec", [
+    ("?,oops", "value_column", "oops"),
+    ("GENE0,oops", "value_column", "oops"),
+    ("GENE0,oops", "gene_column", "GENE0"),
+])
+def test_named_override_cannot_make_first_row_a_header(client, first, field, spec):
+    data = (first + "\n" + "".join(f"GENE{i},{TPM}\n" for i in range(N))).encode()
+    response = upload(client, data=data, name="sample.csv", **{field: spec})
+    assert response.status_code == 422
+    report = response.json()["detail"]["report"]
+    assert report["accepted"] is False
+    assert report["has_header"] is False
+    assert "first row is not a header" in report["errors"][0]
+
+
+@pytest.mark.parametrize("field", ["gene_column", "value_column"])
+@pytest.mark.parametrize("spec,message", [
+    ("²", "unsigned ASCII column number"),
+    ("٣", "unsigned ASCII column number"),
+    ("-1", "unsigned ASCII column number"),
+    ("0", "out of range"),
+    ("9", "out of range"),
+    ("9" * 255, "out of range"),
+    ("9" * 256, "longer than 255 characters"),
+    ("unknown", "no header column has that name"),
+    ("?!", "no header column has that name"),
+])
+def test_malformed_column_override_returns_validation_report(client, field, spec, message):
+    response = upload(client, **{field: spec})
+    assert response.status_code == 422
+    report = response.json()["detail"]["report"]
+    assert report["accepted"] is False
+    assert message in report["errors"][0]

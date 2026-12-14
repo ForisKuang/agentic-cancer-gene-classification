@@ -73,6 +73,7 @@ MAX_UNMAPPED_EXAMPLES = 10
 INFLATE_CHUNK_BYTES = 64 * 1024
 # Stored column labels must fit expression_context_sample_runs.value_column.
 MAX_LABEL_CHARS = 255
+MAX_COLUMN_SPEC_CHARS = 255
 DELIMITER_SAMPLE_CHARS = 256 * 1024
 DELIMITER_SAMPLE_RECORDS = 200
 
@@ -481,27 +482,35 @@ def _override_gene_type(col: _Column, mapper: GeneMapper) -> Optional[str]:
     return max(shapes, key=lambda t: (_coverage(col, t, mapper), _TYPE_PREFERENCE[t]))
 
 
-def _resolve_column_spec(
-    spec: str, names: Optional[Sequence[str]], width: int, what: str
-) -> Tuple[Optional[int], bool, Optional[str]]:
-    """(0-based index, given by name?, error) for a ``gene_column`` /
-    ``value_column`` override: a 1-based index or a header name."""
-    spec = spec.strip()
-    if spec.isdigit():
-        index = int(spec) - 1
-        if not 0 <= index < width:
-            return None, False, f"{what} {spec} is out of range: the file has {width} columns."
-        return index, False, None
+_COLUMN_NUMBER = re.compile(r"[0-9]+")  # ASCII only: not '²', '٣', …
+
+
+def _column_number(spec: str, width: int, what: str) -> Tuple[Optional[int], Optional[str]]:
+    """(0-based index, error) for a 1-based column-number override; (None,
+    None) when ``spec`` is not a number (then it is a header name)."""
+    if not _COLUMN_NUMBER.fullmatch(spec):
+        return None, None
+    index = int(spec) - 1
+    if not 0 <= index < width:
+        return None, f"{what} {spec} is out of range: the file has {width} columns."
+    return index, None
+
+
+def _column_name(spec: str, names: Optional[Sequence[str]], what: str) -> Tuple[Optional[int], Optional[str]]:
+    """(0-based index, error) for a header-name override. A name resolves only
+    against a row 1 that is a header on its own evidence (rule B): naming a
+    column never makes a data row a header."""
     if names is None:
-        return None, True, (f"{what} {spec!r} names a header column, but the first row "
-                            "doesn't fit the table as a header row.")
+        return None, (f"{what} {spec!r} names a header column, but the first row is not a "
+                      "header (it was read as data); choose the column by its 1-based number, "
+                      "or label the columns, e.g. 'gene' and 'TPM'.")
     exact = [i for i, name in enumerate(names) if name == spec]
     folded = [i for i, name in enumerate(names) if name.lower() == spec.lower()]
     matches = exact or folded
     if len(matches) != 1:
         found = "no" if not matches else "several"
-        return None, True, f"{what} {spec!r}: {found} header column has that name."
-    return matches[0], True, None
+        return None, f"{what} {spec!r}: {found} header column has that name."
+    return matches[0], None
 
 
 def _select_layout(
@@ -513,16 +522,21 @@ def _select_layout(
 ) -> Union[_Layout, str]:
     """The gene and value columns (rule A), or why none can be chosen.
     ``names`` are the header labels (None: no header row); explicit indexes
-    (user overrides) win."""
-    # 1. The value column: an override, else an explicit TPM label — resolved
-    #    before any look at the values, so a TPM column with bad values is
-    #    still *the* value column (and fails validation) — else below.
-    if value_index is None and names is not None:
+    (user overrides) apply subject to the TPM label rule."""
+    # 1. The value column: an explicit TPM label, resolved first in every case
+    #    and before any look at the values, so a TPM column with bad values is
+    #    still *the* value column (and fails validation). An override only
+    #    chooses among columns when no column is labelled TPM.
+    if names is not None:
         tpm = [i for i, name in enumerate(names) if name and _TPM_HEADER.search(name.lower())]
         if len(tpm) > 1:
             labels = ", ".join(repr(names[i]) for i in tpm)
             return f"Ambiguous value column: several TPM columns ({labels}); upload one."
         if tpm:
+            if value_index is not None and value_index != tpm[0]:
+                return (f"Value column override {_label(names, value_index)!r} conflicts with "
+                        f"the TPM-labelled column {names[tpm[0]]!r}: a file with a TPM column "
+                        "must use it (fix its values, or upload only the column you mean).")
             value_index = tpm[0]
     if gene_index is not None and gene_index == value_index:
         return "The gene column and the value column must be different columns."
@@ -607,7 +621,7 @@ def parse_expression_file(
 ) -> ParsedSample:
     """Parse, validate and normalize; raises ``SampleFileError`` on rejection.
     ``gene_column`` / ``value_column`` (a header name or a 1-based index)
-    override the detected columns."""
+    override the detected columns subject to the TPM label rule."""
     _, gz = split_filename(filename)
     if gz or data[:2] == b"\x1f\x8b":
         if data[:2] != b"\x1f\x8b":
@@ -653,25 +667,31 @@ def parse_expression_file(
     else:
         candidate_names = None
 
-    # Explicit overrides win (validated).
+    # Overrides (validated). Column numbers resolve now; header names only
+    # once rule B has decided, on its own evidence, that row 1 is a header.
     override: Dict[str, Optional[int]] = {"gene": None, "value": None}
-    named_override = False
+    by_name: Dict[str, Tuple[str, str]] = {}
     for key, spec, what in (("gene", gene_column, "Gene column"),
                             ("value", value_column, "Value column")):
-        if spec is None or not spec.strip():
+        spec = (spec or "").strip()
+        if not spec:
             continue
-        index, by_name, problem = _resolve_column_spec(spec, candidate_names, width, what)
+        if len(spec) > MAX_COLUMN_SPEC_CHARS:
+            raise _reject(f"{key}_column is longer than {MAX_COLUMN_SPEC_CHARS} characters.", **fields)
+        if spec.lstrip("+-").isdigit() and not _COLUMN_NUMBER.fullmatch(spec):
+            raise _reject(f"{what} must use an unsigned ASCII column number or a header name.", **fields)
+        index, problem = _column_number(spec, width, what)
         if problem:
             raise _reject(problem, **fields)
+        if index is None:
+            by_name[key] = (spec, what)
         override[key] = index
-        named_override = named_override or by_name
-    fields["columns_from"] = "override" if any(v is not None for v in override.values()) else "detected"
+    fields["columns_from"] = "override" if (by_name or any(
+        v is not None for v in override.values())) else "detected"
 
     # Rule B: is the first record a header?
     if candidate_names is None:
         has_header = False
-    elif named_override:
-        has_header = True
     else:
         inferred_gene = override["gene"]
         if inferred_gene is None:
@@ -681,6 +701,11 @@ def parse_expression_file(
             inferred_gene = shape_best.column.index if isinstance(shape_best, _Candidate) else None
         has_header = _row1_is_header(first, inferred_gene, r_style, mapper)
     fields["has_header"] = has_header
+    for key, (spec, what) in by_name.items():
+        index, problem = _column_name(spec, candidate_names if has_header else None, what)
+        if problem:
+            raise _reject(problem, **fields)
+        override[key] = index
 
     # Rule A: the columns, under that decision.
     names_for_layout = candidate_names if has_header else None

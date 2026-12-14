@@ -830,3 +830,30 @@ def test_valid_multiline_quoted_annotation_is_accepted():
     body = body.replace(b"GENE5,100.0,plain\n", b'GENE5,100.0,"two\nlines, with ""quotes"""\n')
     result = parse(body, "s.csv")
     assert result.report.n_rows == N and result.normalized["GENE5"] == TPM
+
+
+@pytest.mark.parametrize("spec", ["2", "TPM"])
+def test_override_selecting_labelled_tpm_validates_first_data_row(spec):
+    rows = [(s, "oops" if i == 0 else TPM, 7) for i, s in enumerate(symbols())]
+    report = report_of(table(rows, header=("gene", "TPM", "counts")), value_column=spec)
+    assert report.value_column == "TPM"
+    assert report.errors[0].startswith("line 2: missing or non-numeric value 'oops'")
+
+
+@pytest.mark.parametrize("overrides", [
+    {"gene_column": "probe", "value_column": "sample_1"},
+    {"gene_column": "1", "value_column": "sample_1"},
+])
+def test_named_overrides_accept_independent_generic_header(overrides):
+    result = parse(table([(s, TPM) for s in symbols()], header=("probe", "sample_1")), **overrides)
+    assert result.report.has_header is True
+    assert result.report.value_column == "sample_1"
+    assert result.normalized["GENE0"] == TPM
+
+
+@pytest.mark.parametrize("first", [b"?,oops\n", b"TP53,oops\n", b"TP53\n"])
+def test_numbered_overrides_validate_first_headerless_record(first):
+    data = first + table([(s, TPM) for s in symbols()], sep=",")
+    report = report_of(data, "s.csv", m=with_tp53(), gene_column="1", value_column="2")
+    assert report.has_header is False
+    assert report.errors[0].startswith("line 1:")
