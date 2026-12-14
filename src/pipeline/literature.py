@@ -2179,6 +2179,16 @@ async def _efetch(
     simply absent), and re-verifies an empty cache hit live (it may be a
     lenient caller's malformed response). The default (lenient) path is
     unchanged.
+
+    Both flags together (no caller does this today):
+    - every LIVE response runs through both validators: fail_closed's
+      PubmedArticleSet/child-element check, then strict's root/<ERROR> check
+      and coverage check;
+    - strict decides caching and retries: the separate versioned strict cache
+      key, and the incomplete-response retries that discard the whole chunk.
+      A strict cache HIT is returned without any live validation;
+    - fail_closed's live re-check of an empty cache hit (on the shared
+      pubmed:efetch:v2 key) applies only outside strict mode.
     """
     records = []
     for start in range(0, len(pmids), 200):
