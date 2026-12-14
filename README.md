@@ -1003,6 +1003,7 @@ How `DB_URL`'s query string is read (names and values are case-insensitive):
 | `allowPublicKeyRetrieval` (`true` or `false`) | startup fails unless the URL also turns TLS on | accepted (no effect over TLS) |
 | `user`, `password`, or `user[:password]@` in the URL | startup fails (use `DB_USERNAME`/`DB_PASSWORD` or `MYSQL_USER`/`MYSQL_PASSWORD`) | same |
 | `;` in the query, a `#` fragment, several hosts, a bad port | startup fails | same |
+| a host that isn't a DNS name, IPv4 address or bracketed IPv6 address; a database path other than letters, digits, `_`, `$`, `-`; whitespace, control or non-ASCII characters; a percent-encoded or malformed parameter name | startup fails | same |
 
 - `REQUIRED` and `VERIFY_CA` are upgraded to full certificate and hostname
   verification: ACGC has no encrypt-without-verify mode (and rejects
@@ -1021,7 +1022,9 @@ How `DB_URL`'s query string is read (names and values are case-insensitive):
   token for `characterEncoding`/`serverTimezone`): `characterEncoding`,
   `useUnicode`, `serverTimezone`, `connectTimeout`, `autoReconnect`.
 - `DB_URL` errors and logs never include the URL, a parameter value or
-  credentials: only parameter names and a fixed description.
+  credentials: only syntax-checked parameter names
+  (`[A-Za-z][A-Za-z0-9_.-]*`, never percent-decoded) and a fixed description.
+  Names and values match case-insensitively over ASCII only.
 - A bracketed IPv6 host (`jdbc:mysql://[::1]:3306`) is unbracketed.
 - If TLS is requested but the CA bundle can't be loaded (e.g. the baked bundle
   is missing outside the image), startup fails naming the path.
