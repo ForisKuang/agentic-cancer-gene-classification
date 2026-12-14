@@ -221,6 +221,10 @@ class Settings(BaseSettings):
     # over MYSQL_HOST/MYSQL_PORT. DB_USERNAME/DB_PASSWORD similarly take
     # precedence over MYSQL_USER/MYSQL_PASSWORD when set. MYSQL_DATABASE
     # is unaffected — a JDBC URL identifies a server, not a database.
+    # Its query string is honoured, not dropped: `?sslMode=VERIFY_IDENTITY`
+    # (or VERIFY_CA/REQUIRED, all fully verified) turns on MySQL TLS with the
+    # baked RDS bundle; an unsupported parameter fails startup. See
+    # src/mysql_tls.py (resolve_mysql_tls) for the full rules.
     db_url: str = ""
     db_username: str = ""
     db_password: str = ""
@@ -228,9 +232,11 @@ class Settings(BaseSettings):
     # Optional verified TLS for MySQL: path to a PEM CA bundle (e.g. the RDS
     # global bundle, /app/certs/rds-global-bundle.pem in the image). When set,
     # connections require TLS with certificate + hostname verification and a
-    # server not offering TLS is refused before authentication; empty (the
-    # default) leaves them as-is.
-    # See src/mysql_tls.py.
+    # server not offering TLS is refused before authentication. It also picks
+    # the bundle when DB_URL's sslMode requests TLS, and a URL saying
+    # sslMode=DISABLED can't turn it off. Empty (the default) leaves TLS to
+    # DB_URL's sslMode (off when absent). Never read this directly to decide
+    # TLS: use src.mysql_tls.mysql_connection_kwargs / effective_mysql_tls.
     mysql_ssl_ca: str = ""
 
     # Upper bound on how long startup schema changes to `runs` wait for the

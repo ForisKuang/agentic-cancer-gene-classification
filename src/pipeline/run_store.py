@@ -23,7 +23,12 @@ import pymysql
 from src.api_keys import ApiKeyRecord
 from src.config import settings
 from src.models.schema import GeneAnnotation, PMIDEvidenceRecord
-from src.mysql_tls import create_mysql_pool, mysql_tls_kwargs, verify_pool_tls
+from src.mysql_tls import (
+    create_mysql_pool,
+    mysql_connection_kwargs,
+    parse_jdbc_mysql_url,
+    verify_pool_tls,
+)
 from src.pipeline.curation_store import CurationStoreMixin
 from src.pipeline.user_store import UserStoreMixin
 
@@ -177,16 +182,12 @@ def _from_mysql_datetime(value: datetime | None) -> datetime | None:
 
 def _parse_jdbc_mysql_host_port(url: str) -> tuple[str, int]:
     """Parse host and port from a jdbc:mysql:// URL, e.g.
-    "jdbc:mysql://host:3306" or "jdbc:mysql://host:3306/dbname?useSSL=false".
+    "jdbc:mysql://host:3306" or "jdbc:mysql://host:3306/dbname?sslMode=REQUIRED".
+    The query string is validated (and its TLS request honoured) by
+    mysql_tls.mysql_connection_kwargs, not here.
     """
-    prefix = "jdbc:mysql://"
-    if not url.startswith(prefix):
-        raise ValueError(f"Expected a jdbc:mysql:// URL, got {url!r}")
-    host_port = url[len(prefix) :].split("/", 1)[0].split("?", 1)[0]
-    host, sep, port = host_port.rpartition(":")
-    if not sep:
-        raise ValueError(f"jdbc:mysql URL missing port: {url!r}")
-    return host, int(port)
+    parsed = parse_jdbc_mysql_url(url)
+    return parsed.host, parsed.port
 
 
 def _normalize_cache_tumor_type(tumor_type: Optional[str]) -> str:
@@ -276,19 +277,9 @@ def _mysql_errno(exc: pymysql.err.MySQLError) -> Optional[int]:
 
 
 def _mysql_connection_kwargs() -> Dict[str, Any]:
-    if settings.db_url:
-        host, port = _parse_jdbc_mysql_host_port(settings.db_url)
-    else:
-        host, port = settings.mysql_host, settings.mysql_port
-    return {
-        "host": host,
-        "port": port,
-        "user": settings.db_username or settings.mysql_user,
-        "password": settings.db_password or settings.mysql_password,
-        "db": settings.mysql_database,
-        # Empty unless MYSQL_SSL_CA is set; raises if that bundle can't be loaded.
-        **mysql_tls_kwargs(settings.mysql_ssl_ca),
-    }
+    # No "ssl" unless MySQL TLS is on (MYSQL_SSL_CA or DB_URL sslMode); raises
+    # if the CA bundle can't be loaded or DB_URL has an unsupported parameter.
+    return mysql_connection_kwargs(settings)
 
 
 class RunsSchemaUpgradeError(RuntimeError):
@@ -306,7 +297,7 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
 
     @classmethod
     async def create(cls) -> "RunStore":
-        # aiomysql.create_pool itself unless MYSQL_SSL_CA is set.
+        # aiomysql.create_pool itself unless MySQL TLS is on.
         connection_kwargs = _mysql_connection_kwargs()
         pool = await create_mysql_pool(
             **connection_kwargs,
@@ -317,7 +308,7 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
         )
         store = cls(pool, connection_kwargs)
         try:
-            if settings.mysql_ssl_ca:
+            if connection_kwargs.get("ssl"):
                 await verify_pool_tls(pool)
             await store._ensure_schema()
         except BaseException:

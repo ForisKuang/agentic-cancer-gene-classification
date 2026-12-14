@@ -126,32 +126,12 @@ def _naive_utc(value: datetime) -> datetime:
 
 
 def mysql_connection_kwargs(acgc_settings: Any) -> Dict[str, Any]:
-    """Connection kwargs from ACGC's public settings, same precedence as the
-    RunStore uses: DB_URL (jdbc:mysql://host:port[/db][?...]) and
-    DB_USERNAME/DB_PASSWORD win over MYSQL_HOST/PORT/USER/PASSWORD."""
-    from src.mysql_tls import mysql_tls_kwargs
+    """Connection kwargs from ACGC's public settings: the same function the
+    RunStore uses (src.mysql_tls.mysql_connection_kwargs), so DB_URL/MYSQL_*
+    precedence and the TLS decision (MYSQL_SSL_CA or DB_URL sslMode) match."""
+    from src.mysql_tls import mysql_connection_kwargs as acgc_mysql_connection_kwargs
 
-    db_url = (acgc_settings.db_url or "").strip()
-    if db_url:
-        prefix = "jdbc:mysql://"
-        if not db_url.startswith(prefix):
-            raise ValueError(f"Expected a jdbc:mysql:// URL, got {db_url!r}")
-        host_port = db_url[len(prefix):].split("/", 1)[0].split("?", 1)[0]
-        host, sep, port = host_port.rpartition(":")
-        if not sep:
-            raise ValueError(f"jdbc:mysql URL missing port: {db_url!r}")
-        port_number = int(port)
-    else:
-        host, port_number = acgc_settings.mysql_host, acgc_settings.mysql_port
-    return {
-        "host": host,
-        "port": port_number,
-        "user": acgc_settings.db_username or acgc_settings.mysql_user,
-        "password": acgc_settings.db_password or acgc_settings.mysql_password,
-        "db": acgc_settings.mysql_database,
-        # Same optional TLS as the RunStore (MYSQL_SSL_CA); empty when unset.
-        **mysql_tls_kwargs(acgc_settings.mysql_ssl_ca),
-    }
+    return acgc_mysql_connection_kwargs(acgc_settings)
 
 
 class ExpressionContextStore(Protocol):
@@ -516,15 +496,16 @@ class MySQLExpressionContextStore:
         from src.config import settings as acgc_settings
         from src.mysql_tls import create_mysql_pool, verify_pool_tls
 
-        # aiomysql.create_pool itself unless MYSQL_SSL_CA is set.
+        # aiomysql.create_pool itself unless MySQL TLS is on.
+        connection_kwargs = mysql_connection_kwargs(acgc_settings)
         pool = await create_mysql_pool(
-            **mysql_connection_kwargs(acgc_settings),
+            **connection_kwargs,
             autocommit=True,
             minsize=1,
             maxsize=maxsize,
             pool_recycle=acgc_settings.mysql_pool_recycle_seconds,
         )
-        if acgc_settings.mysql_ssl_ca:
+        if connection_kwargs.get("ssl"):
             try:
                 await verify_pool_tls(pool)
             except BaseException:
