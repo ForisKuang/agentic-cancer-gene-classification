@@ -14,7 +14,7 @@ import re
 from datetime import timedelta
 from typing import Literal, Optional
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BUNDLE_TAG_PREFIX = "expression-stats-"
@@ -35,6 +35,9 @@ class ExpressionContextSettings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # Only samples_dir has an alias (EXPRESSION_SAMPLES_DIR); this lets
+        # code and tests pass it by field name too.
+        populate_by_name=True,
     )
 
     # Off by default: no routes, no tables, no outbound calls, no startup work.
@@ -129,6 +132,24 @@ class ExpressionContextSettings(BaseSettings):
 
     history_max_limit: int = Field(default=100, ge=1)
 
+    # ------------------------------------------------------- sample uploads
+    # Curator upload of per-sample RNA-seq expression (sample_runs/). Off by
+    # default; needs EXPRESSION_CONTEXT_ENABLED too.
+    samples_enabled: bool = False
+    # Private directory for uploaded and normalized files (required when
+    # samples are enabled; never served statically). EXPRESSION_SAMPLES_DIR,
+    # or EXPRESSION_CONTEXT_SAMPLES_DIR.
+    samples_dir: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("EXPRESSION_SAMPLES_DIR", "EXPRESSION_CONTEXT_SAMPLES_DIR"),
+    )
+    # Largest accepted upload (bytes, as uploaded) and largest gunzipped size.
+    samples_max_upload_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
+    samples_max_decompressed_bytes: int = Field(default=256 * 1024 * 1024, ge=1024)
+    # Runs (rows and files) older than this many days are purged hourly;
+    # 0 keeps everything.
+    samples_retention_days: int = Field(default=0, ge=0)
+
     @field_validator("releases_repo")
     @classmethod
     def _check_repo(cls, value: str) -> str:
@@ -163,6 +184,19 @@ class ExpressionContextSettings(BaseSettings):
         if not value.startswith("https://"):
             raise ValueError("EXPRESSION_CONTEXT_GITHUB_API_URL must be an https:// URL")
         return value
+
+    @field_validator("samples_dir")
+    @classmethod
+    def _blank_samples_dir_is_none(cls, value: Optional[str]) -> Optional[str]:
+        return value.strip() if value and value.strip() else None
+
+    @model_validator(mode="after")
+    def _check_samples(self) -> "ExpressionContextSettings":
+        if self.enabled and self.samples_enabled and not self.samples_dir:
+            raise ValueError(
+                "EXPRESSION_SAMPLES_DIR must be set when EXPRESSION_CONTEXT_SAMPLES_ENABLED is true"
+            )
+        return self
 
     @property
     def min_check_period_seconds(self) -> float:
