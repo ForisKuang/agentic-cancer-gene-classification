@@ -1,17 +1,23 @@
 """Build ``ensembl_hgnc.tsv.gz`` (Ensembl gene id → HGNC symbol) from HGNC.
 
-Usage (run by hand when refreshing the mapping; never at runtime)::
+Reproducible: the source is an immutable HGNC *monthly archive* snapshot,
+pinned below by URL and SHA-256 (verified before anything is built), and the
+output embeds no build time (gzip ``mtime=0``, rows sorted), so the same
+snapshot always yields byte-identical output. Run by hand when refreshing the
+mapping; never at runtime::
 
-    curl -sSfLO https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt
-    python -m src.expression_context.sample_runs.build_ensembl_map hgnc_complete_set.txt \\
-        --source-date 2026-12-08
+    curl -sSfLO https://storage.googleapis.com/public-download-files/hgnc/archive/archive/monthly/tsv/hgnc_complete_set_2026-12-01.txt
+    python -m src.expression_context.sample_runs.build_ensembl_map hgnc_complete_set_2026-12-01.txt
+
+To move to a newer snapshot, update ``SNAPSHOT_DATE`` and ``SNAPSHOT_SHA256``
+(``shasum -a 256`` of the downloaded file) together.
 
 The output keeps only Approved HGNC genes that have an Ensembl gene id:
 ``ensembl_gene_id<TAB>symbol<TAB>previous symbols (|-separated)``. Previous
 symbols let the loader land on the symbol a statistics bundle uses when the
-bundle predates a rename. ``#`` header lines carry the provenance (source URL,
-source date, source SHA-256, row count, format version); the loader exposes
-them as ``ensembl_map_provenance()``.
+bundle predates a rename. ``#`` header lines carry the provenance (snapshot
+URL, date and SHA-256, row count, format version); the loader exposes them as
+``ensembl_map_provenance()``.
 """
 
 from __future__ import annotations
@@ -20,18 +26,25 @@ import argparse
 import csv
 import gzip
 import hashlib
-from datetime import date
+import sys
 from pathlib import Path
 
-SOURCE_URL = (
-    "https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt"
+SNAPSHOT_DATE = "2026-12-01"
+SNAPSHOT_URL = (
+    "https://storage.googleapis.com/public-download-files/hgnc/archive/archive/monthly/tsv/"
+    f"hgnc_complete_set_{SNAPSHOT_DATE}.txt"
 )
-FORMAT_VERSION = "1"
+SNAPSHOT_SHA256 = "93072525b78fe9af096a1ce20faf94aaa2f82344ee45bf690bd7111cf8937d6f"
+FORMAT_VERSION = "2"
 OUTPUT = Path(__file__).with_name("ensembl_hgnc.tsv.gz")
 
 
-def build(source: Path, source_date: str, output: Path = OUTPUT) -> int:
-    raw = source.read_bytes()
+class SnapshotMismatch(ValueError):
+    pass
+
+
+def render(raw: bytes, *, source_url: str, source_date: str) -> bytes:
+    """The gzipped mapping for HGNC complete-set bytes (deterministic)."""
     rows = []
     reader = csv.DictReader(raw.decode("utf-8").splitlines(), delimiter="\t")
     for row in reader:
@@ -45,25 +58,46 @@ def build(source: Path, source_date: str, output: Path = OUTPUT) -> int:
     header = [
         "# Ensembl gene id -> HGNC approved symbol (+ previous symbols)",
         f"# format_version: {FORMAT_VERSION}",
-        f"# source: {SOURCE_URL}",
+        f"# source: {source_url}",
         f"# source_date: {source_date}",
         f"# source_sha256: {hashlib.sha256(raw).hexdigest()}",
-        f"# built: {date.today().isoformat()}",
         f"# rows: {len(rows)}",
         "# license: HGNC data are freely available (https://www.genenames.org/about/license/)",
     ]
     body = "\n".join(header + ["ensembl_gene_id\tsymbol\tprev_symbols"] + ["\t".join(r) for r in rows])
-    output.write_bytes(gzip.compress((body + "\n").encode("utf-8"), compresslevel=9, mtime=0))
-    return len(rows)
+    return gzip.compress((body + "\n").encode("utf-8"), compresslevel=9, mtime=0)
+
+
+def build(
+    source: Path,
+    output: Path = OUTPUT,
+    *,
+    expected_sha256: str = SNAPSHOT_SHA256,
+    source_url: str = SNAPSHOT_URL,
+    source_date: str = SNAPSHOT_DATE,
+) -> bytes:
+    """Verify ``source`` against the pinned digest, then write ``output``."""
+    raw = source.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != expected_sha256:
+        raise SnapshotMismatch(
+            f"{source} has SHA-256 {digest}, expected {expected_sha256} ({source_url})"
+        )
+    data = render(raw, source_url=source_url, source_date=source_date)
+    output.write_bytes(data)
+    return data
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("source", type=Path, help="hgnc_complete_set.txt")
-    parser.add_argument("--source-date", required=True, help="the HGNC file's date (YYYY-MM-DD)")
+    parser.add_argument("source", type=Path, help=f"hgnc_complete_set_{SNAPSHOT_DATE}.txt")
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args()
-    print(build(args.source, args.source_date, args.output))
+    try:
+        data = build(args.source, args.output)
+    except SnapshotMismatch as exc:
+        sys.exit(str(exc))
+    print(f"wrote {args.output} ({len(data)} bytes)")
 
 
 if __name__ == "__main__":
