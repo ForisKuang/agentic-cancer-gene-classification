@@ -315,9 +315,13 @@ async function testPrivateImpactForm() {
     [`GET ${url}`]: response({ impact_sample_id: "DNA-X", assay: unsafe, oncotree_code: "GBM", oncokb_tumor_type: "GB",
       confirmed_by: "curator@example.org", confirmed_at: "2026-01-02T03:04:05Z",
       mutations: {status: "assessed", excluded_count: 3, findings: [{oncokb:{status: "failed"}}, {oncokb:{status:"not_annotated", reason:"unknown_gene"}}]},
-      cnas: {status: "not_assessed"}, svs: {status: "assessed",
-        findings: [{gene1: "EML4", gene2: "ALK", oncokb:{caution: "out_of_frame"}}]},
-      amplification: {ERBB2: "amplified", EGFR: "not_amplified", MET: "not_assessed"} }),
+      cnas: {status: "assessed", findings: [
+        {gene:"MET", change:"conflicting", sources:[{gene:"MET",value:2},{gene:"OLDMET",value:-2}]},
+        {gene:"KMT2D", change:"deletion", sources:[{gene:"MLL2",value:0},{gene:"KMT2D",value:-2}]},
+      ]}, svs: {status: "assessed",
+        findings: [{gene1: "EML4", gene2: "ALK", oncokb:{caution: "out_of_frame"}},
+          {gene1:"EGFR",gene2:"EGFR",sv_type:"DUPLICATION",oncokb:{queried_as_deletion:true}}]},
+      amplification: {ERBB2: "amplified", EGFR: "not_amplified", MET: "conflicting"} }),
     [`PUT ${url}`]: response({ detail: unsafe }, 422),
     [`DELETE ${url}`]: response(null, 204),
   }, { confirm: () => true });
@@ -330,8 +334,8 @@ async function testPrivateImpactForm() {
   assert.strictEqual(form.getAttribute("action"), url);
   assert.ok(form.text.includes(unsafe));
   for (const text of ["curator@example.org", "2026-01-02T03:04:05Z", "Mutations: assessed",
-    "CNAs: not assessed", "MSI: not assessed", "ERBB2: amplified", "EGFR: not amplified",
-    "MET: not assessed", "3 excluded", "1 failed", "GBM → GB", "unknown gene", "EML4–ALK: out of frame"]) {
+    "CNAs: assessed", "MSI: not assessed", "ERBB2: amplified", "EGFR: not amplified",
+    "MET: conflicting", "MET: conflicting (MET=2, OLDMET=-2)", "KMT2D: deletion (MLL2=0, KMT2D=-2)", "EGFR duplication queried as a deletion", "3 excluded", "1 failed", "GBM → GB", "unknown gene", "EML4–ALK: out of frame"]) {
     assert.ok(form.text.includes(text), text);
   }
   const unknown = env({

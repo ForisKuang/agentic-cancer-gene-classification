@@ -1513,7 +1513,20 @@
           sections.push(label + (assessed ? ": assessed" : ": not assessed"));
           for (const item of section?.findings || []) {
             const ann = item.oncokb;
-            if (ann?.status === "failed") failed++;
+            if (ann?.status === "failed") {
+              failed++;
+              if (ann.retryable) {
+                const reason = (ann.reason || "failed") + " (retryable)";
+                reasons.set(reason, (reasons.get(reason) || 0) + 1);
+              }
+            }
+            if (key === "cnas" && (item.sources?.length || item.change === "conflicting")) {
+              const sources = (item.sources || []).map(s => s.gene + "=" + (s.value ?? s.change));
+              line(item.gene + ": " + item.change + (sources.length ? " (" + sources.join(", ") + ")" : ""));
+            }
+            if (ann?.queried_as_deletion) {
+              cautions.push(item.gene1 + " " + item.sv_type.toLowerCase() + " queried as a deletion");
+            }
             if (ann?.status === "not_annotated") {
               if (ann.reason === "pending") pending++;
               else {

@@ -9,11 +9,13 @@ from pathlib import Path
 import httpx
 
 from .models import CNA, SV, Annotation, ImpactRecord, Mutation
-from .symbols import GENES
+from .symbols import GENES, P14
 
 BASE = "https://www.oncokb.org/api/v1/annotate/"
 DEADLINE = 30
 BATCH_SIZE = 100
+# Up to 300 initial batches across the three 10,000-finding sections.
+MAX_REQUESTS = 320
 HERE = Path(__file__).parent
 
 
@@ -43,6 +45,18 @@ PROTEIN = re.compile(
 
 
 def _skip_reason(item, tumour):
+    if isinstance(item, CNA) and item.change == "conflicting":
+        return "conflicting"
+    if isinstance(item, Mutation) and (item.source_gene or item.gene).upper() in P14:
+        return "p14arf_reading_frame"
+    if item.gene_id_mismatch:
+        return "gene_id_mismatch"
+    if (
+        isinstance(item, Mutation)
+        and item.chromosome
+        and not re.fullmatch(r"(?:chr)?(?:[1-9]|1[0-9]|2[0-2]|X|Y|MT?)", item.chromosome)
+    ):
+        return "unknown_chromosome"
     if isinstance(item, (SV, Mutation)) and item.origin.lower() == "germline":
         return "germline"
     if tumour not in TUMOURS:
@@ -103,35 +117,61 @@ def prepare(record: ImpactRecord, token: str | None):
         item.oncokb = Annotation(caution=caution, reason=reason)
 
 
-async def _request(client, endpoint, payload):
+def _apply_result(item, result):
+    if not isinstance(result, dict) or not result.get("dataVersion"):
+        return
+    try:
+        item.oncokb = Annotation(
+            status="annotated",
+            data_version=result["dataVersion"],
+            highest_sensitive_level=result.get("highestSensitiveLevel"),
+            highest_resistance_level=result.get("highestResistanceLevel"),
+            oncogenic=result.get("oncogenic") or None,
+            caution=item.oncokb.caution,
+            queried_as_deletion=isinstance(item, SV)
+            and item.gene1 == item.gene2
+            and item.sv_type != "DELETION",
+        )
+    except ValueError:
+        return
+
+
+async def _request(client, endpoint, batch, budget):
+    """Publish each completed half before awaiting the other half."""
     for attempt in range(2):
+        if next(budget, None) is None:
+            for item, _ in batch:
+                item.oncokb.reason = "request_limit"
+            return
         delay = 0.15
         try:
-            response = await client.post(endpoint, json=payload)
-            if response.status_code == 400 and len(payload) > 1:
-                # Isolate a rejected alteration without changing result order
-                # or spawning extra workers. The same overall deadline applies.
-                middle = len(payload) // 2
-                results = []
-                for part in (payload[:middle], payload[middle:]):
-                    subset = await _request(client, endpoint, part)
-                    results.extend(subset if subset is not None else [None] * len(part))
-                return results
+            response = await client.post(endpoint, json=[payload for _, payload in batch])
+            if response.status_code == 400 and len(batch) > 1:
+                middle = len(batch) // 2
+                await _request(client, endpoint, batch[:middle], budget)
+                await _request(client, endpoint, batch[middle:], budget)
+                return
             if response.status_code == 429:
                 delay = max(0, float(response.headers.get("Retry-After", delay)))
             elif response.status_code < 500:
                 response.raise_for_status()
                 results = response.json()
-                if isinstance(results, list) and len(results) == len(payload):
-                    return results
-                return None
+                if isinstance(results, list) and len(results) == len(batch):
+                    for (item, _), result in zip(batch, results):
+                        item.oncokb.reason = "annotation_failed"
+                        item.oncokb.retryable = False
+                        _apply_result(item, result)
+                    return
+                break
         except httpx.TransportError:
             pass
         except (ValueError, httpx.HTTPError):
-            return None
+            break
         if not attempt:
             await asyncio.sleep(delay)
-    return None
+    for item, _ in batch:
+        item.oncokb.reason = "annotation_failed"
+        item.oncokb.retryable = False
 
 
 async def annotate(record: ImpactRecord, token: str | None):
@@ -144,7 +184,7 @@ async def annotate(record: ImpactRecord, token: str | None):
             payload["tumorType"] = record.oncokb_tumor_type
             groups[endpoint].append((item, payload))
             item.oncokb = Annotation(
-                status="failed", reason="deadline", caution=item.oncokb.caution
+                status="failed", reason="deadline", retryable=True, caution=item.oncokb.caution
             )
     if not groups:
         return
@@ -153,31 +193,18 @@ async def annotate(record: ImpactRecord, token: str | None):
         for endpoint, entries in groups.items()
         for batch in batched(entries, BATCH_SIZE)
     )
+    # next() consumes a slot without an await, shared by all four workers,
+    # recursive splits and transport retries.
+    budget = iter(range(MAX_REQUESTS))
 
     async def worker():
         for endpoint, batch in work:
             try:
-                results = await _request(client, endpoint, [payload for _, payload in batch])
+                await _request(client, endpoint, batch, budget)
             except Exception:
-                results = None
-            for i, (item, _) in enumerate(batch):
-                item.oncokb.reason = "annotation_failed"
-                if results is None:
-                    continue
-                result = results[i]
-                if not isinstance(result, dict) or not result.get("dataVersion"):
-                    continue
-                try:
-                    item.oncokb = Annotation(
-                        status="annotated",
-                        data_version=result["dataVersion"],
-                        highest_sensitive_level=result.get("highestSensitiveLevel"),
-                        highest_resistance_level=result.get("highestResistanceLevel"),
-                        oncogenic=result.get("oncogenic") or None,
-                        caution=item.oncokb.caution,
-                    )
-                except ValueError:
-                    continue
+                for item, _ in batch:
+                    if item.oncokb.reason == "deadline":
+                        item.oncokb.reason = "client_error"
 
     try:
         async with (

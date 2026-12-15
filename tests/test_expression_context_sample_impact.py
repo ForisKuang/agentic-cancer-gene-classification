@@ -615,3 +615,204 @@ def test_impact_doc_removal():
         .split("4. **")[1]
         .split("5. **")[0]
     )
+
+
+@pytest.mark.parametrize("layout", ["two", "wide", "json"])
+def test_alias_merge(paired, outbound, layout):
+    def submit(rows):
+        if layout == "json":
+            names = {
+                0: "neutral",
+                -2: "deletion",
+                -1.5: "deletion",
+                2: "amplification",
+                None: "not_assessed",
+            }
+            calls = [dict(gene=g, change=names[v], value=v) for g, v in rows]
+            return put(paired, doc=DOC | dict(cnas=dict(status="assessed", findings=calls)))
+        extra = "\tOTHER" if layout == "wide" else ""
+        text = f"Hugo_Symbol{extra}\t{DNA}\n"
+        for g, v in rows:
+            text += g + ("\t2" if extra else "") + "\t" + ("NA" if v is None else str(v)) + "\n"
+        return put(paired, {"cna": ("x", text)})
+
+    for left, right, expected in [
+        (0, None, None),
+        (None, None, None),
+        (-2, -2, "deletion"),
+        (-1.5, -2, "deletion"),
+        (0, -2, "deletion"),
+        (2, -2, "conflicting"),
+    ]:
+        rows = [("MLL2", left), ("KMT2D", right)]
+        outbound.clear()
+        forward = submit(rows)
+        assert forward.status_code == 200, forward.text
+        section = forward.json()["cnas"]
+        assert section == submit(rows[::-1]).json()["cnas"]
+        if expected is None:
+            assert not section["findings"]
+            assert section["status"] == ("not_assessed" if left is None else "assessed")
+            continue
+        (call,) = section["findings"]
+        assert (call["gene"], call["change"]) == ("KMT2D", expected)
+        assert {s["gene"]: s["value"] for s in call["sources"]} == dict(rows)
+        if expected == "conflicting":
+            assert not outbound and call["oncokb"]["reason"] == "conflicting"
+        else:
+            assert len(outbound) == 2
+        assert put(paired, doc=forward.json()).json()["cnas"] == section
+    assert submit([("MLL2", -2), ("MLL2", -2)]).status_code == 422
+
+
+def test_transcript_and_headline_conflicts(paired, outbound, monkeypatch):
+    from src.expression_context.sample_runs.gene_map import GeneMapper
+
+    async def mapper():
+        return GeneMapper.build(
+            "test", [("CDKN2A", 1029), ("MET", 11), ("EGFR", 12), ("ERBB2", 13)]
+        )
+
+    monkeypatch.setattr(paired.service, "gene_mapper", mapper)
+    header = f"Hugo_Symbol\tEntrez_Gene_Id\t{DNA}\n"
+    rows = ["CDKN2Ap14ARF\t1029\t0", "CDKN2Ap16INK4A\t1029\t-2"]
+    for i, g in enumerate(["MET", "EGFR", "ERBB2"], 11):
+        rows.extend([f"{g}\t{i}\t2", f"OLD{g}\t{i}\t-2"])
+
+    def send(lines):
+        return put(paired, {"cna": ("x", header + "\n".join(lines))}).json()
+
+    result = send(rows)
+    assert result["cnas"] == send(rows[::-1])["cnas"]
+    assert set(result["amplification"].values()) == {"conflicting"}
+    assert len(result["cnas"]["findings"]) == 4 and not outbound
+    assert all(c["change"] == "conflicting" for c in result["cnas"]["findings"])
+    equal = send([rows[0].replace("\t0", "\t-2"), rows[1]])
+    assert equal["cnas"]["findings"][0]["change"] == "deletion"
+
+
+@pytest.mark.parametrize("layout", ["maf", "json"])
+def test_reading_frame_and_source(paired, outbound, layout, monkeypatch):
+    from src.expression_context.sample_runs.gene_map import GeneMapper
+
+    async def mapper():
+        return GeneMapper.build("test", [("CDKN2A", 1029)])
+
+    monkeypatch.setattr(paired.service, "gene_mapper", mapper)
+    genes = ["CDKN2Ap14ARF", "CDKN2Ap16INK4A", "MLL2"]
+    if layout == "json":
+        mutations = [dict(gene=g, protein_change="p.R58*", consequence="nonsense") for g in genes]
+        r = put(paired, doc=DOC | dict(mutations=dict(status="assessed", findings=mutations)))
+    else:
+        lines = [
+            "Hugo_Symbol\tEntrez_Gene_Id\tTumor_Sample_Barcode\tHGVSp_Short\tVariant_Classification"
+        ]
+        for g in genes:
+            number = "1029" if g != "MLL2" else ""
+            lines.append(f"{g}\t{number}\t{DNA}\tp.R58*\tnonsense")
+        r = put(paired, {"maf": ("x", "\n".join(lines))})
+    a, b, c = r.json()["mutations"]["findings"]
+    assert a["gene"] == genes[0] and a["oncokb"]["reason"] == "p14arf_reading_frame"
+    assert b["gene"] == "CDKN2A" and b["source_gene"] == genes[1]
+    assert c["gene"] == "KMT2D" and c["source_gene"] == "MLL2"
+    assert [q["gene"]["hugoSymbol"] for q in outbound[0]] == ["CDKN2A", "KMT2D"]
+    assert paired.client.get(paired.url).json() == r.json()
+
+
+def test_mismatch_and_odd_values(paired, outbound, monkeypatch):
+    from src.expression_context.sample_runs.gene_map import GeneMapper
+
+    async def mapper():
+        return GeneMapper.build("test", [("KRAS", 677)])
+
+    monkeypatch.setattr(paired.service, "gene_mapper", mapper)
+    lines = [
+        "Hugo_Symbol\tEntrez_Gene_Id\tTumor_Sample_Barcode\tHGVSp_Short\tVariant_Classification\tChromosome"
+    ]
+    for gene in ["BRF1", "7SK", "1-Mar", "IGH@", "TMPRSS2;ERG", "ERG fusion", "KRAS"]:
+        chrom = "GL000192.1" if gene == "KRAS" else "1"
+        number = "677" if gene != "KRAS" else ""
+        lines.append(f"{gene}\t{number}\t{DNA}\tp.G12D\tmissense\t{chrom}")
+    r = put(paired, {"maf": ("x", "\n".join(lines))})
+    assert r.status_code == 200 and not outbound
+    calls = r.json()["mutations"]["findings"]
+    assert [c["oncokb"]["reason"] for c in calls] == ["gene_id_mismatch"] + ["unknown_gene"] * 5 + [
+        "unknown_chromosome"
+    ]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "not predicted to be in frame",
+        "non in-frame",
+        "is not an in-frame fusion",
+        "out of reading frame",
+        "frameshift",
+    ],
+)
+def test_negated_frame(paired, phrase):
+    s = put(paired, {"sv": ("x", SV.replace("Fusion", phrase))}).json()["svs"]["findings"][0]
+    assert s["frame"] == s["oncokb"]["caution"] == "out_of_frame" and not s["frame_conflict"]
+
+
+def test_same_gene_caution_and_source(paired, outbound):
+    text = (
+        SV.replace("ALK", "ERBB")
+        .replace("EML4", "EGFR")
+        .replace("Event_Info", "Event_Info\tClass")
+        .replace("private", "private\tUNKNOWN")
+        .replace("Fusion", "mid-exon\tDUPLICATION")
+    )
+    s = put(paired, {"sv": ("x", text)}).json()["svs"]["findings"][0]
+    assert s["source_gene1"] == "ERBB" and s["gene1"] == "EGFR"
+    assert s["oncokb"]["highest_sensitive_level"] == "LEVEL_1"
+    assert s["oncokb"]["queried_as_deletion"] and s["oncokb"]["caution"] == "mid_exon"
+    assert outbound[0][0]["structuralVariantType"] == "DELETION"
+
+
+def test_more_identifier_patterns(paired):
+    safe = "chr17 41245466 chr2: 29446394 chr16:g. 81934177 MAP-4-ALK"
+    text = SV.replace(
+        "Fusion", safe + " DMP-0001234 P_0001234_T01 MRNs 35012345 MRN is 35012345 xP-0001234-T01"
+    )
+    desc = put(paired, {"sv": ("x", text)}).json()["svs"]["findings"][0]["description"]
+    assert desc.startswith(safe) and "0001234" not in desc and "35012345" not in desc
+
+
+@pytest.mark.parametrize("stop", ["deadline", "request_limit"])
+def test_split_preserves_success(paired, outbound, monkeypatch, stop):
+    from src.expression_context.sample_impact import oncokb
+
+    if stop == "deadline":
+        monkeypatch.setattr(oncokb, "DEADLINE", 1)
+    else:
+        monkeypatch.setattr(oncokb, "MAX_REQUESTS", 2)
+
+    async def send(self, request, **kwargs):
+        batch = json.loads(request.content)
+        outbound.append(batch)
+        if len(batch) > 1:
+            return httpx.Response(400, request=request)
+        if len(outbound) == 3:
+            await asyncio.sleep(5)
+        return httpx.Response(200, json=[{"dataVersion": "v1"}], request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    text = MAF + "\n" + MAF.splitlines()[-1].replace("V600E", "V600K")
+    a, b = put(paired, {"maf": ("x", text)}).json()["mutations"]["findings"]
+    assert len(outbound) == (3 if stop == "deadline" else 2)
+    assert a["oncokb"]["status"] == "annotated"
+    assert b["oncokb"]["reason"] == stop and b["oncokb"]["retryable"]
+
+
+def test_json_alias_calls_without_values(paired, outbound):
+    findings = [{"gene": gene, "change": "deletion"} for gene in ("MLL2", "KMT2D")]
+    doc = DOC | {"cnas": {"status": "assessed", "findings": findings}}
+    result = put(paired, doc=doc).json()
+    (call,) = result["cnas"]["findings"]
+    assert call["change"] == "deletion" and len(call["sources"]) == 2
+    assert len(outbound) == len(outbound[0]) == 1
+    call["sources"][0]["change"] = "amplification"
+    assert put(paired, doc=result).status_code == 422
+    assert len(outbound) == 1

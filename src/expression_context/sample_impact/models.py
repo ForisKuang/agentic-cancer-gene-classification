@@ -198,9 +198,11 @@ class Mutations(Section[Mutation]):
 
 def merge_gene(gene: str, calls: list[CNA]) -> CNA:
     """Merge independent source rows without choosing an arbitrary winner."""
-    if len(calls) == 1:
+    if len(calls) == 1 and not calls[0].sources:
+        if calls[0].change == "conflicting":
+            raise ValueError("Missing source calls")
         return calls[0]
-    sources = []
+    sources: list[CNASource] = []
     for call in calls:
         if call.sources:
             sources.extend(call.sources)
@@ -210,6 +212,8 @@ def merge_gene(gene: str, calls: list[CNA]) -> CNA:
             )
         else:
             raise ValueError("Missing source calls")
+    if any(s.value is not None and CALLS.get(s.value) != s.change for s in sources):
+        raise ValueError("Invalid source value")
     sources.sort(key=lambda source: source.gene)
     if len({s.gene for s in sources}) != len(sources):
         raise ValueError("Duplicate CNA source")
@@ -219,10 +223,17 @@ def merge_gene(gene: str, calls: list[CNA]) -> CNA:
         changes.discard("neutral")
     change = next(iter(changes)) if len(changes) == 1 else "conflicting"
     values = {s.value for s in sources if s.change == change and s.value is not None}
+    value = next(iter(values)) if len(values) == 1 else None
+    if len(calls) == 1:
+        call = calls[0]
+        if call.change != change or call.value != value:
+            raise ValueError("Inconsistent CNA summary")
+        call.sources = sources
+        return call
     return CNA(
         gene=gene,
         change=change,
-        value=next(iter(values)) if len(values) == 1 else None,
+        value=value,
         sources=sources,
         gene_id_mismatch=any(c.gene_id_mismatch for c in calls),
     )

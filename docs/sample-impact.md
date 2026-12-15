@@ -56,7 +56,15 @@ empty list is negative. Missing metrics are never zero.
 - `cnas.findings` entries contain `gene`, `change` and optional numeric `value`.
   Discrete 2, 1, −1 and −2 map to `amplification`, `gain`, `shallow_deletion`
   and `deletion`. A discrete −1.5 also means deletion and retains its value.
-  Contradictory values are rejected. Zero establishes coverage only. For ERBB2, EGFR and MET,
+  A numeric value must agree with its call. Zero (`neutral`) establishes
+  coverage. Ignore NA (`not_assessed`) rows. All NA leaves coverage unknown.
+  Repeated literal symbols are errors. Different symbols for one gene merge
+  independently of order. Equal calls collapse, including −1.5 and −2.
+  One alteration takes precedence over placeholder zeros. The Samples tab
+  shows merged `sources` with the original symbols and values. Disagreeing
+  alterations, or differing CDKN2A transcript calls even when one is zero,
+  are `conflicting` and never sent for annotation. For ERBB2, EGFR and MET,
+  conflicts also appear as `conflicting` in the headline. Otherwise,
   the derived state is `amplified` on amplification, `not_amplified` for
   another call or explicit coverage in an assessed section, otherwise
   `not_assessed`. No coverage is inferred from panel name or missing rows.
@@ -65,11 +73,12 @@ empty list is negative. Missing metrics are never zero.
   and `sv_type` (DELETION, DUPLICATION, INSERTION, INVERSION, TRANSLOCATION
   or UNKNOWN). A supplied frame survives when the description has none.
   Disagreements set `frame_conflict`. The most cautious interpretation wins,
-  in descending priority: antisense, out_of_frame (including “not in frame”),
+  in descending priority: antisense, out_of_frame (including negated in-frame phrases, “out of reading frame” and frameshifts),
   mid_exon, in_frame, unknown. The first three carry an annotation caution.
   Display that caution with any level. Same-gene SVs retain their reported
   type locally and use DELETION with functionalFusion false in OncoKB, per
   [the official annotator](https://github.com/oncokb/oncokb-annotator/blob/77521cd2fc568422d87d84b73c24ca65b670a8e4/AnnotatorCore.py#L2017).
+  For other reported types, `queried_as_deletion` adds a caution beside the level.
 - `msi` and `coverage_qc` have text values, `tmb` nonnegative mutations/Mb,
   and `tumour_purity` a fraction from 0 to 1. Each uses `status` and `value`. An assessed metric requires a value.
 
@@ -83,13 +92,18 @@ divided by t_depth or the sum of t_alt_count and t_ref_count. Discrete CNA
 uses Hugo_Symbol and a sample column, or Hugo_Symbol, Sample_Id and Value
 for DISCRETE_LONG. NA leaves coverage unknown. SV uses Sample_Id, SV_Status,
 one or both of Site1_Hugo_Symbol and Site2_Hugo_Symbol, and optional
-Event_Info. Identifier patterns in descriptions are redacted. Annotation
+Event_Info. Description redaction covers DMP identifiers, patient codes with hyphens or underscores and singular or plural MRN labels while preserving breakpoints. Annotation
 is never used as a description. Only exact sample matches are imported. Each file must match, so use
 JSON for a negative with no rows. Entrez_Gene_Id (including site-prefixed IDs) resolves
 offline with the active RNA bundle for absent and retired symbols. For
 retired symbols without a usable ID, only unique previous-symbol mappings
 from the shipped HGNC table are accepted. Unresolved Entrez-only rows are
-rejected with the line number. Unsupported symbols and protein changes
+rejected with the line number. Mapped symbols retain `source_gene`,
+`source_gene1` or `source_gene2`, or `coverage_sources` for mapped zeros.
+An approved symbol with a contradictory resolved Entrez ID stays local
+(`gene_id_mismatch`). p14ARF mutations keep their source name and stay local
+(`p14arf_reading_frame`). p16INK4A can map to CDKN2A.
+Unsupported symbols, chromosomes and protein changes
 remain local with a reason. The protein field accepts up to 16,384 characters
 but only supported changes of at most 128 characters can leave the server.
 
@@ -129,6 +143,9 @@ values stay private with a skip reason. Single-gene SVs repeat the same
 partner in the request with functionalFusion false. At most 100 queries per
 batch, four workers per upload, five-second HTTP timeouts, one retry on
 transport errors, 429 or server errors, and a 30-second overall deadline.
+All workers share a limit of 320 requests per upload, including retries
+and splits. Completed results survive interruption. Remaining queries
+receive `retryable: true` with reason `deadline` or `request_limit`.
 Each finding has an `oncokb` object with `status`, nullable `data_version`,
 `oncogenic`, `highest_sensitive_level` and `highest_resistance_level`.
 An `annotated` record may have no level. Disabled, tokenless, germline
