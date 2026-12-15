@@ -679,20 +679,19 @@ def _oncotagger_evidence_flag(
     assessment: "GeneAssessment", added: List[LiteratureRecord], error: Optional[str],
     citations: List[str],
 ) -> QualityFlag:
-    source = f"OncoTagger ({assessment.provenance.run_id.split(':')[0]})"
-    if error is not None:
-        detail = f"{source}: its papers could not be fetched ({error}); normal pipeline only."
-    else:
-        cited = len({record.pmid for record in added} & set(citations))
-        detail = (
-            f"{source}: {len(added)} supporting papers fetched, {cited} cited in the final annotation. "
-            "ACGC ranked, selected and classified on its own; OncoTagger's class was not adopted."
-        )
+    from src.pipeline import oncotagger_policy as policy
+
     return QualityFlag(
-        code="oncotagger_evidence_context",
+        code=policy.EVIDENCE_FLAG_CODE,
         label="OncoTagger evidence context",
         severity="info",
-        detail=detail,
+        detail=policy.evidence_detail(
+            f"OncoTagger ({assessment.provenance.run_id.split(':')[0]})",
+            listed=len(assessment.supporting_pmids()),
+            added=len(added),
+            cited=len({record.pmid for record in added} & set(citations)),
+            error=error,
+        ),
     )
 
 

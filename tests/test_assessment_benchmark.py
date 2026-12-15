@@ -11,7 +11,7 @@ import pytest
 
 from benchmarks import assessment_arms, run_benchmark
 from src.config import settings
-from src.models.schema import ResolvedGene
+from src.models.schema import LiteratureRecord, ResolvedGene
 from src.pipeline import assessments, llm_client, orchestrator
 
 FIXTURE = Path(__file__).parent / "fixtures" / "assessment_mode" / "synthetic_assessments.jsonl"
@@ -604,6 +604,12 @@ def _oncotagger_export(tmp_path, classes=("IIb", "IIIa", "IIIc", "IV", None), sc
     return path
 
 
+def _evidence_flag(record, papers=0, error=None):
+    """The flag as the orchestrator itself writes it, so the two cannot drift apart."""
+    added = [LiteratureRecord(pmid=str(91000001 + n), title="T", abstract="A") for n in range(papers)]
+    return orchestrator._oncotagger_evidence_flag(record, added, error, []).model_dump()
+
+
 @pytest.fixture
 def routed(monkeypatch, resolver):
     """A fake pipeline that routes like the real one: through load_assessment_index_for_run_async
@@ -625,7 +631,7 @@ def routed(monkeypatch, resolver):
             annotation = {"gene": gene, "cancer_associated": False, "citations": [], "quality_flags": [],
                           "timings_ms": {"total": 4000.0}}
             if record is not None and index.tier(record) == "evidence":
-                annotation["quality_flags"] = [{"code": "oncotagger_evidence_context", "detail": "1 paper"}]
+                annotation["quality_flags"] = [_evidence_flag(record, papers=1)]
             elif record is not None:
                 annotation.update(cancer_associated=True, timings_ms={"total": 1000.0},
                                   external_assessment={"rationale_status": "complete"})
@@ -848,10 +854,9 @@ async def test_planned_route_not_taken_is_reported(monkeypatch, tmp_path, routed
 
 
 async def test_failed_evidence_fetch_is_reported(monkeypatch, tmp_path, routed):
-    """The flag text comes from the orchestrator itself, so the two cannot drift apart."""
     export = _oncotagger_export(tmp_path)
     record = next(r for r in assessments.read_assessments(export) if r.gene.symbol == "SYNTHGENE2")
-    flag = orchestrator._oncotagger_evidence_flag(record, [], "ConnectError", []).model_dump()
+    flag = _evidence_flag(record, error="ConnectError")
 
     async def pipeline(fusions, local_backend=None, mode="full"):
         result = await _assessed_pipeline()(fusions)
@@ -866,6 +871,84 @@ async def test_failed_evidence_fetch_is_reported(monkeypatch, tmp_path, routed):
     )
     assert report["arms"]["assessment-haiku"]["evidence_fetch_failed"] == ["SYNTHGENE2"]
     assert report["arms"]["normal"]["evidence_fetch_failed"] == []
+
+
+async def test_evidence_genes_without_a_paper_are_told_apart(monkeypatch, tmp_path, routed, capsys):
+    """Five evidence genes: papers added, none usable, none listed, fetch failed, annotation failed."""
+    export = _oncotagger_export(tmp_path, classes=("IIb", "IIIa", "IIIa", "IIIb", "IIIb"))
+    _without_papers(export, "SYNTHGENE4")
+    records = {r.gene.symbol: r for r in assessments.read_assessments(export)}
+    flags = {
+        "SYNTHGENE2": _evidence_flag(records["SYNTHGENE2"], papers=2),
+        # SYNTHGENE3's fixture record names no PMID; SYNTHGENE2's does, and all are dropped here.
+        "SYNTHGENE3": _evidence_flag(records["SYNTHGENE2"]),
+        "SYNTHGENE4": _evidence_flag(records["SYNTHGENE4"]),
+        "SYNTHGENE5": _evidence_flag(records["SYNTHGENE5"], papers=1),
+    }
+
+    async def pipeline(fusions, local_backend=None, mode="full"):
+        result = await _assessed_pipeline()(fusions)
+        for gene, flag in flags.items():
+            annotation = {"gene": gene, "cancer_associated": True, "citations": []}
+            if settings.assessment_mode_enabled:
+                annotation["quality_flags"] = [flag]
+            if gene == "SYNTHGENE5":
+                annotation.update(cancer_associated=None, error="Synthesis error: x")
+            result["annotations"].append(annotation)
+        return result
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, *ROUTED_GENES[:5]), assessment_file=export
+    )
+    haiku, normal = report["arms"]["assessment-haiku"], report["arms"]["normal"]
+    assert [(r["gene"], r["route_taken"], r["evidence_outcome"], r["oncotagger_papers_added"])
+            for r in haiku["per_gene_report"]] == [
+        ("SYNTHGENE1", "verdict_reuse", None, None),
+        ("SYNTHGENE2", "evidence_only", "papers_added", 2),
+        ("SYNTHGENE3", "evidence_no_papers", "no_usable_papers", 0),
+        ("SYNTHGENE4", "evidence_no_papers", "no_papers_listed", 0),
+        ("SYNTHGENE5", "evidence_no_papers", "annotation_failed", 0),
+    ]
+    assert haiku["per_gene_report"][3]["candidate_papers"] == 0
+    assert haiku["evidence_without_papers"] == {
+        "SYNTHGENE3": "no_usable_papers", "SYNTHGENE4": "no_papers_listed", "SYNTHGENE5": "annotation_failed"
+    }
+    assert haiku["evidence_fetch_failed"] == [] and haiku["route_mismatches"] == []
+    evidence = haiku["by_route"]["evidence_only"]
+    assert evidence["genes_with_oncotagger_papers"] == ["SYNTHGENE2"]
+    assert evidence["genes_without_oncotagger_papers"] == ["SYNTHGENE3", "SYNTHGENE4", "SYNTHGENE5"]
+    assert normal["evidence_without_papers"] == {}
+    assert {row["route_taken"] for row in normal["per_gene_report"]} == {"normal_pipeline"}
+    capsys.readouterr()
+    assessment_arms.print_arms_report(report)
+    printed = capsys.readouterr().out
+    assert "that got no OncoTagger paper (normal pipeline in effect): SYNTHGENE3 (no_usable_papers)" in printed
+
+
+async def test_missing_timings_print_as_unavailable(monkeypatch, tmp_path, routed, capsys):
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _assessed_pipeline())  # no timings_ms at all
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, "SYNTHGENE1"), assessment_file=_oncotagger_export(tmp_path)
+    )
+    latency = report["arms"]["normal"]["latency"]
+    assert latency["per_gene_total_ms"] == {"mean": None, "median": None, "p90": None}
+    assert latency["per_gene_llm_ms_mean"] is None
+    capsys.readouterr()
+    assessment_arms.print_arms_report(report)
+    lines = [line for line in capsys.readouterr().out.splitlines() if "(s)" in line and "wall clock" not in line]
+    assert len(lines) == 4 and all(line.split()[-3:] == ["n/a"] * 3 for line in lines)
+
+
+def test_missing_timings_are_not_averaged_in_as_zero():
+    summary = assessment_arms.latency_summary({"annotations": [
+        {"gene": "A", "timings_ms": {"total": 3000.0, "synthesis": 2000.0}},
+        {"gene": "B"},
+        {"gene": "C", "timings_ms": {}},
+        {"gene": "D", "timings_ms": {"total": 1000.0}},  # no LLM step ran: really 0
+    ]}, 5000.0)
+    assert summary["per_gene_total_ms"]["mean"] == 2000.0
+    assert summary["per_gene_llm_ms_mean"] == 1000.0
 
 
 def _no_paid_calls(monkeypatch):

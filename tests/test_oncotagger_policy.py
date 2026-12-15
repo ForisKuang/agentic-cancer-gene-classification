@@ -733,6 +733,42 @@ async def test_evidence_fetch_failure_falls_back_to_the_plain_pipeline(
     assert "could not be fetched" in flag.detail and annotation.error is None
 
 
+@pytest.mark.parametrize("retrieved", [0, 1])
+async def test_evidence_gene_without_a_usable_paper_says_so(mysql_mode, pipeline, monkeypatch, retrieved):
+    """Every supporting PMID is dropped one by one (unknown to PubMed, or retracted)."""
+    async def efetch(pmids, client, **_kwargs):
+        papers = [_paper(pmid) for pmid in pmids[:retrieved]]
+        for paper in papers:
+            paper.publication_types = ["Retracted Publication"]
+        return papers
+
+    monkeypatch.setattr(literature, "_efetch", efetch)
+    annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"]))
+    (flag,) = [f for f in annotation.quality_flags if f.code == policy.EVIDENCE_FLAG_CODE]
+    assert "none of its supporting papers could be used" in flag.detail
+    assert policy.evidence_outcome(flag.detail) == (policy.NO_USABLE_PAPERS, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        (dict(listed=5, added=3, cited=1, error=None), (policy.PAPERS_ADDED, 3, 1)),
+        (dict(listed=12, added=10, cited=0, error=None), (policy.PAPERS_ADDED, 10, 0)),
+        (dict(listed=5, added=0, cited=0, error=None), (policy.NO_USABLE_PAPERS, 0, 0)),
+        (dict(listed=0, added=0, cited=0, error=None), (policy.NO_PAPERS_LISTED, 0, 0)),
+        (dict(listed=5, added=0, cited=0, error="ConnectError"), (policy.FETCH_FAILED, 0, 0)),
+    ],
+)
+def test_evidence_detail_is_read_back(values, expected):
+    detail = policy.evidence_detail("OncoTagger (oncotagger_outputs_20261101)", **values)
+    assert policy.evidence_outcome(detail) == expected
+
+
+def test_unknown_evidence_detail_is_an_error():
+    with pytest.raises(ValueError, match="not an OncoTagger evidence detail"):
+        policy.evidence_outcome("OncoTagger: 1 paper")
+
+
 @pytest.mark.parametrize("gene", ["SYNTHOT3", "SYNTHOT4"])  # IIIc, IV
 async def test_ignore_tier_changes_nothing(mysql_mode, pipeline, monkeypatch, gene):
     from datetime import datetime, timezone

@@ -98,6 +98,7 @@ from time import perf_counter
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from src.config import settings, settings_override
+from src.pipeline.oncotagger_policy import FETCH_FAILED
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +110,9 @@ IGNORED = "ignored"
 NOT_IN_EXPORT = "not_in_export"
 ROUTES = (VERDICT_REUSE, EVIDENCE_ONLY, IGNORED, NOT_IN_EXPORT)
 NORMAL_PIPELINE = "normal_pipeline"  # route_taken of a gene no record influenced
+# route_taken of an evidence_only gene that got no OncoTagger paper: a normal run in effect.
+EVIDENCE_NO_PAPERS = "evidence_no_papers"
+ANNOTATION_FAILED = "annotation_failed"  # evidence_outcome when the gene's annotation is an error
 
 EXPLORATORY_NOTE = (
     "EXPLORATORY: OncoTagger's export does not record its blinding mode, so its verdicts may reflect "
@@ -484,12 +488,13 @@ def _percentile(values: List[float], pct: float) -> Optional[float]:
 
 def latency_summary(pipeline_result: Dict, wall_clock_ms: float) -> Dict[str, Any]:
     annotations = pipeline_result.get("annotations", [])
-    totals = [a.get("timings_ms", {}).get("total", 0.0) for a in annotations]
+    # An annotation without timings is left out, never averaged in as 0. With timings, a missing
+    # LLM step is a step that did not run, so it did take 0.
+    timings = [a["timings_ms"] for a in annotations if a.get("timings_ms")]
+    totals = [t["total"] for t in timings if t.get("total") is not None]
     llm_ms = [
-        a.get("timings_ms", {}).get("synthesis", 0.0)
-        + a.get("timings_ms", {}).get("paper_selection", 0.0)
-        + a.get("timings_ms", {}).get("assessment_rationale", 0.0)
-        for a in annotations
+        sum(t.get(step) or 0.0 for step in ("synthesis", "paper_selection", "assessment_rationale"))
+        for t in timings
     ]
     return {
         "wall_clock_ms": round(wall_clock_ms, 2),
@@ -565,23 +570,44 @@ def route_taken(annotation: Dict[str, Any]) -> str:
     """What the run actually did for one annotation, read from its own output."""
     if annotation.get("external_assessment"):
         return VERDICT_REUSE
-    if _evidence_flag(annotation):
-        return EVIDENCE_ONLY
-    return NORMAL_PIPELINE
+    evidence = evidence_result(annotation)
+    if evidence["evidence_outcome"] is None:
+        return NORMAL_PIPELINE
+    return EVIDENCE_ONLY if evidence["oncotagger_papers_added"] else EVIDENCE_NO_PAPERS
 
 
-def _evidence_flag(annotation: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def evidence_result(annotation: Dict[str, Any]) -> Dict[str, Any]:
+    """What came of an evidence gene's OncoTagger papers; all None for any other gene.
+
+    ``evidence_outcome`` is one of oncotagger_policy's outcomes, or
+    ANNOTATION_FAILED: papers fetched for a gene whose annotation then failed
+    influenced nothing, so they count as 0 added.
+    """
+    from src.pipeline import oncotagger_policy as policy
+
     flags = annotation.get("quality_flags") or []
-    return next((flag for flag in flags if flag.get("code") == "oncotagger_evidence_context"), None)
+    flag = next((flag for flag in flags if flag.get("code") == policy.EVIDENCE_FLAG_CODE), None)
+    if flag is None:
+        outcome, added, cited = None, None, None
+    else:
+        outcome, added, cited = policy.evidence_outcome(flag.get("detail") or "")
+        if annotation.get("error") and outcome == policy.PAPERS_ADDED:
+            outcome, added, cited = ANNOTATION_FAILED, 0, 0
+    return {"evidence_outcome": outcome, "oncotagger_papers_added": added, "oncotagger_papers_cited": cited}
 
 
 def _route_mismatches(arm: str, per_gene: List[Dict[str, Any]]) -> List[str]:
-    """Genes whose run did not follow the planned route (e.g. a gene missing from the output)."""
+    """Genes whose run did not follow the planned route (e.g. a gene missing from the output).
+
+    An evidence gene that got no paper did follow it; evidence_without_papers lists those."""
     def expected(row):
         influenced = arm != "normal" and row["route"] in (VERDICT_REUSE, EVIDENCE_ONLY)
         return row["route"] if influenced else NORMAL_PIPELINE
 
-    return [row["gene"] for row in per_gene if row["route_taken"] != expected(row)]
+    def taken(row):
+        return EVIDENCE_ONLY if row["route_taken"] == EVIDENCE_NO_PAPERS else row["route_taken"]
+
+    return [row["gene"] for row in per_gene if taken(row) != expected(row)]
 
 
 def results_by_route(
@@ -618,6 +644,12 @@ def results_by_route(
             "per_gene_total_ms_mean": round(statistics.fmean(totals), 2) if totals else None,
             "judge_mean_score": round(statistics.fmean(scores), 2) if scores else None,
         }
+        if route == EVIDENCE_ONLY:  # both empty in the normal arm, which uses no OncoTagger paper
+            taken = {gold["gene"]: route_taken(a) for gold, a in zip(subset, aligned)}
+            results[route]["genes_with_oncotagger_papers"] = [g for g, t in taken.items() if t == EVIDENCE_ONLY]
+            results[route]["genes_without_oncotagger_papers"] = [
+                g for g, t in taken.items() if t == EVIDENCE_NO_PAPERS
+            ]
     return results
 
 
@@ -758,7 +790,8 @@ async def run_assessment_arms(
                 holdout, pipeline_result, no_judge=no_judge, symbol_map=symbol_map
             )
         aligned = _align_predictions(holdout, pipeline_result, symbol_map)[0]
-        mismatches, evidence_failed = [], []
+        mismatches: List[str] = []
+        without_papers: Dict[str, str] = {}
         if rows:
             for gene_row, annotation in zip(per_gene, aligned):
                 planned = row_of[gene_row["gene"]]
@@ -766,9 +799,11 @@ async def run_assessment_arms(
                     oncotagger_class=planned["oncotagger_class"],
                     route=planned["route"],
                     route_taken=route_taken(annotation),
+                    candidate_papers=planned["candidate_papers"],
+                    **evidence_result(annotation),
                 )
-                if "could not be fetched" in ((_evidence_flag(annotation) or {}).get("detail") or ""):
-                    evidence_failed.append(gene_row["gene"])
+                if gene_row["route_taken"] == EVIDENCE_NO_PAPERS:
+                    without_papers[gene_row["gene"]] = gene_row["evidence_outcome"]
             mismatches = _route_mismatches(arm, per_gene)
             if mismatches:
                 logger.warning("Arm %s: planned route not taken for %s", arm, ", ".join(mismatches))
@@ -780,8 +815,9 @@ async def run_assessment_arms(
             "assessment": assessment_summary(aligned, pipeline_result.get("annotations", [])),
             "by_route": results_by_route(holdout, pipeline_result, symbol_map, rows, judge),
             "route_mismatches": mismatches,
-            # evidence_only genes that got no OncoTagger paper: plain normal pipeline.
-            "evidence_fetch_failed": evidence_failed,
+            # evidence_only genes that got no OncoTagger paper (plain normal pipeline) -> why.
+            "evidence_without_papers": without_papers,
+            "evidence_fetch_failed": [gene for gene, why in without_papers.items() if why == FETCH_FAILED],
             "categorical_metrics": metrics,
             "judge_aggregate": (judge or {}).get("aggregate"),
             "per_gene_report": per_gene,
@@ -798,6 +834,10 @@ async def run_assessment_arms(
 
 def _fmt(value: Any, spec: str = ".3f") -> str:
     return "n/a" if value is None else format(value, spec)
+
+
+def _seconds(ms: Optional[float]) -> str:
+    return _fmt(None if ms is None else ms / 1000, ".1f")
 
 
 def print_preflight(plan: Dict[str, Any]) -> None:
@@ -846,7 +886,7 @@ def _print_by_route(report: Dict[str, Any], names: List[str], width: int) -> Non
         ("citation R", lambda r: _fmt(r["categorical_metrics"]["citations"]["recall"])),
         ("citation F1", lambda r: _fmt(r["categorical_metrics"]["citations"]["f1"])),
         ("judge mean (0-4)", lambda r: _fmt(r["judge_mean_score"], ".2f")),
-        ("per-gene mean (s)", lambda r: _fmt((r["per_gene_total_ms_mean"] or 0) / 1000, ".1f")),
+        ("per-gene mean (s)", lambda r: _seconds(r["per_gene_total_ms_mean"])),
     ]
     for route in ROUTES:
         if route not in arms[names[0]]["by_route"]:
@@ -855,16 +895,19 @@ def _print_by_route(report: Dict[str, Any], names: List[str], width: int) -> Non
         print(f"\n  Route {route} ({len(genes)} genes: {', '.join(genes)})")
         for label, getter in rows:
             print(f"  {label:<22}" + "".join(f"{getter(arms[n]['by_route'][route]):>{width}}" for n in names))
+        if route == EVIDENCE_ONLY:
+            counts = (str(len(arms[n]["by_route"][route]["genes_with_oncotagger_papers"])) for n in names)
+            print(f"  {'genes given papers':<22}" + "".join(f"{count:>{width}}" for count in counts))
 
 
 def print_arms_report(report: Dict[str, Any]) -> None:
     arms = report["arms"]
     names = list(arms)
     rows = [
-        ("wall clock (s)", lambda a: _fmt(a["latency"]["wall_clock_ms"] / 1000, ".1f")),
-        ("per-gene mean (s)", lambda a: _fmt((a["latency"]["per_gene_total_ms"]["mean"] or 0) / 1000, ".1f")),
-        ("per-gene p90 (s)", lambda a: _fmt((a["latency"]["per_gene_total_ms"]["p90"] or 0) / 1000, ".1f")),
-        ("LLM time/gene (s)", lambda a: _fmt((a["latency"]["per_gene_llm_ms_mean"] or 0) / 1000, ".1f")),
+        ("wall clock (s)", lambda a: _seconds(a["latency"]["wall_clock_ms"])),
+        ("per-gene mean (s)", lambda a: _seconds(a["latency"]["per_gene_total_ms"]["mean"])),
+        ("per-gene p90 (s)", lambda a: _seconds(a["latency"]["per_gene_total_ms"]["p90"])),
+        ("LLM time/gene (s)", lambda a: _seconds(a["latency"]["per_gene_llm_ms_mean"])),
         ("cancer_assoc acc", lambda a: _fmt(a["categorical_metrics"]["cancer_associated"]["accuracy"])),
         ("cancer_assoc kappa", lambda a: _fmt(a["categorical_metrics"]["cancer_associated"]["cohen_kappa"])),
         ("citation P", lambda a: _fmt(a["categorical_metrics"]["citations"]["precision"])),
@@ -888,8 +931,9 @@ def print_arms_report(report: Dict[str, Any]) -> None:
         print(f"  {label:<22}" + "".join(f"{getter(arms[n]):>{width}}" for n in names))
     _print_by_route(report, names, width)
     for name in names:
-        for key, text in (("route_mismatches", "planned route not taken"),
-                          ("evidence_fetch_failed", "OncoTagger papers could not be fetched")):
-            if arms[name][key]:
-                print(f"\n  {name}: {text} for {', '.join(arms[name][key])}")
+        if arms[name]["route_mismatches"]:
+            print(f"\n  {name}: planned route not taken for {', '.join(arms[name]['route_mismatches'])}")
+        if arms[name]["evidence_without_papers"]:
+            genes = ", ".join(f"{gene} ({why})" for gene, why in arms[name]["evidence_without_papers"].items())
+            print(f"\n  {name}: evidence_only genes that got no OncoTagger paper (normal pipeline in effect): {genes}")
     print()

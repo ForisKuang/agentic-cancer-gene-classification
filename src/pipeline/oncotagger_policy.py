@@ -30,8 +30,9 @@ a NULL score: only that record is ignored, whichever the source.
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from src.config import ONCOTAGGER_CLASS_ORDER
 from src.models.gene_assessment import GeneAssessment
@@ -42,8 +43,49 @@ EVIDENCE = "evidence"
 IGNORE = "ignore"
 # matched_query_tiers value for papers added by the EVIDENCE tier.
 EVIDENCE_QUERY_TIER = "oncotagger_evidence"
+# Quality flag on every EVIDENCE gene; its detail is written by evidence_detail.
+EVIDENCE_FLAG_CODE = "oncotagger_evidence_context"
+# evidence_outcome values. Only PAPERS_ADDED means OncoTagger influenced the gene:
+# after the others it ran the plain normal pipeline.
+PAPERS_ADDED = "papers_added"
+NO_PAPERS_LISTED = "no_papers_listed"  # the record has no supporting PMID
+NO_USABLE_PAPERS = "no_usable_papers"  # each one was retracted, unknown or without an abstract
+FETCH_FAILED = "fetch_failed"
 # Header of the scores sidecar; one row per record, blank central_score = none.
 SCORES_HEADER = ("assessment_id", "central_score")
+
+
+_NOT_ADDED_TEXT = {
+    NO_PAPERS_LISTED: "its record lists no supporting paper",
+    NO_USABLE_PAPERS: (
+        "none of its supporting papers could be used (not in PubMed, retracted or without an abstract)"
+    ),
+    FETCH_FAILED: "its papers could not be fetched",
+}
+_ADDED_RE = re.compile(r": ([1-9][0-9]*) supporting papers fetched, ([0-9]+) cited ")
+
+
+def evidence_detail(source: str, *, listed: int, added: int, cited: int, error: Optional[str]) -> str:
+    """The evidence flag's detail text; :func:`evidence_outcome` reads it back."""
+    if error is None and added:
+        return (
+            f"{source}: {added} supporting papers fetched, {cited} cited in the final annotation. "
+            "ACGC ranked, selected and classified on its own; OncoTagger's class was not adopted."
+        )
+    outcome = FETCH_FAILED if error is not None else NO_USABLE_PAPERS if listed else NO_PAPERS_LISTED
+    suffix = f" ({error})" if error is not None else ""
+    return f"{source}: {_NOT_ADDED_TEXT[outcome]}{suffix}; normal pipeline only."
+
+
+def evidence_outcome(detail: str) -> Tuple[str, int, int]:
+    """(outcome, papers added, papers cited) from :func:`evidence_detail`'s text."""
+    match = _ADDED_RE.search(detail)
+    if match:
+        return PAPERS_ADDED, int(match.group(1)), int(match.group(2))
+    for outcome, text in _NOT_ADDED_TEXT.items():
+        if text in detail:
+            return outcome, 0, 0
+    raise ValueError(f"not an OncoTagger evidence detail: {detail!r}")
 
 
 def scores_path(assessment_file: str | Path) -> Path:

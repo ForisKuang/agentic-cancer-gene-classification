@@ -349,7 +349,15 @@ each `by_route` result gives `cancer_associated.comparable_pairs` (genes with bo
 gold label), and a metric those pairs cannot measure is `null` (printed `n/a`), not 0: accuracy without
 a pair, kappa when their gold labels are all one class. The overall metrics keep their 0.0 convention. Only `verdict_reuse` genes can
 differ between Haiku and Opus by design. `route_mismatches` lists genes that did not follow their
-planned route, and `evidence_fetch_failed` lists evidence genes whose papers could not be fetched.
+planned route.
+
+An `evidence_only` gene is only influenced by OncoTagger if at least one of its papers was obtained.
+`per_gene_report` gives its `route_taken` (`evidence_only` with papers, `evidence_no_papers` without),
+`candidate_papers`, `oncotagger_papers_added`, `oncotagger_papers_cited` and `evidence_outcome`
+(`papers_added`, `no_papers_listed`, `no_usable_papers`, `fetch_failed` or `annotation_failed`).
+`evidence_without_papers` maps each gene that got none to the reason (`evidence_fetch_failed` is its
+`fetch_failed` subset), and `by_route.evidence_only` lists the genes with and without papers. Timings
+the run did not record are `null` (printed `n/a`), not 0.
 
 The preflight's `planned_llm_calls` counts, per arm, the first call of each step (rationale, synthesis,
 judge) for every gene that can reach it. Calls known to be skipped are left out and listed under
