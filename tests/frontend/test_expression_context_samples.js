@@ -60,7 +60,7 @@ class FakeFormData {
 const response = (body, status = 200) => ({ status, json: async () => body });
 const RUN_ID = "0123456789abcdef0123456789abcdef";
 const RUN = {
-  run_id: RUN_ID, owner: "c@x.org", sample_id: "P-0095866-T05-TG1", cancer_type_raw: "breast cancer",
+  run_id: RUN_ID, owner: "c@x.org", sample_id: "P-0000000-T01-TG1", cancer_type_raw: "breast cancer",
   cancer_type_resolved: "BRCA", cancer_type_name: "Breast cancer", gene_id_type: "symbol",
   n_genes: 20000, n_unmapped: 12, n_warnings: 1, status: "uploaded", original_filename: "x.tsv",
   created_at: "2026-12-14T10:11:12Z", updated_at: "2026-12-14T10:11:12Z",
@@ -111,7 +111,7 @@ async function testInitShowsTabListsRunsAndCancerTypes() {
   assert.strictEqual(nodes["ec-samples-empty"].hidden, true);
   const rows = nodes["ec-samples-tbody"].children;
   assert.strictEqual(rows.length, 1);
-  assert.ok(rows[0].text.includes("P-0095866-T05-TG1"));
+  assert.ok(rows[0].text.includes("P-0000000-T01-TG1"));
   assert.ok(rows[0].text.includes("BRCA — Breast cancer"));
   const link = rows[0].findAll((n) => n.tagName === "a")[0];
   assert.strictEqual(link.getAttribute("href"), `/v1/expression-context/samples/${RUN_ID}/normalized.tsv.gz`);
@@ -159,14 +159,14 @@ async function testUploadSuccessRendersReportAndRefreshes() {
   });
   const file = { name: "s.tsv" };
   nodes["ec-samples-file"].files = [file];
-  nodes["ec-samples-sample-id"].value = " P-0095866-T05-TG1 ";
+  nodes["ec-samples-sample-id"].value = " P-0000000-T01-TG1 ";
   nodes["ec-samples-cancer"].value = "breast cancer";
   nodes["ec-samples-assay"].value = "WTS";
   await nodes["ec-samples-form"].fire("submit", { preventDefault() {} });
   const post = calls.find((c) => c.method === "POST");
   assert.ok(post.body instanceof FakeFormData);
   assert.strictEqual(post.body.get("file"), file);
-  assert.strictEqual(post.body.get("sample_id"), "P-0095866-T05-TG1");
+  assert.strictEqual(post.body.get("sample_id"), "P-0000000-T01-TG1");
   assert.strictEqual(post.body.get("cancer_type"), "breast cancer");
   assert.strictEqual(post.body.get("assay"), "WTS");
   assert.strictEqual(post.body.get("notes"), null);
@@ -176,10 +176,10 @@ async function testUploadSuccessRendersReportAndRefreshes() {
   assert.strictEqual(nodes["ec-samples-error"].hidden, true);
   assert.strictEqual(nodes["ec-samples-report"].hidden, false);
   const report = nodes["ec-samples-report"].text;
-  assert.ok(report.includes("Accepted: P-0095866-T05-TG1"));
+  assert.ok(report.includes("Accepted: P-0000000-T01-TG1"));
   assert.ok(report.includes("Warning: 3 duplicate gene row(s) were summed."));
   assert.ok(report.includes("12 unmapped"));
-  assert.ok(nodes["ec-samples-status"].textContent.includes("Uploaded P-0095866-T05-TG1 (BRCA)"));
+  assert.ok(nodes["ec-samples-status"].textContent.includes("Uploaded P-0000000-T01-TG1 (BRCA)"));
   assert.strictEqual(listCalls, 1);
   assert.strictEqual(nodes["ec-samples-submit"].disabled, false);
 }

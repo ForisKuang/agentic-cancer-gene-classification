@@ -484,7 +484,7 @@ are `Cache-Control: no-store`):
 
 | Method | Path | |
 |---|---|---|
-| `POST` | `/v1/expression-context/samples` | `multipart/form-data`: `file` (`.tsv`/`.csv`/`.txt`, optionally `.gz`), `sample_id` (e.g. `P-0095866-T05-TG1`), `cancer_type`, optional `assay`, `notes`, and the column overrides `gene_column` / `value_column` (a header name — exact, else case-insensitive — or a 1-based column number; they win over detection, are validated like detected columns, and are reported as `columns_from: "override"`). `201` with the run and its validation report; `422` with `{message, report}` if the file is rejected (nothing stored); `413` over the size limit. |
+| `POST` | `/v1/expression-context/samples` | `multipart/form-data`: `file` (`.tsv`/`.csv`/`.txt`, optionally `.gz`), `sample_id` (e.g. `P-0000000-T01-TG1`), `cancer_type`, optional `assay`, `notes`, and the column overrides `gene_column` / `value_column` (a header name — exact, else case-insensitive — or a 1-based column number; they win over detection, are validated like detected columns, and are reported as `columns_from: "override"`). `201` with the run and its validation report; `422` with `{message, report}` if the file is rejected (nothing stored); `413` over the size limit. |
 | `GET` | `/v1/expression-context/samples` | Own runs, newest first (`limit` ≤ 200); admins add `all=true` for everyone's. |
 | `GET` | `/v1/expression-context/samples/cancer-types` | Cohort codes and names a cancer type can resolve to. |
 | `GET` | `/v1/expression-context/samples/{run_id}` | Run detail with the stored validation report. |
