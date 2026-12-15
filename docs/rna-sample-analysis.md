@@ -22,7 +22,8 @@ file sizes and SHA-256, array layouts, units, no pickles (the checks of the prod
 `bundle.verify`, applied to the same bytes that are loaded). Digests only show that the bytes are the
 published ones, so the numbers are checked too: statistics finite for every cohort with samples (`sd` from
 two samples on), quantiles ordered, projection finite, normalisation constants and coverage limits in range.
-The outcome is kept until restart; a rejection is logged without quoting the files.
+The outcome is kept until restart. A rejection is logged without quoting the files, names of unexpected arrays
+included.
 Unset or invalid: the app starts, uploads work, runs stay `uploaded`, and the API answers
 `reference_unavailable`.
 
@@ -54,11 +55,15 @@ replicas sharing the table never analyze a run twice.
 - **Attempts.** Each attempt has a unique id, stored in `analysis_attempt` while it owns the run. An attempt
   that lost the run can never change its row again.
 - **Lease.** While it works, an attempt renews `analysis_lease_at` every 30 seconds, so a slow analysis keeps
-  its run. A lease not renewed for 5 minutes means the process died: any live process then marks the run
-  `failed` (`interrupted`), and a curator can re-run it. It is not retried automatically, so an input that
-  kills the process cannot do so repeatedly. An analysis still running after an hour counts as stuck and
-  stops renewing. A process that shuts down normally returns its run to `uploaded`. Leases compare the
-  clocks of different hosts, which must agree to well within those 5 minutes.
+  its run. A lease not renewed for 5 minutes has lapsed: any live process then marks the run `failed`
+  (`interrupted`), and a curator can re-run it. It is not retried automatically, so an input that kills the
+  process cannot do so repeatedly. Leases compare the clocks of different hosts, which must agree to well
+  within those 5 minutes.
+- **One-hour heartbeat cutoff.** An analysis still running after an hour gets no more heartbeats, so a stuck one
+  ends as `failed` once its lease lapses. This is not a hard deadline: the analysis is not stopped, and if it
+  finishes while it still owns the run, its result is published as usual.
+- **Shutdown.** A process that shuts down normally returns its run to `uploaded`. It does not wait for a result
+  file that is still being written; that file is removed when the write completes.
 - **Generations.** An attempt writes its own file, `<EXPRESSION_SAMPLES_DIR>/<run_id>/analysis.<attempt>.json`
   (0600), which is never replaced. The update that ends the attempt also names the file in
   `analysis_result`, and readers open only that one. The attempt that wins removes the files of earlier

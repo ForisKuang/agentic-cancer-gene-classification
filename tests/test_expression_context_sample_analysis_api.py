@@ -272,6 +272,74 @@ async def test_shutdown_hands_the_run_to_the_next_process(tmp_path, bundle_dir):
         await successor.aclose()
 
 
+def hold_the_write(monkeypatch):
+    """The next result file waits, fully written, just before it gets its name."""
+    paused, resume = threading.Event(), threading.Event()
+    replace = os.replace
+
+    def held(source, target):
+        paused.set()
+        assert resume.wait(WAIT_SECONDS)
+        replace(source, target)
+
+    monkeypatch.setattr(runner_module.os, "replace", held)
+    return paused, resume
+
+
+@pytest.mark.parametrize("database_away", [False, True])
+async def test_shutdown_during_a_write_leaves_no_file(
+        tmp_path, bundle_dir, monkeypatch, database_away):
+    """Review round 2: the file was discarded before its write had finished.
+    Shutdown doesn't wait for the write, however long it takes."""
+    bench = Bench(tmp_path, bundle_dir)
+    run_id = await bench.add()
+    paused, resume = hold_the_write(monkeypatch)
+
+    async def away(*args):
+        raise ConnectionError("database away")
+
+    if database_away:
+        bench.store.release = away
+    bench.service.start()
+    try:
+        await until(paused.is_set)
+        await asyncio.wait_for(bench.service.aclose(), WAIT_SECONDS / 4)
+        assert not resume.is_set()
+        assert bench.status(run_id) == ("analyzing" if database_away else "uploaded")
+    finally:
+        resume.set()
+    await asyncio.to_thread(bench.runner._threads.shutdown)  # the write has finished
+    assert bench.files(run_id) == ["normalized.tsv.gz", "original.tsv"]
+
+
+@pytest.mark.parametrize("published", [True, False])
+async def test_shutdown_while_publishing_keeps_only_a_published_file(
+        tmp_path, bundle_dir, published):
+    """Cancelled around the publishing update: its outcome decides."""
+    bench = Bench(tmp_path, bundle_dir)
+    run_id = await bench.add()
+    publish, reached = bench.store.publish, asyncio.Event()
+
+    async def interrupted(*args):
+        if published:
+            assert await publish(*args)
+        else:  # the run was lost to another process meanwhile
+            assert await bench.store.fail_abandoned(
+                datetime.now(timezone.utc) + timedelta(days=1), datetime.now(timezone.utc))
+        reached.set()
+        await asyncio.Event().wait()
+
+    bench.store.publish = interrupted
+    bench.service.start()
+    await asyncio.wait_for(reached.wait(), WAIT_SECONDS)
+    await asyncio.wait_for(bench.service.aclose(), WAIT_SECONDS / 4)
+    if published:
+        assert bench.status(run_id) == "done" and (await bench.read(run_id))[0] is not None
+    else:
+        assert bench.status(run_id) == "failed"
+        assert bench.files(run_id) == ["normalized.tsv.gz", "original.tsv"]
+
+
 class Clock:
     def __init__(self):
         self.now, self.calls = datetime.now(timezone.utc), 0
@@ -358,6 +426,36 @@ async def test_a_stuck_analysis_gives_up_its_lease(tmp_path, bundle_dir):
     await task  # its late result is discarded
     assert bench.status(run_id) == "failed"
     assert bench.files(run_id) == ["normalized.tsv.gz", "original.tsv"]
+
+
+async def test_finishing_after_the_heartbeat_cutoff_still_publishes(tmp_path, bundle_dir, caplog):
+    """The hour is a heartbeat cutoff, not a deadline: with regular heartbeats up
+    to it, a run that finishes before its last lease lapses is published."""
+    clock, gate = Clock(), Gate()
+    bench = Bench(tmp_path, bundle_dir, clock=clock, analyze=gate, heartbeat_seconds=0.01)
+    run_id = await bench.add()
+    other = bench.new_runner(analyze=analyze_sample)
+    start, step = clock.now, CLAIM_LEASE * 0.6
+    lease = lambda: bench.store._analyses[run_id].lease_at  # noqa: E731
+    task = asyncio.create_task(bench.runner.process(run_id))
+    await until(gate.entered.is_set)
+    try:
+        while clock.now + step <= start + MAX_ATTEMPT:
+            clock.now += step
+            await until(lambda: lease() == clock.now)
+            await other.sweep()
+            assert bench.status(run_id) == "analyzing"
+        assert "no more heartbeats" not in caplog.text
+        last = clock.now
+        clock.now += step
+        assert clock.now > start + MAX_ATTEMPT
+        await until(lambda: "no more heartbeats" in caplog.text)
+        await other.sweep()
+        assert (bench.status(run_id), lease()) == ("analyzing", last)
+    finally:
+        gate.release.set()
+    await task
+    assert bench.status(run_id) == "done" and (await bench.read(run_id))[0] is not None
 
 
 async def test_lease_survives_failed_renewals(tmp_path, bundle_dir):

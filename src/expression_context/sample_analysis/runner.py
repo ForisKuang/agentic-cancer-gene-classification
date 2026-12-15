@@ -7,8 +7,9 @@ once and never replaced, and holds ``{"result": ...}`` or
 of the run's row; readers open only the generation that row names, so a worker
 that lost its run can write its own file but never change what is served.
 
-While an attempt runs it renews its lease. A lease that lapses means the process
-died: any live process then marks the run failed.
+While an attempt runs it renews its lease, for at most ``MAX_ATTEMPT``. A lease
+that lapses means the process died or the analysis is stuck: any live process
+then marks the run failed.
 
 The files live in the run's directory, so deleting the run deletes them, and
 that directory is never created here: a result computed for a run deleted
@@ -40,8 +41,9 @@ logger = logging.getLogger(__name__)
 # Ten missed heartbeats, not the age of the attempt, mean its process is gone.
 CLAIM_LEASE = timedelta(minutes=5)
 HEARTBEAT_SECONDS = 30.0
-# An analysis takes seconds. One still running after this is stuck: its lease is
-# left to lapse so that the run doesn't stay "analyzing" for ever.
+# An analysis takes seconds. After this it gets no more heartbeats, so that a stuck
+# one doesn't stay "analyzing" for ever. A heartbeat cutoff, not a deadline: the
+# analysis isn't stopped, and may publish if it finishes while it owns the run.
 MAX_ATTEMPT = timedelta(hours=1)
 SWEEP_INTERVAL_SECONDS = 60.0
 # Run ids held in memory. The rest of a backlog waits as ``uploaded`` rows.
@@ -233,12 +235,25 @@ class SampleAnalysisRunner:
         try:
             await self._process_claimed(run_id, attempt, reference)
         except asyncio.CancelledError:  # shutting down: hand it to the next process
-            if await self.store.release(run_id, attempt, self.clock()):
-                await asyncio.to_thread(self._discard, run_id, attempt)
+            await self._hand_back(run_id, attempt)
             raise
         finally:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
+
+    async def _hand_back(self, run_id: str, attempt: str) -> None:
+        """Release the run and remove this attempt's file, unless it was already
+        published. Never raises: an error here would replace the cancellation,
+        and the worker would carry on instead of stopping."""
+        try:
+            if not await self.store.release(run_id, attempt, self.clock()):
+                state = await self.store.state(run_id)
+                if state is not None and state.result == attempt:
+                    return
+            await asyncio.to_thread(self._discard, run_id, attempt)
+        except Exception as exc:  # the lease lapses, and the next result clears the file
+            logger.warning("Could not hand back sample run %s at shutdown (%s)",
+                           run_id, type(exc).__name__)
 
     async def _keep_lease(self, run_id: str, attempt: str) -> None:
         started = self.clock()
@@ -246,7 +261,9 @@ class SampleAnalysisRunner:
             await asyncio.sleep(self.heartbeat_seconds)
             now = self.clock()
             if now - started > self.max_attempt:
-                logger.error("Analysis of sample run %s is stuck; giving it up", run_id)
+                logger.error("Analysis of sample run %s is still running after %s: no more "
+                             "heartbeats. It is marked failed if its lease lapses first.",
+                             run_id, self.max_attempt)
                 return
             try:
                 if not await self.store.renew(run_id, attempt, now):
@@ -256,18 +273,24 @@ class SampleAnalysisRunner:
                                run_id, type(exc).__name__)
 
     async def _process_claimed(self, run_id: str, attempt: str, reference: Reference) -> None:
-        loop = asyncio.get_running_loop()
         record = await self.runs.get(run_id)
         if record is None:
             return
-        status, document = await loop.run_in_executor(self._threads, self._compute, record, reference)
+        status, document = await asyncio.get_running_loop().run_in_executor(
+            self._threads, self._compute, record, reference)
         if not await self.store.renew(run_id, attempt, self.clock()):
             return  # deleted or taken over meanwhile: write nothing
         generation: Optional[str] = attempt
         earlier: List[Path] = []
+        write = self._threads.submit(
+            _write_generation, self.storage.resolve(run_id), attempt, document)
         try:
-            earlier = await loop.run_in_executor(
-                self._threads, _write_generation, self.storage.resolve(run_id), attempt, document)
+            earlier = await asyncio.wrap_future(write)
+        except asyncio.CancelledError:
+            # The thread can't be interrupted and shutdown doesn't wait for it.
+            # Nothing was published, so the file goes as soon as it is written.
+            write.add_done_callback(lambda _: self._discard(run_id, attempt))
+            raise
         except OSError as exc:
             logger.error("Could not store the analysis of sample run %s (%s)",
                          run_id, type(exc).__name__)
