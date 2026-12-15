@@ -60,6 +60,9 @@ CREATE TABLE IF NOT EXISTS {SAMPLE_RUNS_TABLE} (
     created_at DATETIME(6) NOT NULL,
     updated_at DATETIME(6) NOT NULL,
     deletion_requested_at DATETIME(6) NULL,
+    analysis_attempt CHAR(32) NULL,
+    analysis_lease_at DATETIME(6) NULL,
+    analysis_result CHAR(32) NULL,
     INDEX idx_expression_context_sample_runs_owner (owner, created_at),
     INDEX idx_expression_context_sample_runs_created (created_at, id),
     INDEX idx_expression_context_sample_runs_deletion (deletion_requested_at, created_at, id)
@@ -79,6 +82,12 @@ SCHEMA_UPGRADES: Tuple[Tuple[str, str, int], ...] = (
      f"ALTER TABLE {SAMPLE_RUNS_TABLE} ADD INDEX idx_expression_context_sample_runs_deletion "
      "(deletion_requested_at, created_at, id)",
      1061),
+    # Owned by sample_analysis/store.py; this store neither reads nor writes them.
+    *((f"SHOW COLUMNS FROM {SAMPLE_RUNS_TABLE} LIKE '{column}'",
+       f"ALTER TABLE {SAMPLE_RUNS_TABLE} ADD COLUMN {column} {kind} NULL",
+       1060)
+      for column, kind in (("analysis_attempt", "CHAR(32)"), ("analysis_lease_at", "DATETIME(6)"),
+                           ("analysis_result", "CHAR(32)"))),
 )
 
 # Before the marker existed, pending deletion was a 'deleting' status. Its

@@ -19,10 +19,19 @@ from fastapi.testclient import TestClient
 from src import auth
 from src.config import settings as acgc_settings
 from src.expression_context import register_expression_context
-from src.expression_context.sample_analysis.engine import analyze_sample
+from src.expression_context.sample_analysis import runner as runner_module
+from src.expression_context.sample_analysis.engine import AnalysisFailed, analyze_sample
 from src.expression_context.sample_analysis.reference import INVALID, NOT_CONFIGURED, ReferenceProvider
-from src.expression_context.sample_analysis.runner import CLAIM_LEASE, SampleAnalysisRunner
-from src.expression_context.sample_analysis.store import InMemoryAnalysisStore, MySQLAnalysisStore
+from src.expression_context.sample_analysis.runner import (
+    CLAIM_LEASE,
+    MAX_ATTEMPT,
+    SampleAnalysisRunner,
+)
+from src.expression_context.sample_analysis.store import (
+    AnalysisState,
+    InMemoryAnalysisStore,
+    MySQLAnalysisStore,
+)
 from src.expression_context.sample_runs.models import SampleRunRecord
 from src.expression_context.sample_runs.service import SampleRunService
 from src.expression_context.sample_runs.storage import SampleStorage, sha256_hex
@@ -68,12 +77,13 @@ class Bench:
         self.storage = SampleStorage(tmp_path / "samples")
         self.reference = ReferenceProvider(str(reference_dir) if reference_dir else None)
         self.kwargs = kwargs
+        self.store = InMemoryAnalysisStore(self.runs)
         self.runner = self.new_runner()
         self.service = SampleRunService(store=self.runs, storage=self.storage, analysis=self.runner)
 
     def new_runner(self, **kwargs):
         return SampleAnalysisRunner(
-            runs=self.runs, store=InMemoryAnalysisStore(self.runs), storage=self.storage,
+            runs=self.runs, store=self.store, storage=self.storage,
             reference=self.reference, **{**self.kwargs, **kwargs})
 
     async def add(self, n=1, status="uploaded", updated_at=None, cancer="BLCA") -> str:
@@ -94,7 +104,13 @@ class Bench:
         return self.runs.runs[run_id].status
 
     async def read(self, run_id):
-        return await self.runner.read(await self.runs.get(run_id))
+        """(result, reason)"""
+        status, result, reason = await self.runner.read(run_id)
+        assert status == self.status(run_id)
+        return result, reason
+
+    def published(self, run_id):
+        return self.storage.root / run_id / f"analysis.{self.store._analyses[run_id].result}.json"
 
     def files(self, run_id):
         path = self.storage.root / run_id
@@ -133,8 +149,8 @@ async def test_process_stores_a_private_result(tmp_path, bundle_dir, caplog):
     run_id = await bench.add()
     await bench.runner.process(run_id)
     assert bench.status(run_id) == "done"
-    assert bench.files(run_id) == ["analysis.json", "normalized.tsv.gz", "original.tsv"]
-    path = bench.storage.root / run_id / "analysis.json"
+    path = bench.published(run_id)
+    assert bench.files(run_id) == [path.name, "normalized.tsv.gz", "original.tsv"]
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     result, reason = await bench.read(run_id)
     assert reason is None and result["lineage"]["call"] == "Neuroendocrine"
@@ -168,7 +184,7 @@ async def test_failures_are_safe_and_can_be_rerun(tmp_path, bundle_dir, caplog):
     await bench.runner.process(run_id)
     result, (code, message) = await bench.read(run_id)
     assert (bench.status(run_id), result, code) == ("failed", None, "internal_error")
-    stored = (bench.storage.root / run_id / "analysis.json").read_text()
+    stored = bench.published(run_id).read_text()
     for text in (message, caplog.text, stored):
         assert "123.456" not in text and SAMPLE_ID not in text
     assert "RuntimeError" in caplog.text
@@ -193,19 +209,31 @@ async def test_unknown_cancer_type_fails_with_its_reason(tmp_path, bundle_dir):
     bench = Bench(tmp_path, bundle_dir)
     run_id = await bench.add(cancer="nonsense")
     await bench.runner.process(run_id)
-    document = json.loads((bench.storage.root / run_id / "analysis.json").read_text())
+    document = json.loads(bench.published(run_id).read_text())
     assert list(document) == ["error"] and document["error"]["code"] == "unknown_cancer_type"
     assert (await bench.read(run_id))[1][0] == "unknown_cancer_type"
 
 
-async def test_unstorable_result_fails_the_run(tmp_path, bundle_dir):
+async def test_unstorable_result_fails_the_run(tmp_path, bundle_dir, monkeypatch):
     bench = Bench(tmp_path, bundle_dir)
     run_id = await bench.add()
-    (bench.storage.root / run_id / "analysis.json").mkdir()  # the rename can't replace it
+
+    def full(source, target):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(runner_module.os, "replace", full)
     await bench.runner.process(run_id)
     assert bench.status(run_id) == "failed"
     assert (await bench.read(run_id))[1][0] == "interrupted"
-    assert not [f for f in bench.files(run_id) if f.endswith(".tmp")]
+    assert bench.files(run_id) == ["normalized.tsv.gz", "original.tsv"]
+
+
+async def test_done_run_without_its_file_says_so(tmp_path, bundle_dir):
+    bench = Bench(tmp_path, bundle_dir)
+    run_id = await bench.add()
+    await bench.runner.process(run_id)
+    bench.published(run_id).unlink()
+    assert (await bench.read(run_id))[1][0] == "result_missing"
 
 
 async def test_concurrency_is_bounded_and_off_the_event_loop(tmp_path, bundle_dir):
@@ -244,20 +272,211 @@ async def test_shutdown_hands_the_run_to_the_next_process(tmp_path, bundle_dir):
         await successor.aclose()
 
 
-async def test_crash_mid_analysis_is_not_stranded(tmp_path, bundle_dir):
-    bench = Bench(tmp_path, bundle_dir)
-    now = datetime.now(timezone.utc)
-    dead = await bench.add(1, "analyzing", now - CLAIM_LEASE - timedelta(seconds=1))
-    alive = await bench.add(2, "analyzing", now)  # perhaps another replica's
+class Clock:
+    def __init__(self):
+        self.now, self.calls = datetime.now(timezone.utc), 0
+
+    def __call__(self):
+        self.calls += 1
+        return self.now
+
+
+def labelled(label):
+    """An analysis whose result says which worker made it."""
+    def analyze(*args, **kwargs):
+        return analyze_sample(*args, **kwargs).model_copy(update={"warnings": [label]})
+    return analyze
+
+
+async def test_expired_worker_cannot_replace_a_newer_result(tmp_path, bundle_dir, monkeypatch):
+    """Review round 1: A pauses just before publishing, its lease lapses, B
+    analyzes the run again and finishes, then A resumes."""
+    clock = Clock()
+    bench = Bench(tmp_path, bundle_dir, clock=clock)
+    run_id = await bench.add()
+    a, b = bench.new_runner(analyze=labelled("A")), bench.new_runner(analyze=labelled("B"))
+    a.heartbeat_seconds = 3600  # A's process is frozen: no heartbeat either
+    paused, resume = threading.Event(), threading.Event()
+    replace = os.replace
+
+    def pause_once(source, target):
+        if not paused.is_set():
+            paused.set()
+            assert resume.wait(WAIT_SECONDS)
+        replace(source, target)
+
+    monkeypatch.setattr(runner_module.os, "replace", pause_once)
+    late = asyncio.create_task(a.process(run_id))
+    await until(paused.is_set)
+    clock.now += timedelta(minutes=11)
+    assert await b.rerun(run_id)
+    await b.process(run_id)
+    assert (await bench.read(run_id))[0]["warnings"] == ["B"]
+    winner = bench.files(run_id)
+    resume.set()
+    await late
+    assert bench.status(run_id) == "done"
+    assert (await bench.read(run_id))[0]["warnings"] == ["B"]
+    assert [f for f in bench.files(run_id) if f.startswith("analysis.")] == [
+        f for f in winner if f.endswith(".json")]  # A's own file is gone, B's is not
+
+
+async def test_a_long_healthy_analysis_keeps_its_lease(tmp_path, bundle_dir):
+    """Review round 1: several lease periods pass while the worker is alive."""
+    clock, gate = Clock(), Gate()
+    bench = Bench(tmp_path, bundle_dir, clock=clock, analyze=gate)
+    run_id = await bench.add()
+    bench.runner.heartbeat_seconds = 0.01
+    other = bench.new_runner(analyze=analyze_sample)
+    task = asyncio.create_task(bench.runner.process(run_id))
+    await until(gate.entered.is_set)
+    try:
+        for _ in range(8):  # 4.8 lease periods
+            clock.now += CLAIM_LEASE * 0.6
+            seen = clock.calls
+            await until(lambda: clock.calls > seen + 1)  # a whole heartbeat went by
+            await other.sweep()
+            assert bench.status(run_id) == "analyzing"
+            assert not await other.rerun(run_id)
+    finally:
+        gate.release.set()
+    await task
+    assert bench.status(run_id) == "done"
+
+
+async def test_a_stuck_analysis_gives_up_its_lease(tmp_path, bundle_dir):
+    clock, gate = Clock(), Gate()
+    bench = Bench(tmp_path, bundle_dir, clock=clock, analyze=gate, heartbeat_seconds=0.01)
+    run_id = await bench.add()
+    task = asyncio.create_task(bench.runner.process(run_id))
+    await until(gate.entered.is_set)
+    clock.now += MAX_ATTEMPT + timedelta(seconds=1)
+    await asyncio.sleep(0.1)
+    await bench.runner.sweep()
+    assert bench.status(run_id) == "failed"
+    gate.release.set()
+    await task  # its late result is discarded
+    assert bench.status(run_id) == "failed"
+    assert bench.files(run_id) == ["normalized.tsv.gz", "original.tsv"]
+
+
+async def test_lease_survives_failed_renewals(tmp_path, bundle_dir):
+    gate = Gate()
+    bench = Bench(tmp_path, bundle_dir, analyze=gate, heartbeat_seconds=0.01)
+    run_id = await bench.add()
+    renew, failures = bench.store.renew, []
+
+    async def flaky(*args):
+        if len(failures) < 3:
+            failures.append(1)
+            raise ConnectionError("database away")
+        return await renew(*args)
+
+    bench.store.renew = flaky
+    task = asyncio.create_task(bench.runner.process(run_id))
+    await until(lambda: len(failures) == 3)
+    gate.release.set()
+    await task
+    assert bench.status(run_id) == "done"
+
+
+async def test_abandoned_claim_is_failed_not_stranded(tmp_path, bundle_dir):
+    """Dead means the lease lapsed, however old or young the claim is."""
+    clock = Clock()
+    bench = Bench(tmp_path, bundle_dir, clock=clock)
+    dead, alive = await bench.add(1), await bench.add(2)
+    start = clock.now
+    for run_id, attempt in ((dead, "d" * 32), (alive, "e" * 32)):
+        assert await bench.store.claim(run_id, attempt, start)
+    (bench.storage.root / dead / f"analysis.{'d' * 32}.json").write_text("{}")  # died publishing
+    clock.now = start + CLAIM_LEASE
+    await bench.store.renew(alive, "e" * 32, clock.now)
+    await bench.runner.sweep()  # exactly one lease old: not yet lapsed
+    assert (bench.status(dead), bench.status(alive)) == ("analyzing", "analyzing")
+    clock.now += timedelta(seconds=1)
     await bench.runner.sweep()
     assert (bench.status(dead), bench.status(alive)) == ("failed", "analyzing")
     assert (await bench.read(dead))[1][0] == "interrupted"
     assert await bench.runner.rerun(dead) and not await bench.runner.rerun(alive)
+    await bench.runner.process(dead)  # and its leftovers go with the next result
+    assert bench.files(dead) == [bench.published(dead).name, "normalized.tsv.gz", "original.tsv"]
     # Also without a reference: it must not stay "analyzing".
-    bare = Bench(tmp_path / "bare", None)
-    dead = await bare.add(1, "analyzing", now - CLAIM_LEASE - timedelta(seconds=1))
+    bare = Bench(tmp_path / "bare", None, clock=clock)
+    dead = await bare.add()
+    await bare.store.claim(dead, "d" * 32, start)
     await bare.runner.sweep()
     assert bare.status(dead) == "failed"
+
+
+async def test_rerun_replaces_the_published_generation(tmp_path, bundle_dir):
+    bench = Bench(tmp_path, bundle_dir)
+    run_id = await bench.add()
+    await bench.runner.process(run_id)
+    first = bench.published(run_id)
+    await bench.runner.rerun(run_id)
+    assert first.exists()  # until there is a successor
+    await bench.runner.process(run_id)
+    assert bench.published(run_id) != first and not first.exists()
+
+
+async def test_reader_follows_a_generation_published_under_it(tmp_path, bundle_dir):
+    bench = Bench(tmp_path, bundle_dir)
+    run_id = await bench.add()
+    await bench.runner.process(run_id)
+    load, loaded = bench.runner._load, []
+
+    def superseded(run, generation):
+        if not loaded:
+            loaded.append(generation)
+            return None  # removed after the reader saw its row
+        return load(run, generation)
+
+    state, states = bench.store.state, []
+
+    async def counting(run):
+        states.append(run)
+        if len(states) == 2:
+            await bench.runner.rerun(run)
+            await bench.runner.process(run)
+        return await state(run)
+
+    bench.runner._load, bench.store.state = superseded, counting
+    result, reason = await bench.read(run_id)
+    assert result is not None and reason is None and len(states) == 2
+
+
+@pytest.mark.parametrize("how", ["delete", "retention"])
+async def test_every_generation_goes_with_the_run(tmp_path, bundle_dir, how):
+    bench = Bench(tmp_path, bundle_dir)
+    run_id = await bench.add()
+    await bench.runner.process(run_id)
+    for leftover in (f"analysis.{'a' * 32}.json", f"analysis.{'b' * 32}.tmp"):
+        (bench.storage.root / run_id / leftover).write_text("{}")
+    if how == "delete":
+        assert await bench.service.delete(run_id)
+    else:
+        bench.service.retention_days = 1
+        assert await bench.service.purge_expired(datetime.now(timezone.utc) + timedelta(days=2)) == 1
+    assert bench.files(run_id) is None and run_id not in bench.runs.runs
+
+
+async def test_backlog_above_the_queue_limit_is_drained(tmp_path, bundle_dir):
+    """The queue stays bounded; rows beyond it are picked up as it empties,
+    without waiting for the next sweep."""
+    def instant(*args, **kwargs):
+        raise AnalysisFailed("synthetic", "Synthetic.")
+
+    bench = Bench(tmp_path, bundle_dir, queue_limit=3, sweep_interval_seconds=3600, analyze=instant)
+    runs = [await bench.add(n) for n in range(1, 9)]  # e.g. uploaded before a bundle existed
+    for run_id in runs:
+        await bench.runner.enqueue(run_id)
+    assert bench.runner._queue.qsize() == len(bench.runner._queued) == 3
+    assert {bench.status(r) for r in runs} == {"uploaded"}
+    bench.service.start()
+    try:
+        await until(lambda: all(bench.status(r) == "failed" for r in runs))
+    finally:
+        await bench.service.aclose()
 
 
 async def test_delete_during_analysis_leaves_nothing(tmp_path, bundle_dir):
@@ -277,14 +496,14 @@ async def test_delete_between_the_last_check_and_the_write(tmp_path, bundle_dir)
     write has nowhere to go and must not recreate it."""
     bench = Bench(tmp_path, bundle_dir)
     run_id = await bench.add()
-    holds = bench.runner.store.holds
+    renew = bench.store.renew
 
-    async def holds_then_delete(*args):
-        held = await holds(*args)
+    async def renew_then_delete(*args):
+        held = await renew(*args)
         assert held and await bench.service.delete(run_id)
         return held
 
-    bench.runner.store.holds = holds_then_delete
+    bench.store.renew = renew_then_delete
     await bench.runner.process(run_id)
     assert run_id not in bench.runs.runs and bench.files(run_id) is None
 
@@ -294,16 +513,16 @@ async def test_result_written_into_a_failed_deletion_is_taken_back(tmp_path, bun
     retry removes the rest."""
     bench = Bench(tmp_path, bundle_dir)
     run_id = await bench.add()
-    holds = bench.runner.store.holds
+    renew = bench.store.renew
 
-    async def holds_then_mark(*args):
-        held = await holds(*args)
+    async def renew_then_mark(*args):
+        held = await renew(*args)
         await bench.runs.mark_deletion(run_id, datetime.now(timezone.utc))
         return held
 
-    bench.runner.store.holds = holds_then_mark
+    bench.store.renew = renew_then_mark
     await bench.runner.process(run_id)
-    assert "analysis.json" not in bench.files(run_id)
+    assert not [f for f in bench.files(run_id) if f.startswith("analysis.")]
     assert await bench.service.purge_expired() == 1
     assert bench.files(run_id) is None and run_id not in bench.runs.runs
 
@@ -492,34 +711,50 @@ async def _store_contract(runs, store):
     assert await store.list_waiting(10) == [one, two, three]
     assert await store.list_waiting(2) == [one, two]
 
-    assert await store.claim(one, start) and not await store.claim(one, later)
+    a, b = "a" * 32, "b" * 32
+    assert await store.state(one) == AnalysisState("uploaded", None)
+    assert await store.claim(one, a, start) and not await store.claim(one, b, later)
     assert await store.list_waiting(10) == [two, three]
-    assert await store.holds(one, start) and not await store.holds(one, later)
+    for _ in range(2):  # also when the timestamp does not change
+        assert await store.renew(one, a, start)
+    assert not await store.renew(one, b, later)
     assert not await store.requeue(one, later)
-    assert not await store.finish(one, later, "done", later)  # someone else's claim
-    assert await store.finish(one, start, "done", later) and await status(one) == "done"
-    assert not await store.holds(one, start) and not await store.claim(one, later)
-    assert await store.requeue(one, later) and await status(one) == "uploaded"
+    assert not await store.publish(one, b, "done", b, later)
+    assert not await store.release(one, b, later)
+    assert await store.publish(one, a, "done", a, later)
+    assert await store.state(one) == AnalysisState("done", a)
+    assert not await store.renew(one, a, later)
+    assert not await store.publish(one, a, "failed", None, later)
+    assert await store.requeue(one, later)
+    assert await store.state(one) == AnalysisState("uploaded", a)
+    assert await store.claim(one, b, later) and await store.release(one, b, later)
+    assert await store.state(one) == AnalysisState("uploaded", a)
 
-    assert await store.claim(two, start)
-    assert await store.fail_stale(start, later) == 0  # strictly older claims only
-    assert await store.fail_stale(later, later) == 1 and await status(two) == "failed"
-    # The run is claimed anew: the late first worker can neither write nor finish.
-    assert await store.requeue(two, later) and await store.claim(two, later)
-    assert not await store.holds(two, start)
-    assert not await store.finish(two, start, "done", later)
+    assert await store.claim(two, a, start)
+    assert await store.fail_abandoned(start, later) == 0  # strictly older leases only
+    assert await store.renew(two, a, later)
+    assert await store.fail_abandoned(later, later) == 0  # renewed
+    assert await store.fail_abandoned(later + timedelta(seconds=1), later) == 1
+    assert await store.state(two) == AnalysisState("failed", None)
+    # Claimed anew: the late first attempt can do nothing, not even renew.
+    assert await store.requeue(two, later) and await store.claim(two, b, later)
+    assert not await store.renew(two, a, later)
+    assert not await store.publish(two, a, "done", a, later)
+    assert await store.publish(two, b, "done", b, later)
 
     # A run pending deletion is out of reach, whatever its status.
-    assert await store.claim(three, start)
+    assert await store.claim(three, a, start)
     await runs.mark_deletion(three, later)
-    assert not await store.holds(three, start)
-    assert not await store.finish(three, start, "done", later)
-    assert await store.fail_stale(later, later) == 0
+    assert not await store.renew(three, a, start)
+    assert not await store.publish(three, a, "done", a, later)
+    assert not await store.release(three, a, later)
+    assert await store.fail_abandoned(later, later) == 0
     assert await status(three) == "analyzing"
     await runs.mark_deletion(one, later)
-    assert not await store.claim(one, later) and not await store.requeue(one, later)
+    assert not await store.claim(one, a, later) and not await store.requeue(one, later)
     assert await store.list_waiting(10) == []
-    assert not await store.claim(absent, start) and not await store.requeue(absent, start)
+    assert not await store.claim(absent, a, start) and not await store.requeue(absent, start)
+    assert await store.state(absent) is None
 
 
 async def test_in_memory_store_contract():

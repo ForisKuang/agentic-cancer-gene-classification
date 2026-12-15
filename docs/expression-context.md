@@ -429,9 +429,13 @@ All created by the module, only when enabled; dropped on removal.
   `report_json`, `status` (`uploaded|analyzing|done|failed`; analysis only),
   `original_filename`, `original_path`, `normalized_path`, `sha256`,
   `normalized_sha256`, `size_bytes`, `created_at`, `updated_at`,
-  `deletion_requested_at` (pending-deletion marker, separate from `status`).
+  `deletion_requested_at` (pending-deletion marker, separate from `status`),
+  and for the analysis `analysis_attempt` (the attempt that owns an
+  `analyzing` run), `analysis_lease_at` (its last heartbeat) and
+  `analysis_result` (the published result's generation).
   `MySQLSampleRunStore.ensure_schema` runs at startup and is idempotent: it
-  creates the table, adds `deletion_requested_at` and the paging indexes to a
+  creates the table, adds `deletion_requested_at`, the paging indexes and the
+  `analysis_*` columns to a
   table created by an earlier version, and turns legacy `status='deleting'`
   rows into pending deletions (marker set, status reset to `uploaded`).
 
