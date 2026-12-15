@@ -384,7 +384,8 @@ def test_samples_routes_absent_unless_enabled(tmp_path):
 
     assert paths(make_settings()) == []
     assert sorted(paths(make_settings(samples_enabled=True, samples_dir=str(tmp_path)))) == [
-        URL, f"{URL}/cancer-types", f"{URL}/{{run_id}}", f"{URL}/{{run_id}}/normalized.tsv.gz",
+        URL, f"{URL}/cancer-types", f"{URL}/{{run_id}}",
+        f"{URL}/{{run_id}}/impact", f"{URL}/{{run_id}}/normalized.tsv.gz",
     ]
 
 

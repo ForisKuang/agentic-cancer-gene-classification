@@ -114,7 +114,7 @@ def _table(kind, text, sample):
     if not matched:
         raise InvalidImpact(f"{kind}: no matching sample rows.")
     section = {"status": "assessed", "findings": findings}
-    if matrix or kind == "cna":
+    if kind == "cna":
         section.update(
             covered_genes=sorted(covered), status="assessed" if covered else "not_assessed"
         )
@@ -180,11 +180,11 @@ def parse(
         or ("json" in files and len(files) > 1)
     ):
         raise InvalidImpact("Choose one JSON file or cBioPortal files.")
-    doc = {"schema_version": 1}
+    doc: dict[str, object] = {"schema_version": 1}
     source = ""
     for kind, part in files.items():
         data = part.content
-        if data.startswith(b"\x1f\x8b") or part.filename.lower().endswith(".gz"):
+        if data.startswith(b"\x1f\x8b") or (part.filename or "").lower().endswith(".gz"):
             data = decompress(data, budget)
         budget -= len(data)
         if budget < 0:
