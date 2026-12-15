@@ -1108,8 +1108,9 @@ Pieces:
   evidence list, export-wide: a PMID that any gene record marks as retracted is
   dropped from every gene, whether cited as `PMID:<n>`, a bare numeric id or
   inside a nested evidence object. In the Dec-10 export the only marker is the
-  title: one starting with `Retracted:`, `[Retracted`, or the label
-  `Retracted Article` / `Retracted Note`. A retraction notice
+  title: one starting with `Retracted:`, the bracketed label `[Retracted]`, or
+  the label `Retracted Article` / `Retracted Note`. A title that merely begins
+  with the word (`[Retracted articles in oncology: a review]`) is kept. A retraction notice
   (`Retraction: ...`) is not itself treated as a retracted paper. `tags/` and `site/` are never read. Reviews whose note
   mentions an alias (`review:alias_noise`) and the triage `driver` column are
   kept only as `flagged_calls`, which consumers never use. The Dec-10 export has
@@ -1137,7 +1138,8 @@ Pieces:
   `stream1_score`/`stream2_score`/`central_score` (the Dec-3 download) and
   `stream1_score_v10`/`stream2_score_v10`/`central_score_v10` (the Dec-10
   export); any other header set, including another version suffix, fails the
-  import and the error lists the headers found.
+  import and the error lists the headers found. That includes a score column of
+  another version beside a complete set (e.g. `central_score_v11`).
   The file must use exactly one of these sets, complete, with no column from
   another (unrelated columns such as `level`, `label`, `s1_strength` are
   fine). Values must be plain decimal numbers in [0, 1], checked on the exact

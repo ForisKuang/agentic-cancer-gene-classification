@@ -140,6 +140,11 @@ SCORE_HEADER_VARIANTS: Tuple[Dict[str, str], ...] = (
         "central_score": "central_score_v10",
     },
 )
+# A score column whatever its suffix or case ("central_score_v11", "central_v11"); one
+# outside the family in use is another scoring version, never an unrelated column.
+_SCORE_SHAPED_RE = re.compile(
+    r"(?:stream[12]|s[12]|central)_score(?:(?![a-z])|v[0-9])|central_?v?[0-9]", re.IGNORECASE
+)
 _SCORE_NULLS = frozenset({"", "na", "nan"})
 _GENE_RECORD_RE = re.compile(r"^triage/gene_records/(?P<sub>[^/]+)/genes/(?P<file>[^/]+)\.json$")
 SPOOL_CHUNK_BYTES = 1024 * 1024
@@ -397,6 +402,12 @@ _RETRACTED_TITLE_RE = re.compile(
     r"[\s\[({<\"'*]*retracted\s+(?:article|note)\s*(?:[:.;,\])}>\"'*]|[-\u2013\u2014]\s|$)",
     re.IGNORECASE,
 )
+# The bracketed label: "[Retracted] ...", "[Retracted: ...]", "[Retracted Publication] ...".
+# It must end there too: "[Retracted articles in oncology: a review]" is a translated title.
+_RETRACTED_BRACKET_RE = re.compile(
+    r"\s*\[\s*retracted(?:\s*(?:[\]:.]|[-\u2013\u2014]\s|$)|\s+(?:paper|publication)\s*\])",
+    re.IGNORECASE,
+)
 
 
 def is_retracted_item(item: Dict[str, Any]) -> bool:
@@ -409,8 +420,9 @@ def is_retracted_item(item: Dict[str, Any]) -> bool:
     - a ``retracted`` (or ``is_retracted``) boolean;
     - ``publication_types`` / ``pub_types`` containing "Retracted Publication"
       (PubMed's publication type for a retracted article);
-    - a title starting with "Retracted:" or "[Retracted" (any case), or with the
-      label "Retracted Article" / "Retracted Note" (``_RETRACTED_TITLE_RE``).
+    - a title starting with "Retracted:" (any case), the bracketed label
+      "[Retracted]" (``_RETRACTED_BRACKET_RE``), or the label "Retracted
+      Article" / "Retracted Note" (``_RETRACTED_TITLE_RE``).
     """
     if item.get("retracted") is True or item.get("is_retracted") is True:
         return True
@@ -423,8 +435,8 @@ def is_retracted_item(item: Dict[str, Any]) -> bool:
         ):
             return True
     title = str(item.get("title") or "")
-    return title.lstrip().lower().startswith(("retracted:", "[retracted")) or bool(
-        _RETRACTED_TITLE_RE.match(title)
+    return title.lstrip().lower().startswith("retracted:") or bool(
+        _RETRACTED_BRACKET_RE.match(title) or _RETRACTED_TITLE_RE.match(title)
     )
 
 
@@ -910,7 +922,8 @@ def _score_columns(header: List[str], name: str) -> Dict[str, str]:
 
     Exactly one SCORE_HEADER_VARIANTS family must be present, complete, and no
     column of another family may appear (``central`` beside
-    ``stream1_score``/``stream2_score``/``central_score`` is ambiguous).
+    ``stream1_score``/``stream2_score``/``central_score`` is ambiguous), nor a
+    score column of an unknown version (``central_score_v11``).
     Unrelated columns (gene, level, label, s1_strength, ...) are ignored.
     Column names are already unique (:func:`_tsv_header`).
     """
@@ -918,8 +931,12 @@ def _score_columns(header: List[str], name: str) -> Dict[str, str]:
     touched = [v for v in SCORE_HEADER_VARIANTS if present & set(v.values())]
     expected = " or ".join(", ".join(v.values()) for v in SCORE_HEADER_VARIANTS)
     found = ", ".join(header) or "none"
+    known = {column for variant in SCORE_HEADER_VARIANTS for column in variant.values()}
+    unsupported = [h for h in header if h not in known and _SCORE_SHAPED_RE.match(h)]
     if len(touched) > 1:
         problem = "columns from more than one known score header set"
+    elif unsupported:
+        problem = f"unsupported score columns ({', '.join(unsupported)})"
     elif not touched or not set(touched[0].values()) <= present:
         problem = "no complete known score header set"
     else:

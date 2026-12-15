@@ -221,6 +221,14 @@ def test_retracted_abstract_is_dropped_everywhere(tarball):
         {"pmid": "1", "title": "Retracted: something"},
         {"pmid": "1", "title": "  RETRACTED: something"},
         {"pmid": "1", "title": "[Retracted] something"},
+        {"pmid": "1", "title": " [RETRACTED]Something"},
+        {"pmid": "1", "title": "[Retracted: something]"},
+        {"pmid": "1", "title": "[Retracted. Something]"},
+        {"pmid": "1", "title": "[Retracted \u2013 something]"},
+        {"pmid": "1", "title": "[Retracted Publication] something"},
+        {"pmid": "1", "title": "[Retracted paper] something"},
+        {"pmid": "1", "title": "[Retracted article: something]"},
+        {"pmid": "1", "title": "[Retracted] Articles on something"},
         {"pmid": "1", "title": "Retracted Article: something"},
         {"pmid": "1", "title": "RETRACTED ARTICLE: something"},
         {"pmid": "1", "title": "Retracted Note: something"},
@@ -240,6 +248,12 @@ def test_retraction_detector_markers(item):
     [
         {"pmid": "1", "title": "Study of retracted-protein binding"},
         {"pmid": "1", "title": "Retracted articles in oncology: a survey"},
+        {"pmid": "1", "title": "[Retracted articles in oncology: a review]"},
+        {"pmid": "1", "title": "[Retracted publications: a survey]"},
+        {"pmid": "1", "title": "[Retracted papers]"},
+        {"pmid": "1", "title": "[Retracted paper citations persist for years]"},
+        {"pmid": "1", "title": "[Retracted-protein binding in SYNTHETIC cells]"},
+        {"pmid": "1", "title": "[Retraction] something"},  # the notice, not the paper
         {"pmid": "1", "title": "Retracted article citations persist for years"},
         {"pmid": "1", "title": "Retracted article-level metrics"},
         {"pmid": "1", "title": "Retracted notes and their readers"},
@@ -1092,6 +1106,31 @@ def test_ambiguous_score_headers_are_rejected(tmp_path, header):
 def test_unrelated_extra_score_columns_are_accepted(tmp_path):
     header = "gene\ts1_score\ts2_score\tcentral\ts1_strength\ts2_strength\tlevel\tlabel"
     change = _scores_mutation(lambda data: _replace_header(data, header))
+    scores = _scored(build_tarball(tmp_path, mutate=change))
+    assert scores["SYNTHOT1"] == oi.GeneScores(0.9123, 0.8876, 0.93456789)
+
+
+V10_COLUMNS = "gene\tstream1_score_v10\tstream2_score_v10\tcentral_score_v10"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "central_score_v11", "stream1_score_v9", "s2_score_v10", "central_score_V10",
+        "Central_Score", "central_score_new", "central_score.2", "central_scorev11", "central_v11",
+    ],
+)
+def test_a_score_column_of_another_version_is_rejected(tmp_path, extra):
+    """A complete known set does not make a second scoring version an unrelated column."""
+    change = _scores_mutation(lambda data: _replace_header(data, f"{V10_COLUMNS}\t{extra}"))
+    with pytest.raises(oi.OncoTaggerExportError) as excinfo:
+        _convert(build_tarball(tmp_path, mutate=change))
+    assert f"unsupported score columns ({extra})" in str(excinfo.value)
+
+
+def test_unrelated_columns_beside_the_v10_scores_are_accepted(tmp_path):
+    unrelated = "stream1\tstream2\ts1_fda\ts2_n_marker_labels\tcentral_nervous_system\tcentral_scorer"
+    change = _scores_mutation(lambda data: _replace_header(data, f"{V10_COLUMNS}\t{unrelated}"))
     scores = _scored(build_tarball(tmp_path, mutate=change))
     assert scores["SYNTHOT1"] == oi.GeneScores(0.9123, 0.8876, 0.93456789)
 
