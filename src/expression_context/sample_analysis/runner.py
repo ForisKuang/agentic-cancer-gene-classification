@@ -229,9 +229,10 @@ class SampleAnalysisRunner:
         if reference is None:
             return
         attempt = uuid.uuid4().hex
-        if not await self.store.claim(run_id, attempt, self.clock()):
+        claimed_at = self.clock()
+        if not await self.store.claim(run_id, attempt, claimed_at):
             return  # deleted, or another worker has it
-        heartbeat = asyncio.create_task(self._keep_lease(run_id, attempt))
+        heartbeat = asyncio.create_task(self._keep_lease(run_id, attempt, claimed_at))
         try:
             await self._process_claimed(run_id, attempt, reference)
         except asyncio.CancelledError:  # shutting down: hand it to the next process
@@ -255,12 +256,11 @@ class SampleAnalysisRunner:
             logger.warning("Could not hand back sample run %s at shutdown (%s)",
                            run_id, type(exc).__name__)
 
-    async def _keep_lease(self, run_id: str, attempt: str) -> None:
-        started = self.clock()
+    async def _keep_lease(self, run_id: str, attempt: str, claimed_at: datetime) -> None:
         while True:
             await asyncio.sleep(self.heartbeat_seconds)
             now = self.clock()
-            if now - started > self.max_attempt:
+            if now - claimed_at > self.max_attempt:
                 logger.error("Analysis of sample run %s is still running after %s: no more "
                              "heartbeats. It is marked failed if its lease lapses first.",
                              run_id, self.max_attempt)
