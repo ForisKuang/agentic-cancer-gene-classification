@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -11,7 +12,11 @@ from pydantic import (
     model_validator,
 )
 
-Gene = Annotated[str, StringConstraints(to_upper=True, pattern=r"^[A-Za-z][A-Za-z0-9.-]{0,63}$")]
+from .symbols import canonical
+
+Gene = Annotated[
+    str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9._-]{0,63}$"), AfterValidator(canonical)
+]
 Text = Annotated[str, StringConstraints(min_length=1, max_length=2048)]
 Fraction = Annotated[float, Field(ge=0, le=1)]
 Positive = Annotated[float, Field(ge=0)]
@@ -27,7 +32,7 @@ class Model(BaseModel):
 class Annotation(Model):
     status: Literal["annotated", "not_annotated", "failed"] = "not_annotated"
     reason: Text | None = None
-    caution: Literal["out_of_frame", "antisense"] | None = None
+    caution: Literal["out_of_frame", "antisense", "mid_exon"] | None = None
     data_version: Text | None = None
     highest_sensitive_level: Text | None = None
     highest_resistance_level: Text | None = None
@@ -40,9 +45,7 @@ class Alteration(Model):
 
 class Mutation(Alteration):
     gene: Gene
-    protein_change: (
-        Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_*?.=()+>-]{1,128}$")] | None
-    ) = None
+    protein_change: Annotated[str, StringConstraints(min_length=1, max_length=16384)] | None = None
     origin: Literal["somatic", "germline", "unknown"] = "unknown"
     genome_build: Text | None = None
     consequence: Text
@@ -90,18 +93,21 @@ class CNA(Alteration):
         return self
 
 
-# Do not redact coordinate numbers after chromosome separators.
+# An unlabelled eight-digit number may be a breakpoint.
 BARCODE = re.compile(
-    r"P-\d+(?:-[A-Z0-9]+)*|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}(?:-[A-Z0-9]+)*|S_[A-Z]_\d+(?:_[A-Z0-9]+)+|(?<![\w:.-])\d{8}(?![\w.-])",
+    r"\bP(?:-\d+|\d{7,})(?:-[A-Z0-9]+)*|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}(?:-[A-Z0-9]+)*|S_[A-Z]_\d+(?:_[A-Z0-9]+)+"
+    r"|\b(?:MRN|medical record (?:number|no\.?)|patient (?:id|number))\s*[:#=-]?\s*\d{8}\b",
     re.I,
 )
+FRAME_PRIORITY = ("unknown", "in_frame", "mid_exon", "out_of_frame", "antisense")
 
 
 class SV(Alteration):
     gene1: Gene
     gene2: Gene | None = None
     description: Text | None = None
-    frame: Literal["in_frame", "out_of_frame", "antisense", "unknown"] = "unknown"
+    frame: Literal["in_frame", "out_of_frame", "antisense", "mid_exon", "unknown"] = "unknown"
+    frame_conflict: bool = False
     sv_type: Literal[
         "DELETION", "DUPLICATION", "INSERTION", "INVERSION", "TRANSLOCATION", "UNKNOWN"
     ] = "UNKNOWN"
@@ -114,12 +120,16 @@ class SV(Alteration):
         if self.description:
             self.description = BARCODE.sub("[redacted]", self.description)
         text = re.sub(r"[-_ ]+", " ", (self.description or "").lower())
-        self.frame = "unknown"
-        for term in ("antisense", "out of frame", "in frame"):
-            if re.search(r"\b" + term + r"\b", text):
-                self.frame = term.replace(" ", "_")
-                break
-        if self.frame in ("out_of_frame", "antisense"):
+        text = re.sub(r"\bnot in frame\b", "out of frame", text)
+        evidence = {self.frame}
+        for term in FRAME_PRIORITY[1:]:
+            if re.search(r"\b" + term.replace("_", " ") + r"\b", text):
+                evidence.add(term)
+        # Preserve conflicts across serialization, even when the description
+        # supplied the higher-priority frame and the original no longer wins.
+        self.frame_conflict = self.frame_conflict or len(evidence - {"unknown"}) > 1
+        self.frame = max(evidence, key=FRAME_PRIORITY.index)
+        if self.frame in ("out_of_frame", "antisense", "mid_exon"):
             self.oncokb.caution = self.frame
         return self
 
@@ -177,6 +187,7 @@ class ImpactRecord(Model):
     impact_sample_id: Text
     run_id: str
     oncotree_code: Annotated[str, StringConstraints(pattern=r"^[A-Z0-9_/-]{1,32}$")]
+    oncokb_tumor_type: Text | None = None
     assay: Text | None = None
     panel_version: Text | None = None
     pairing: Literal["same_specimen_confirmed", "same_patient_specimen_unconfirmed"]

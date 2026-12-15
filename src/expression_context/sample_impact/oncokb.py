@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 
 from .models import CNA, SV, Annotation, ImpactRecord, Mutation
+from .symbols import GENES
 
 BASE = "https://www.oncokb.org/api/v1/annotate/"
 DEADLINE = 30
@@ -22,7 +23,6 @@ def _terms(path):
     )
 
 
-GENES = _terms(HERE.parent / "adc_knowledge/data/hgnc_approved_symbols.txt")
 TUMOURS = _terms(HERE / "oncotree.txt")
 # Single-letter HGVS and the compact splice/promoter conventions used in MAF.
 AA = r"[ACDEFGHIKLMNPQRSTVWYX*]"
@@ -47,15 +47,20 @@ def _skip_reason(item, tumour):
     if isinstance(item, Mutation):
         if not item.protein_change:
             return "missing_protein_change"
-        if not PROTEIN.fullmatch(item.protein_change.removeprefix("p.")):
+        if len(item.protein_change) > 128 or not PROTEIN.fullmatch(
+            item.protein_change.removeprefix("p.")
+        ):
             return "unknown_protein_change"
     return None
 
 
 def _query(item):
     if isinstance(item, Mutation):
+        alteration = item.protein_change.removeprefix("p.")
+        if item.gene == "TERT" and alteration.casefold() == "promoter":
+            alteration = "Promoter Mutation"
         return "mutations/byProteinChange", dict(
-            gene={"hugoSymbol": item.gene}, alteration=item.protein_change.removeprefix("p.")
+            gene={"hugoSymbol": item.gene}, alteration=alteration
         )
     if isinstance(item, CNA):
         return "copyNumberAlterations", dict(
@@ -68,7 +73,7 @@ def _query(item):
         geneA={"hugoSymbol": item.gene1},
         geneB={"hugoSymbol": item.gene2 or item.gene1},
         functionalFusion=item.fusion,
-        structuralVariantType=item.sv_type,
+        structuralVariantType="DELETION" if item.gene1 == item.gene2 else item.sv_type,
     )
 
 
@@ -81,7 +86,7 @@ def prepare(record: ImpactRecord, token: str | None):
     for item in _items(record):
         caution = (
             item.frame
-            if isinstance(item, SV) and item.frame in ("antisense", "out_of_frame")
+            if isinstance(item, SV) and item.frame in ("antisense", "out_of_frame", "mid_exon")
             else None
         )
         reason = _skip_reason(item, record.oncotree_code) or ("pending" if token else "disabled")

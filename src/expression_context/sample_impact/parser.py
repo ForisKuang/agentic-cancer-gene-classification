@@ -10,6 +10,7 @@ from ..sample_runs.models import SAMPLE_ID_PATTERN, SampleRunRecord
 from ..sample_runs.multipart import FormPart
 from ..sample_runs.parser import ParseLimits, _records, decompress
 from .models import CALLS, CNA, SV, ImpactRecord, Mutation
+from .symbols import GENES, canonical
 
 LIMITS = ParseLimits(max_columns=50000)
 PREFIX = re.compile(r"^(P-?[0-9]+|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4})(?:[-_.]|$)", re.I)
@@ -28,14 +29,16 @@ def _integer(raw):
 
 
 def _symbol(row, entrez, line, prefix=""):
-    symbol = row.get(prefix + "Hugo_Symbol")
-    if symbol and symbol.upper() not in ("NA", "UNKNOWN"):
+    symbol = row.get(prefix + "Hugo_Symbol", "").upper()
+    if symbol in GENES:
         return symbol
     number = row.get(prefix + "Entrez_Gene_Id")
+    if number and number not in ("NA", "0") and number in entrez:
+        return canonical(entrez[number])
+    if symbol and symbol not in ("NA", "UNKNOWN"):
+        return canonical(symbol)
     if number and number not in ("NA", "0"):
-        if number not in entrez:
-            raise InvalidImpact(f"line {line}: Entrez ID cannot be resolved in the active bundle.")
-        return entrez[number]
+        raise InvalidImpact(f"line {line}: Entrez ID cannot be resolved in the active bundle.")
     return None
 
 
@@ -51,11 +54,14 @@ def _mutation(row, gene, status):
                 raise ValueError
             if total and vaf is None:
                 vaf = alt / total
+    change = row.get("HGVSp_Short")
+    if gene == "TERT" and row["Variant_Classification"] == "5'Flank" and change in (None, "", "NA"):
+        change = "Promoter"
     return Mutation(
         gene=gene,
         origin=status if status in {"somatic", "germline"} else "unknown",
         genome_build=row.get("NCBI_Build") or None,
-        protein_change=row.get("HGVSp_Short") or None,
+        protein_change=change or None,
         consequence=row["Variant_Classification"],
         vaf=float(vaf) if vaf is not None else None,
         chromosome=row.get("Chromosome") or None,
@@ -129,7 +135,7 @@ def _table(kind, text, sample, entrez):
                 )
             else:
                 gene = (_symbol(row, entrez, line) or "").upper()
-                if not re.fullmatch("[A-Z][A-Z0-9.-]{0,63}", gene) or gene in seen:
+                if not re.fullmatch("[A-Z][A-Z0-9._-]{0,63}", gene) or gene in seen:
                     raise ValueError
                 seen.add(gene)
                 value = row[sample if matrix else "Value"]
