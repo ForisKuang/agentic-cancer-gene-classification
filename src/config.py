@@ -265,6 +265,11 @@ class Settings(BaseSettings):
     fusion_gfo_incomplete_backoff_seconds: float = Field(default=0.5, ge=0)
     fusion_gfo_incomplete_ttl_seconds: int = Field(default=86400, gt=0)
 
+    # Offline CIViC accepted-only snapshot index. Default-off; when disabled,
+    # the app does not import or open the index and behavior is byte-identical.
+    civic_evidence_enabled: bool = False
+    civic_index_path: str = "data/civic/civic_01-Dec-2026.sqlite"
+
     # Optional: OpenEvidence clinical-guideline / trial evidence lookup.
     # Off by default. When enabled, the UI renders an independent, on-demand
     # card per gene from GET /v1/genes/{gene}/openevidence (see main.py) —
