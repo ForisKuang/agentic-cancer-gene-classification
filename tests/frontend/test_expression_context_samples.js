@@ -306,13 +306,39 @@ async function testColumnOverridesSent() {
   assert.ok(nodes["ec-samples-report"].text.includes("columns as chosen on upload"));
 }
 
+async function testPrivateImpactForm() {
+  const url = "/v1/expression-context/samples/" + RUN_ID + "/impact";
+  const unsafe = "<img src=x onerror=alert(1)>";
+  const { nodes, panel, calls } = env({
+    [`GET ${LIST}`]: response({ runs: [RUN] }),
+    [`GET ${TYPES}`]: response([]),
+    [`GET ${url}`]: response({ impact_sample_id: "DNA-X", assay: unsafe }),
+    [`PUT ${url}`]: response({ detail: unsafe }, 422),
+    [`DELETE ${url}`]: response(null, 204),
+  }, { confirm: () => true });
+  await panel.init();
+  const details = nodes["ec-samples-tbody"].findAll(n => n.tagName === "details")[0];
+  details.open = true;
+  await details.fire("toggle");
+  const form = details.findAll(n => n.tagName === "form")[0];
+  assert.strictEqual(form.getAttribute("method"), "post");
+  assert.strictEqual(form.getAttribute("action"), url);
+  assert.ok(form.text.includes(unsafe));
+  await form.fire("submit", { preventDefault() {} });
+  assert.strictEqual(form.findAll(n => n.attrs.role === "alert")[0].textContent, unsafe);
+  assert.ok(form.findAll(n => n.innerHTML || n.tagName === "img").length === 0);
+  await form.findAll(n => n.textContent === "Remove DNA")[0].fire("click");
+  assert.ok(form.text.includes("No DNA record attached"));
+  assert.ok(calls.every(c => !c.url.includes("DNA-X")));
+}
+
 (async () => {
   const tests = [
     testHiddenWhenFeatureOffOrNotCurator, testInitShowsTabListsRunsAndCancerTypes, testEmptyList,
     testClientSideChecks, testUploadSuccessRendersReportAndRefreshes, testUploadRejectedShowsErrors,
     testUploadErrorsByStatus, testDeleteRefreshesAndRespectsConfirm, testApiValuesAreTextOnly,
     testPageSetModeSamplesHidesOtherModes, testHtmlHasEveryId, testDeleteRetryMessage,
-    testColumnOverridesSent,
+    testColumnOverridesSent, testPrivateImpactForm,
   ];
   for (const test of tests) {
     await test();

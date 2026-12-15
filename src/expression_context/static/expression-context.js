@@ -1481,6 +1481,79 @@
       return { status: response.status, body };
     }
 
+    function impactPanel(run) {
+      const url = SAMPLES_API + "/" + run.run_id + "/impact";
+      const details = node("details", null, "ec-impact");
+      details.appendChild(node("summary", "IMPACT DNA", "ec-button"));
+      const form = node("form", null, "ec-samples-form ec-samples-report");
+      form.setAttribute("method", "post");
+      form.setAttribute("action", url);
+      form.setAttribute("enctype", "multipart/form-data");
+      const state = form.appendChild(node("strong", "Loading…"));
+      const error = form.appendChild(node("div"));
+      error.setAttribute("role", "alert");
+      const fields = form.appendChild(node("div", null, "ec-samples-grid"));
+      function field(label, name, type, required = false) {
+        const wrapper = fields.appendChild(node("label", label));
+        const input = wrapper.appendChild(node(type === "select" ? "select" : "input"));
+        if (type !== "select") input.setAttribute("type", type);
+        input.setAttribute("name", name);
+        input.required = required;
+        return input;
+      }
+      field("IMPACT sample ID", "impact_sample_id", "text", true);
+      field("OncoTree code", "oncotree_code", "text", true);
+      const pairing = field("Specimen pairing", "pairing", "select", true);
+      for (const [value, label] of [
+        ["", "Choose pairing…"],
+        ["same_specimen_confirmed", "Same specimen confirmed"],
+        ["same_patient_specimen_unconfirmed", "Same patient, specimen pairing unconfirmed"],
+      ]) pairing.appendChild(node("option", label)).setAttribute("value", value);
+      field("Assay (optional)", "assay", "text");
+      field("Panel version (optional)", "panel_version", "text");
+      fields.appendChild(node("p", "Choose JSON or one or more cBioPortal files. Saving replaces the entire DNA record."));
+      for (const [name, label] of [["json", "IMPACT JSON"], ["maf", "Mutation MAF"],
+        ["cna", "Discrete CNA"], ["sv", "Structural variants"]]) field(label, name, "file");
+      const save = form.appendChild(node("button", "Attach or replace DNA", "ec-button"));
+      save.setAttribute("type", "submit");
+      const remove = form.appendChild(node("button", "Remove DNA", "ec-button"));
+      remove.setAttribute("type", "button");
+      let busy = false;
+      let attached = false;
+      async function update(method, body) {
+        if (busy) return;
+        busy = save.disabled = remove.disabled = true;
+        error.textContent = "";
+        const result = await request(url, { method, body });
+        if (result.status === 200 && result.body) {
+          const d = result.body;
+          attached = true;
+          state.textContent = [d.impact_sample_id, d.oncotree_code, d.assay, d.panel_version,
+            d.pairing === "same_specimen_confirmed" ? "Same specimen confirmed" :
+              "Same patient, specimen pairing unconfirmed"].filter(Boolean).join(" · ");
+          if (method === "PUT") form.reset();
+        } else if (result.status === 204 || (method === "GET" && result.status === 404)) {
+          attached = false;
+          state.textContent = "No DNA record attached";
+        } else {
+          if (method === "GET") state.textContent = "DNA status unavailable";
+          error.textContent = result.body?.detail || "Could not complete the DNA request. Try again.";
+        }
+        busy = save.disabled = false;
+        remove.disabled = !attached;
+      }
+      details.addEventListener("toggle", () => { if (details.open) return update("GET"); });
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        return update("PUT", new win.FormData(form));
+      });
+      remove.addEventListener("click", () => {
+        if (win.confirm("Remove the attached IMPACT DNA record?")) return update("DELETE");
+      });
+      details.appendChild(form);
+      return details;
+    }
+
     function renderReport(report, heading) {
       const box = el["ec-samples-report"];
       if (!box) return;
@@ -1533,6 +1606,7 @@
           remove.setAttribute("type", "button");
           remove.addEventListener("click", () => deleteRun(run));
           actions.appendChild(remove);
+          actions.appendChild(impactPanel(run));
         }
         row.appendChild(actions);
         tbody.appendChild(row);
