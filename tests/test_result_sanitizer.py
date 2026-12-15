@@ -328,3 +328,57 @@ async def test_sanitize_fusion_evidence_verifies_duplicate_pmid_cards_independen
     kept_card = sanitized.fusion_evidence[0].evidence_cards[0]
     assert kept_card.matched_via_alias is True
     assert {m.alias for m in kept_card.alias_matches} == {"MOZ", "CBP"}
+
+
+async def _sanitized(monkeypatch, annotation, retracted):
+    looked_up = []
+
+    async def find(pmids):
+        looked_up.extend(pmids)
+        return set(retracted)
+
+    monkeypatch.setattr(result_sanitizer, "find_retracted_pmids", find)
+    result, changed = await sanitize_annotation_result(AnnotationResult(
+        run_id="r", timestamp="t", fusions_processed=1, genes_annotated=1, annotations=[annotation],
+    ))
+    return result.annotations[0], changed, looked_up
+
+
+async def test_retracted_paper_leaves_a_reused_verdicts_record(monkeypatch):
+    annotation, changed, looked_up = await _sanitized(monkeypatch, GeneAnnotation(
+        gene="SYNTHGENE1", cancer_associated=True, citations=["90000002"],
+        external_assessment={
+            "producer": "oncotagger", "supplied_pmids": ["90000001", "90000002"],
+            "fetched_pmids": ["90000001", "90000002"],
+            "papers": [{"pmid": "90000001", "title": "One"}, {"pmid": "90000002", "title": "Two"}],
+            "dropped_pmids": [{"pmid": "90000009", "reason": "not_found_or_no_abstract"}],
+            "unused_pmids": ["90000003"],
+            "levels": [{"level": "1", "supporting_ids": [
+                {"type": "pmid", "id": "90000001"}, {"type": "nct", "id": "NCT00000001"}]}],
+        },
+    ), {"90000001"})
+    record = annotation.external_assessment
+    assert changed and {"90000001", "90000002"} <= set(looked_up)
+    assert record["papers"] == [{"pmid": "90000002", "title": "Two"}]
+    assert record["fetched_pmids"] == ["90000002"]
+    assert record["levels"][0]["supporting_ids"] == [{"type": "nct", "id": "NCT00000001"}]
+    assert record["dropped_pmids"] == [
+        {"pmid": "90000009", "reason": "not_found_or_no_abstract"},
+        {"pmid": "90000001", "reason": "retracted"},
+    ]
+    assert annotation.cancer_associated is True and annotation.citations == ["90000002"]
+
+
+async def test_retracted_paper_leaves_an_evidence_only_record(monkeypatch):
+    annotation, changed, looked_up = await _sanitized(monkeypatch, GeneAnnotation(
+        gene="SYNTHGENE2",
+        external_evidence={
+            "producer": "oncotagger", "tried_pmids": ["90000001"],
+            "papers": [{"pmid": "90000001", "title": "One"}],
+            "dropped_pmids": [], "error": None, "papers_in_pool": True,
+        },
+    ), {"90000001"})
+    assert changed and looked_up == ["90000001"]  # only the record names it
+    assert annotation.external_evidence["papers"] == []
+    assert annotation.external_evidence["dropped_pmids"] == [{"pmid": "90000001", "reason": "retracted"}]
+    assert "levels" not in annotation.external_evidence and annotation.external_assessment is None
