@@ -673,7 +673,7 @@ async def test_evidence_tier_adds_papers_but_acgc_decides(mysql_mode, pipeline, 
         assert f"PMID: {pmid}" in prompt or f"PMID:{pmid}" in prompt or pmid in prompt
     assert _RETRIEVED_PMID in prompt  # the normal retrieval is still there
     (flag,) = [f for f in annotation.quality_flags if f.code == "oncotagger_evidence_context"]
-    assert "supporting papers fetched" in flag.detail and "0 cited" in flag.detail
+    assert policy.evidence_outcome(flag.detail) == (policy.PAPERS_ADDED, len(expected), 0, 0)
     assert "not adopted" in flag.detail
     assert "IIIa" not in flag.detail
     assert annotation.external_assessment is None
@@ -746,21 +746,95 @@ async def test_evidence_gene_without_a_usable_paper_says_so(mysql_mode, pipeline
     annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"]))
     (flag,) = [f for f in annotation.quality_flags if f.code == policy.EVIDENCE_FLAG_CODE]
     assert "none of its supporting papers could be used" in flag.detail
-    assert policy.evidence_outcome(flag.detail) == (policy.NO_USABLE_PAPERS, 0, 0)
+    assert policy.evidence_outcome(flag.detail) == (policy.NO_USABLE_PAPERS, 0, 0, 0)
+
+
+def _evidence_outcome(annotation):
+    (flag,) = [f for f in annotation.quality_flags if f.code == policy.EVIDENCE_FLAG_CODE]
+    return policy.evidence_outcome(flag.detail)
+
+
+@pytest.mark.parametrize("all_found", [False, True])
+async def test_papers_acgc_had_already_retrieved_are_not_counted_as_added(
+    mysql_mode, pipeline, monkeypatch, classed, all_found
+):
+    """ACGC's own search also finds OncoTagger papers, and cites one of them."""
+    papers = assessment_mode_candidates(classed[1])
+    assert len(papers) > 1
+    found = papers if all_found else papers[:1]
+
+    async def retrieve(gene, fusions, **_kwargs):
+        return [_paper(pmid) for pmid in (_RETRIEVED_PMID, *found)], 1
+
+    async def synthesis_llm(**_kwargs):
+        return {
+            "cancer_associated": True, "insufficient_evidence": False,
+            "cancer_association_rationale": "ACGC's own call.",
+            "gene_summary": f"Synthetic [PMID:{papers[0]}] [PMID:{papers[-1]}].",
+            "citations": [papers[0], papers[-1]],
+        }
+
+    monkeypatch.setattr(orchestrator, "retrieve_literature", retrieve)
+    monkeypatch.setattr(synthesis, "complete_with_tool", synthesis_llm)
+    annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"]))
+    assert set(annotation.citations) == {papers[0], papers[-1]}
+    assert annotation.retrieval_count == 1 + len(papers)
+    assert _evidence_outcome(annotation) == (
+        (policy.PAPERS_ALREADY_RETRIEVED, 0, len(papers), 0) if all_found
+        else (policy.PAPERS_ADDED, len(papers) - 1, 1, 1)
+    )
+
+
+async def test_oncokb_shortcut_says_the_papers_never_entered_the_pool(mysql_mode, pipeline, monkeypatch):
+    async def in_oncokb(gene, lookup=None):
+        return True
+
+    monkeypatch.setattr(orchestrator, "check_oncokb_membership", in_oncokb)
+    annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"], skip_literature_for_oncokb=True))
+    assert pipeline["efetched"] and pipeline["prompts"] == [] and annotation.error is None
+    assert _evidence_outcome(annotation) == (policy.PAPERS_NOT_USED, 0, 0, 0)
+
+
+async def test_failed_retrieval_says_the_papers_never_entered_the_pool(mysql_mode, pipeline, monkeypatch):
+    async def retrieve(gene, fusions, **_kwargs):
+        raise literature.LiteratureRetrievalError("synthetic outage")
+
+    monkeypatch.setattr(orchestrator, "retrieve_literature", retrieve)
+    annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"]))
+    assert annotation.error and _evidence_outcome(annotation) == (policy.PAPERS_NOT_USED, 0, 0, 0)
+
+
+async def test_failed_synthesis_still_counts_the_papers_that_joined_the_pool(
+    mysql_mode, pipeline, monkeypatch, classed
+):
+    async def down(**_kwargs):
+        raise RuntimeError("synthetic model outage")
+
+    monkeypatch.setattr(synthesis, "complete_with_tool", down)
+    annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"]))
+    added = len(assessment_mode_candidates(classed[1]))
+    assert annotation.error and _evidence_outcome(annotation) == (policy.PAPERS_ADDED, added, 0, 0)
 
 
 @pytest.mark.parametrize(
     ("values", "expected"),
     [
-        (dict(listed=5, added=3, cited=1, error=None), (policy.PAPERS_ADDED, 3, 1)),
-        (dict(listed=12, added=10, cited=0, error=None), (policy.PAPERS_ADDED, 10, 0)),
-        (dict(listed=5, added=0, cited=0, error=None), (policy.NO_USABLE_PAPERS, 0, 0)),
-        (dict(listed=0, added=0, cited=0, error=None), (policy.NO_PAPERS_LISTED, 0, 0)),
-        (dict(listed=5, added=0, cited=0, error="ConnectError"), (policy.FETCH_FAILED, 0, 0)),
+        (dict(listed=5, fetched=4, added=3, cited=2), (policy.PAPERS_ADDED, 3, 1, 2)),
+        (dict(listed=12, fetched=10, added=10, cited=0), (policy.PAPERS_ADDED, 10, 0, 0)),
+        (dict(listed=5, fetched=4, added=0, cited=0), (policy.PAPERS_ALREADY_RETRIEVED, 0, 4, 0)),
+        (dict(listed=5, fetched=4, added=None, cited=0), (policy.PAPERS_NOT_USED, 0, 0, 0)),
+        (dict(listed=5, fetched=0, added=None, cited=0), (policy.NO_USABLE_PAPERS, 0, 0, 0)),
+        (dict(listed=0, fetched=0, added=None, cited=0), (policy.NO_PAPERS_LISTED, 0, 0, 0)),
+        (
+            dict(listed=5, fetched=0, added=None, cited=0, error="ConnectError"),
+            (policy.FETCH_FAILED, 0, 0, 0),
+        ),
     ],
 )
 def test_evidence_detail_is_read_back(values, expected):
-    detail = policy.evidence_detail("OncoTagger (oncotagger_outputs_20261101)", **values)
+    detail = policy.evidence_detail(
+        "OncoTagger (oncotagger_outputs_20261101)", **{"error": None, **values}
+    )
     assert policy.evidence_outcome(detail) == expected
 
 

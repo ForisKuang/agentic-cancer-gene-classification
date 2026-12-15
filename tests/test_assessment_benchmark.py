@@ -604,10 +604,37 @@ def _oncotagger_export(tmp_path, classes=("IIb", "IIIa", "IIIc", "IV", None), sc
     return path
 
 
-def _evidence_flag(record, papers=0, error=None):
-    """The flag as the orchestrator itself writes it, so the two cannot drift apart."""
-    added = [LiteratureRecord(pmid=str(91000001 + n), title="T", abstract="A") for n in range(papers)]
-    return orchestrator._oncotagger_evidence_flag(record, added, error, []).model_dump()
+def _evidence_flag(record, papers=0, error=None, already=0, pooled=True, citations=()):
+    """The flag as the orchestrator itself writes it, so the two cannot drift apart.
+    ``papers`` fetched; ACGC's own search had found the first ``already`` of them."""
+    fetched = [LiteratureRecord(pmid=str(91000001 + n), title="T", abstract="A") for n in range(papers)]
+    added = [paper.pmid for paper in fetched[already:]] if papers and pooled else None
+    return orchestrator._oncotagger_evidence_flag(
+        record, fetched, error, list(citations), added
+    ).model_dump()
+
+
+@pytest.mark.parametrize(
+    ("flag", "route", "outcome", "counts"),
+    [
+        (dict(papers=3, already=1), "evidence_only", "papers_added", (2, 1, 1)),
+        (dict(papers=2, already=2), "evidence_no_papers", "papers_already_retrieved", (0, 2, 0)),
+        (dict(papers=2, pooled=False), "evidence_no_papers", "papers_not_used", (0, 0, 0)),
+    ],
+)
+def test_only_papers_new_to_the_pool_count_as_added(tmp_path, flag, route, outcome, counts):
+    records = {r.gene.symbol: r for r in assessments.read_assessments(_oncotagger_export(tmp_path))}
+    detail = _evidence_flag(records["SYNTHGENE2"], citations=["91000001", "91000003"], **flag)
+    annotation = {"quality_flags": [detail]}
+    keys = ("oncotagger_papers_added", "oncotagger_papers_already_retrieved", "oncotagger_papers_cited")
+    assert assessment_arms.route_taken(annotation) == route
+    assert assessment_arms.evidence_result(annotation) == {
+        "evidence_outcome": outcome, **dict(zip(keys, counts))
+    }
+    failed = {**annotation, "error": "Literature retrieval failed: x"}
+    assert assessment_arms.evidence_result(failed) == {
+        "evidence_outcome": "annotation_failed", **dict.fromkeys(keys, 0)
+    }
 
 
 @pytest.fixture
@@ -923,7 +950,7 @@ async def test_evidence_genes_without_a_paper_are_told_apart(monkeypatch, tmp_pa
     capsys.readouterr()
     assessment_arms.print_arms_report(report)
     printed = capsys.readouterr().out
-    assert "that got no OncoTagger paper (normal pipeline in effect): SYNTHGENE3 (no_usable_papers)" in printed
+    assert "that got no new OncoTagger paper (normal pipeline in effect): SYNTHGENE3 (no_usable_papers)" in printed
 
 
 async def test_missing_timings_print_as_unavailable(monkeypatch, tmp_path, routed, capsys):

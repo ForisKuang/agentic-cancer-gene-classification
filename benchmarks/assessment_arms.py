@@ -110,7 +110,7 @@ IGNORED = "ignored"
 NOT_IN_EXPORT = "not_in_export"
 ROUTES = (VERDICT_REUSE, EVIDENCE_ONLY, IGNORED, NOT_IN_EXPORT)
 NORMAL_PIPELINE = "normal_pipeline"  # route_taken of a gene no record influenced
-# route_taken of an evidence_only gene that got no OncoTagger paper: a normal run in effect.
+# route_taken of an evidence_only gene that got no new OncoTagger paper: a normal run in effect.
 EVIDENCE_NO_PAPERS = "evidence_no_papers"
 ANNOTATION_FAILED = "annotation_failed"  # evidence_outcome when the gene's annotation is an error
 
@@ -581,19 +581,27 @@ def evidence_result(annotation: Dict[str, Any]) -> Dict[str, Any]:
 
     ``evidence_outcome`` is one of oncotagger_policy's outcomes, or
     ANNOTATION_FAILED: papers fetched for a gene whose annotation then failed
-    influenced nothing, so they count as 0 added.
+    influenced nothing, so they count as 0 added. Papers ACGC's own search had
+    also found are counted apart, never as added or cited.
     """
     from src.pipeline import oncotagger_policy as policy
 
     flags = annotation.get("quality_flags") or []
     flag = next((flag for flag in flags if flag.get("code") == policy.EVIDENCE_FLAG_CODE), None)
     if flag is None:
-        outcome, added, cited = None, None, None
+        outcome, added, already, cited = None, None, None, None
     else:
-        outcome, added, cited = policy.evidence_outcome(flag.get("detail") or "")
-        if annotation.get("error") and outcome == policy.PAPERS_ADDED:
-            outcome, added, cited = ANNOTATION_FAILED, 0, 0
-    return {"evidence_outcome": outcome, "oncotagger_papers_added": added, "oncotagger_papers_cited": cited}
+        outcome, added, already, cited = policy.evidence_outcome(flag.get("detail") or "")
+        if annotation.get("error") and outcome in (
+            policy.PAPERS_ADDED, policy.PAPERS_ALREADY_RETRIEVED, policy.PAPERS_NOT_USED
+        ):
+            outcome, added, already, cited = ANNOTATION_FAILED, 0, 0, 0
+    return {
+        "evidence_outcome": outcome,
+        "oncotagger_papers_added": added,
+        "oncotagger_papers_already_retrieved": already,
+        "oncotagger_papers_cited": cited,
+    }
 
 
 def _route_mismatches(arm: str, per_gene: List[Dict[str, Any]]) -> List[str]:
@@ -815,7 +823,7 @@ async def run_assessment_arms(
             "assessment": assessment_summary(aligned, pipeline_result.get("annotations", [])),
             "by_route": results_by_route(holdout, pipeline_result, symbol_map, rows, judge),
             "route_mismatches": mismatches,
-            # evidence_only genes that got no OncoTagger paper (plain normal pipeline) -> why.
+            # evidence_only genes that got no new OncoTagger paper (plain normal pipeline) -> why.
             "evidence_without_papers": without_papers,
             "evidence_fetch_failed": [gene for gene, why in without_papers.items() if why == FETCH_FAILED],
             "categorical_metrics": metrics,
@@ -935,5 +943,5 @@ def print_arms_report(report: Dict[str, Any]) -> None:
             print(f"\n  {name}: planned route not taken for {', '.join(arms[name]['route_mismatches'])}")
         if arms[name]["evidence_without_papers"]:
             genes = ", ".join(f"{gene} ({why})" for gene, why in arms[name]["evidence_without_papers"].items())
-            print(f"\n  {name}: evidence_only genes that got no OncoTagger paper (normal pipeline in effect): {genes}")
+            print(f"\n  {name}: evidence_only genes that got no new OncoTagger paper (normal pipeline in effect): {genes}")
     print()

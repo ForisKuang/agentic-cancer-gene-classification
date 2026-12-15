@@ -523,7 +523,10 @@ async def _annotate_gene(
             _record_annotation_duration(annotation, gene, fusions, metric_tags)
             return annotation
 
+        extra_pmids_added: Optional[List[str]] = None
         if extra_records:
+            retrieved = {record.pmid for record in records}
+            extra_pmids_added = [r.pmid for r in extra_records if r.pmid not in retrieved]
             records = _merge_extra_records(records, extra_records)
 
         # Composite pre-ranking: sort the deduplicated retrieval pool so the
@@ -608,6 +611,7 @@ async def _annotate_gene(
                 cache_reason="synthesis_error",
                 error=f"Synthesis error: {e}",
             )
+            annotation.extra_pmids_added = extra_pmids_added
             timings["total"] = _elapsed_ms(total_start)
             annotation.timings_ms = timings
             _record_annotation_duration(annotation, gene, fusions, metric_tags)
@@ -625,6 +629,7 @@ async def _annotate_gene(
             retrieval_ranking=retrieval_scores,
             tumor_type=tumor_type,
         )
+        annotation.extra_pmids_added = extra_pmids_added
         timings["total"] = _elapsed_ms(total_start)
         annotation.timings_ms = timings
         _record_annotation_duration(annotation, gene, fusions, metric_tags)
@@ -676,9 +681,10 @@ async def _oncotagger_evidence_records(
 
 
 def _oncotagger_evidence_flag(
-    assessment: "GeneAssessment", added: List[LiteratureRecord], error: Optional[str],
-    citations: List[str],
+    assessment: "GeneAssessment", fetched: List[LiteratureRecord], error: Optional[str],
+    citations: List[str], added: Optional[List[str]],
 ) -> QualityFlag:
+    """``added``: GeneAnnotation.extra_pmids_added of the annotation the flag is for."""
     from src.pipeline import oncotagger_policy as policy
 
     return QualityFlag(
@@ -688,8 +694,9 @@ def _oncotagger_evidence_flag(
         detail=policy.evidence_detail(
             f"OncoTagger ({assessment.provenance.run_id.split(':')[0]})",
             listed=len(assessment.supporting_pmids()),
-            added=len(added),
-            cited=len({record.pmid for record in added} & set(citations)),
+            fetched=len(fetched),
+            added=None if added is None else len(added),
+            cited=len(set(added or ()) & set(citations)),
             error=error,
         ),
     )
@@ -950,7 +957,8 @@ async def run_pipeline(
                         annotation.quality_flags = [
                             *annotation.quality_flags,
                             _oncotagger_evidence_flag(
-                                evidence_assessment, extra_records or [], evidence_error, annotation.citations
+                                evidence_assessment, extra_records or [], evidence_error,
+                                annotation.citations, annotation.extra_pmids_added,
                             ),
                         ]
                         annotation.cache_status = "bypassed"

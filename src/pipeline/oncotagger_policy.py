@@ -47,7 +47,10 @@ EVIDENCE_QUERY_TIER = "oncotagger_evidence"
 EVIDENCE_FLAG_CODE = "oncotagger_evidence_context"
 # evidence_outcome values. Only PAPERS_ADDED means OncoTagger influenced the gene:
 # after the others it ran the plain normal pipeline.
-PAPERS_ADDED = "papers_added"
+PAPERS_ADDED = "papers_added"  # at least one paper ACGC's own search had not found
+PAPERS_ALREADY_RETRIEVED = "papers_already_retrieved"  # ACGC's own search had found them all
+# Fetched, but ACGC finished the gene before adding them (OncoKB shortcut, failed retrieval).
+PAPERS_NOT_USED = "papers_not_used"
 NO_PAPERS_LISTED = "no_papers_listed"  # the record has no supporting PMID
 NO_USABLE_PAPERS = "no_usable_papers"  # each one was retracted, unknown or without an abstract
 FETCH_FAILED = "fetch_failed"
@@ -61,30 +64,48 @@ _NOT_ADDED_TEXT = {
         "none of its supporting papers could be used (not in PubMed, retracted or without an abstract)"
     ),
     FETCH_FAILED: "its papers could not be fetched",
+    PAPERS_NOT_USED: "its papers were fetched but not used, because ACGC finished this gene without them",
 }
-_ADDED_RE = re.compile(r": ([1-9][0-9]*) supporting papers fetched, ([0-9]+) cited ")
+_POOLED_RE = re.compile(
+    r": ([0-9]+) supporting papers added, ([0-9]+) already found by ACGC's own search; "
+    r"([0-9]+) of the added papers cited "
+)
 
 
-def evidence_detail(source: str, *, listed: int, added: int, cited: int, error: Optional[str]) -> str:
-    """The evidence flag's detail text; :func:`evidence_outcome` reads it back."""
-    if error is None and added:
+def evidence_detail(
+    source: str, *, listed: int, fetched: int, added: Optional[int], cited: int, error: Optional[str]
+) -> str:
+    """The evidence flag's detail text; :func:`evidence_outcome` reads it back.
+
+    ``added``: how many of the ``fetched`` papers were new to ACGC's retrieved
+    papers, or None when they never joined them. ``cited`` counts added papers only.
+    """
+    if error is None and fetched and added is not None:
         return (
-            f"{source}: {added} supporting papers fetched, {cited} cited in the final annotation. "
+            f"{source}: {added} supporting papers added, {fetched - added} already found by ACGC's own "
+            f"search; {cited} of the added papers cited in the final annotation. "
             "ACGC ranked, selected and classified on its own; OncoTagger's class was not adopted."
         )
-    outcome = FETCH_FAILED if error is not None else NO_USABLE_PAPERS if listed else NO_PAPERS_LISTED
+    if error is not None:
+        outcome = FETCH_FAILED
+    elif fetched:
+        outcome = PAPERS_NOT_USED
+    else:
+        outcome = NO_USABLE_PAPERS if listed else NO_PAPERS_LISTED
     suffix = f" ({error})" if error is not None else ""
     return f"{source}: {_NOT_ADDED_TEXT[outcome]}{suffix}; normal pipeline only."
 
 
-def evidence_outcome(detail: str) -> Tuple[str, int, int]:
-    """(outcome, papers added, papers cited) from :func:`evidence_detail`'s text."""
-    match = _ADDED_RE.search(detail)
+def evidence_outcome(detail: str) -> Tuple[str, int, int, int]:
+    """(outcome, papers added, already retrieved, added papers cited) from
+    :func:`evidence_detail`'s text."""
+    match = _POOLED_RE.search(detail)
     if match:
-        return PAPERS_ADDED, int(match.group(1)), int(match.group(2))
+        added, already, cited = (int(value) for value in match.groups())
+        return PAPERS_ADDED if added else PAPERS_ALREADY_RETRIEVED, added, already, cited
     for outcome, text in _NOT_ADDED_TEXT.items():
         if text in detail:
-            return outcome, 0, 0
+            return outcome, 0, 0, 0
     raise ValueError(f"not an OncoTagger evidence detail: {detail!r}")
 
 
