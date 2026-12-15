@@ -60,8 +60,9 @@ class AnalysisConfig(BaseModel):
     # A group is scored but cannot be called below these.
     lineage_min_markers: int = Field(default=3, ge=1)
     lineage_min_marker_fraction: float = Field(default=0.5, ge=0, le=1)
-    # Mean capped z the top group needs, and its lead over the next group.
-    lineage_min_score: float = Field(default=0.75, gt=0)
+    # Mean capped z the top group needs (its markers are, on average, one robust
+    # SD from the cohort median), and its lead over the next group.
+    lineage_min_score: float = Field(default=1.0, gt=0)
     lineage_min_margin: float = Field(default=0.25, ge=0)
 
     # --- ranking

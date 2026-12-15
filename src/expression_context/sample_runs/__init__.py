@@ -8,8 +8,7 @@ the active statistics bundle, and kept in a private directory
 (``storage.py``, never served statically) next to a row in the module-owned
 ``expression_context_sample_runs`` table (``store.py``).
 
-Analysis of an uploaded sample is a later change: runs stay ``uploaded`` and
-``service.enqueue_analysis`` is a documented no-op hook.
+Stored runs are analyzed in the background by ``sample_analysis/``.
 
 Mounted only when both ``EXPRESSION_CONTEXT_ENABLED`` and
 ``EXPRESSION_CONTEXT_SAMPLES_ENABLED`` are true (see
