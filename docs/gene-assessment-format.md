@@ -344,7 +344,10 @@ through the same class policy as in production. Each holdout gene's OncoTagger c
 | `not_in_export` | No record for the gene: normal pipeline |
 
 Every arm, the normal one included, is scored overall and per route on the same genes (`by_route`), so
-genes that simply ran the normal pipeline do not blur the comparison. Only `verdict_reuse` genes can
+genes that simply ran the normal pipeline do not blur the comparison. A route can be very small, so
+each `by_route` result gives `cancer_associated.comparable_pairs` (genes with both a prediction and a
+gold label), and a metric those pairs cannot measure is `null` (printed `n/a`), not 0: accuracy without
+a pair, kappa when their gold labels are all one class. The overall metrics keep their 0.0 convention. Only `verdict_reuse` genes can
 differ between Haiku and Opus by design. `route_mismatches` lists genes that did not follow their
 planned route, and `evidence_fetch_failed` lists evidence genes whose papers could not be fetched.
 

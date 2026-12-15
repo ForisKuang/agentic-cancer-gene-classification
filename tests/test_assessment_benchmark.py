@@ -687,6 +687,37 @@ async def test_results_are_reported_per_route_and_overall(tmp_path, routed, caps
         assert f"Route {route} (" in printed
 
 
+async def test_undefined_route_metrics_are_not_zero(monkeypatch, tmp_path, routed, capsys):
+    """One class per route, and one route whose only gene has no prediction."""
+    real = run_benchmark._run_pipeline
+
+    async def pipeline(fusions, local_backend=None, mode="full"):
+        result = await real(fusions)
+        for annotation in result["annotations"]:
+            if annotation["gene"] == "NOTASSESSED":
+                annotation["cancer_associated"] = None
+        return result
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, *ROUTED_GENES), assessment_file=_oncotagger_export(tmp_path)
+    )
+    haiku = report["arms"]["assessment-haiku"]
+    assert {route: result["categorical_metrics"]["cancer_associated"]
+            for route, result in haiku["by_route"].items()} == {
+        "verdict_reuse": {"accuracy": 1.0, "cohen_kappa": None, "comparable_pairs": 1},
+        "evidence_only": {"accuracy": 0.0, "cohen_kappa": None, "comparable_pairs": 1},
+        "ignored": {"accuracy": 0.0, "cohen_kappa": None, "comparable_pairs": 3},
+        "not_in_export": {"accuracy": None, "cohen_kappa": None, "comparable_pairs": 0},
+    }
+    assert haiku["categorical_metrics"]["cancer_associated"] == {"accuracy": 0.2, "cohen_kappa": 0.0}
+    capsys.readouterr()
+    assessment_arms.print_arms_report(report)
+    unassessed = capsys.readouterr().out.split("Route not_in_export")[1].splitlines()
+    accuracy = next(line for line in unassessed if "cancer_assoc acc" in line)
+    assert accuracy.split()[2:] == ["n/a"] * 3
+
+
 async def test_judge_scores_are_split_by_route(monkeypatch, tmp_path, routed):
     from benchmarks import judge
 

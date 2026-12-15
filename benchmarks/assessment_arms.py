@@ -568,8 +568,13 @@ def results_by_route(
     rows: List[Dict[str, Any]],
     judge: Optional[Dict],
 ) -> Dict[str, Any]:
-    """The overall metrics again, for each planned route's genes (routes without genes are left out)."""
-    from benchmarks.run_benchmark import _align_predictions, score_pipeline_result
+    """The overall metrics again, for each planned route's genes (routes without genes are left out).
+
+    A route can hold one gene or one class, so undefined metrics are None, with
+    the number of comparable cancer_associated pairs beside them.
+    """
+    from benchmarks.metrics import compute_categorical_metrics
+    from benchmarks.run_benchmark import _align_predictions
 
     route_of = {row["gene"]: row["route"] for row in rows}
     results = {}
@@ -578,10 +583,8 @@ def results_by_route(
         if not positions:
             continue
         subset = [holdout[i] for i in positions]
-        metrics, _per_gene, _judge = score_pipeline_result(
-            subset, pipeline_result, no_judge=True, symbol_map=symbol_map
-        )
-        aligned = _align_predictions(subset, pipeline_result, symbol_map)[0]
+        aligned, gold_rows = _align_predictions(subset, pipeline_result, symbol_map)
+        metrics = compute_categorical_metrics(aligned, gold_rows, undefined_as_none=True)
         totals = [a["timings_ms"]["total"] for a in aligned if (a.get("timings_ms") or {}).get("total") is not None]
         # run_judge returns one row per holdout row, in order.
         scores = [judge["per_gene"][i]["score"] for i in positions] if judge else []
@@ -774,7 +777,7 @@ async def run_assessment_arms(
 
 
 def _fmt(value: Any, spec: str = ".3f") -> str:
-    return "-" if value is None else format(value, spec)
+    return "n/a" if value is None else format(value, spec)
 
 
 def print_preflight(plan: Dict[str, Any]) -> None:
@@ -810,7 +813,9 @@ def print_preflight(plan: Dict[str, Any]) -> None:
 def _print_by_route(report: Dict[str, Any], names: List[str], width: int) -> None:
     arms = report["arms"]
     rows = [
+        ("comparable pairs", lambda r: str(r["categorical_metrics"]["cancer_associated"]["comparable_pairs"])),
         ("cancer_assoc acc", lambda r: _fmt(r["categorical_metrics"]["cancer_associated"]["accuracy"])),
+        ("cancer_assoc kappa", lambda r: _fmt(r["categorical_metrics"]["cancer_associated"]["cohen_kappa"])),
         ("citation P", lambda r: _fmt(r["categorical_metrics"]["citations"]["precision"])),
         ("citation R", lambda r: _fmt(r["categorical_metrics"]["citations"]["recall"])),
         ("citation F1", lambda r: _fmt(r["categorical_metrics"]["citations"]["f1"])),
