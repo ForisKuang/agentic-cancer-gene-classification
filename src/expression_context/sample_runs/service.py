@@ -320,7 +320,9 @@ class SampleRunService:
                 if not record.pending_deletion:
                     await self.store.mark_deletion(run_id, self.clock())
                 try:
-                    await asyncio.to_thread(self.storage.delete, run_id)
+                    from ..sample_impact.storage import delete_run
+
+                    await asyncio.to_thread(delete_run, self.storage, run_id)
                     still_there = await asyncio.to_thread(self.storage.exists, run_id)
                 except OSError as exc:
                     logger.error(

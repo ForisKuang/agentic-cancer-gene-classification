@@ -1,17 +1,59 @@
-"""Send only structured alterations. Never include raw descriptions or query IDs."""
+"""Allow-listed OncoKB batch requests. No descriptions, identifiers or query IDs."""
 
 import asyncio
-from itertools import chain
+import re
+from collections import defaultdict
+from itertools import batched, chain
+from pathlib import Path
 
 import httpx
 
 from .models import CNA, SV, Annotation, ImpactRecord, Mutation
 
 BASE = "https://www.oncokb.org/api/v1/annotate/"
+DEADLINE = 30
+BATCH_SIZE = 100
+HERE = Path(__file__).parent
+
+
+def _terms(path):
+    return frozenset(
+        line for line in path.read_text().splitlines() if line and not line.startswith("#")
+    )
+
+
+GENES = _terms(HERE.parent / "adc_knowledge/data/hgnc_approved_symbols.txt")
+TUMOURS = _terms(HERE / "oncotree.txt")
+# Single-letter HGVS and the compact splice/promoter conventions used in MAF.
+AA = r"[ACDEFGHIKLMNPQRSTVWYX*]"
+SITE = rf"{AA}[1-9][0-9]{{0,4}}"
+PROTEIN = re.compile(
+    rf"{SITE}(?:{AA}|Ter|=|\?|_splice)"
+    rf"|{SITE}(?:{AA})?fs(?:\*|Ter|X)?[0-9?]{{0,5}}"
+    rf"|{SITE}(?:_{SITE})?(?:(?:delins|ins){AA}+|(?:del|dup){AA}*)"
+    rf"|(?:\*|X|Ter)[1-9][0-9]{{0,4}}{AA}ext(?:Ter|\*|X)[0-9?]{{1,5}}"
+    r"|M1ext-[1-9][0-9]{0,4}|[Pp]romoter|(?:c\.)?-(?:124|146)C>T"
+)
+
+
+def _skip_reason(item, tumour):
+    if isinstance(item, (SV, Mutation)) and item.origin.lower() == "germline":
+        return "germline"
+    if tumour not in TUMOURS:
+        return "unknown_oncotree"
+    genes = (item.gene1, item.gene2 or item.gene1) if isinstance(item, SV) else (item.gene,)
+    if any(g not in GENES for g in genes):
+        return "unknown_gene"
+    if isinstance(item, Mutation):
+        if not item.protein_change:
+            return "missing_protein_change"
+        if not PROTEIN.fullmatch(item.protein_change.removeprefix("p.")):
+            return "unknown_protein_change"
+    return None
 
 
 def _query(item):
-    if isinstance(item, Mutation) and item.protein_change:
+    if isinstance(item, Mutation):
         return "mutations/byProteinChange", dict(
             gene={"hugoSymbol": item.gene}, alteration=item.protein_change.removeprefix("p.")
         )
@@ -22,67 +64,110 @@ def _query(item):
             if item.change == "shallow_deletion"
             else item.change.upper(),
         )
-    if isinstance(item, SV) and item.origin == "SOMATIC":
-        return "structuralVariants", dict(
-            geneA={"hugoSymbol": item.gene1},
-            geneB={"hugoSymbol": item.gene2},
-            functionalFusion=item.fusion,
-            structuralVariantType="FUSION" if item.fusion else item.sv_type,
+    return "structuralVariants", dict(
+        geneA={"hugoSymbol": item.gene1},
+        geneB={"hugoSymbol": item.gene2 or item.gene1},
+        functionalFusion=item.fusion,
+        structuralVariantType=item.sv_type,
+    )
+
+
+def _items(record):
+    return chain(record.mutations.findings, record.cnas.findings, record.svs.findings)
+
+
+def prepare(record: ImpactRecord, token: str | None):
+    """Discard imported annotations before saving, including on disabled installations."""
+    for item in _items(record):
+        caution = (
+            item.frame
+            if isinstance(item, SV) and item.frame in ("antisense", "out_of_frame")
+            else None
         )
-    return None
+        reason = _skip_reason(item, record.oncotree_code) or ("pending" if token else "disabled")
+        item.oncokb = Annotation(caution=caution, reason=reason)
 
 
 async def _request(client, endpoint, payload):
     for attempt in range(2):
+        delay = 0.15
         try:
-            response = await client.post(endpoint, json=[payload])
-            if response.status_code < 500 and response.status_code != 429:
+            response = await client.post(endpoint, json=payload)
+            if response.status_code == 429:
+                delay = max(0, float(response.headers.get("Retry-After", delay)))
+            elif response.status_code < 500:
                 response.raise_for_status()
-                (result,) = response.json()
-                return Annotation(
-                    status="annotated",
-                    data_version=result["dataVersion"],
-                    highest_sensitive_level=result.get("highestSensitiveLevel"),
-                    highest_resistance_level=result.get("highestResistanceLevel"),
-                    oncogenic=result.get("oncogenic"),
-                )
+                results = response.json()
+                if isinstance(results, list) and len(results) == len(payload):
+                    return results
+                return None
         except httpx.TransportError:
             pass
-        except Exception:
-            break
+        except (ValueError, httpx.HTTPError):
+            return None
         if not attempt:
-            await asyncio.sleep(0.15)
-    return Annotation(status="failed")
+            await asyncio.sleep(delay)
+    return None
 
 
 async def annotate(record: ImpactRecord, token: str | None):
-    pending = []
-    for item in chain(record.mutations.findings, record.cnas.findings, record.svs.findings):
-        # Never trust imported annotations, even when the integration is disabled.
-        item.oncokb = Annotation()
-        if token and (query := _query(item)):
-            endpoint, payload = query
-            payload["tumorType"] = record.oncotree_code
-            item.oncokb = Annotation(status="failed")
-            pending.append((item, endpoint, payload))
-    if not pending:
+    if not token:
         return
-    work = iter(pending)
+    groups = defaultdict(list)
+    for item in _items(record):
+        if item.oncokb.reason == "pending":
+            endpoint, payload = _query(item)
+            payload["tumorType"] = record.oncotree_code
+            groups[endpoint].append((item, payload))
+            item.oncokb = Annotation(
+                status="failed", reason="deadline", caution=item.oncokb.caution
+            )
+    if not groups:
+        return
+    work = iter(
+        (endpoint, batch)
+        for endpoint, entries in groups.items()
+        for batch in batched(entries, BATCH_SIZE)
+    )
 
     async def worker():
-        for item, endpoint, payload in work:
-            item.oncokb = await _request(client, endpoint, payload)
+        for endpoint, batch in work:
+            try:
+                results = await _request(client, endpoint, [payload for _, payload in batch])
+            except Exception:
+                results = None
+            for i, (item, _) in enumerate(batch):
+                item.oncokb.reason = "annotation_failed"
+                if results is None:
+                    continue
+                result = results[i]
+                if not isinstance(result, dict) or not result.get("dataVersion"):
+                    continue
+                try:
+                    item.oncokb = Annotation(
+                        status="annotated",
+                        data_version=result["dataVersion"],
+                        highest_sensitive_level=result.get("highestSensitiveLevel"),
+                        highest_resistance_level=result.get("highestResistanceLevel"),
+                        oncogenic=result.get("oncogenic") or None,
+                        caution=item.oncokb.caution,
+                    )
+                except ValueError:
+                    continue
 
     try:
         async with (
-            asyncio.timeout(30),
+            asyncio.timeout(DEADLINE),
             httpx.AsyncClient(
                 base_url=BASE, timeout=5, headers={"Authorization": f"Bearer {token}"}
             ) as client,
             asyncio.TaskGroup() as group,
         ):
-            for _ in range(min(4, len(pending))):
+            for _ in range(4):
                 group.create_task(worker())
-    except Exception:
-        # Client setup errors and overall deadline leave unfinished items failed.
+    except TimeoutError:
         return
+    except Exception:
+        for item in _items(record):
+            if item.oncokb.reason == "deadline":
+                item.oncokb.reason = "client_error"

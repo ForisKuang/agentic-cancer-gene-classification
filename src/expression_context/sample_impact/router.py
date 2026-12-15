@@ -24,7 +24,7 @@ from ..sample_runs.router import (
 from ..sample_runs.service import SAMPLES_PREFIX, SampleRunService
 from . import storage
 from .models import ImpactRecord
-from .oncokb import annotate
+from .oncokb import annotate, prepare
 from .parser import InvalidImpact, parse
 
 
@@ -38,6 +38,12 @@ class PrivateRoute(APIRoute):
             except StarletteHTTPException as exc:
                 exc.headers = {**(exc.headers or {}), "Cache-Control": NO_STORE}
                 raise
+            except storage.StaleWrite:
+                raise HTTPException(
+                    409,
+                    "DNA changed during this request. Refresh before saving again.",
+                    headers={"Cache-Control": NO_STORE},
+                ) from None
             except FileNotFoundError:
                 raise HTTPException(
                     404, "IMPACT record not found.", headers={"Cache-Control": NO_STORE}
@@ -75,7 +81,7 @@ async def get_impact(run: Run, service: Service) -> ImpactRecord:
 
 @router.delete(PATH, status_code=204)
 async def remove_impact(run: Run, service: Service) -> Response:
-    await asyncio.to_thread(storage.path_for(service.storage, run.run_id).unlink)
+    await asyncio.to_thread(storage.remove, service.storage, run.run_id)
     return Response(status_code=204)
 
 
@@ -84,6 +90,7 @@ async def attach(request: Request, run: Run, user: User, service: Service) -> Im
     actor = job_owner(user)
     if not actor:
         raise HTTPException(403, "A signed-in curator is required.")
+    expected = await asyncio.to_thread(storage.revision, service.storage, run.run_id)
     limit = service.max_upload_bytes
     try:
         body = await read_body(request.stream(), limit + FORM_OVERHEAD_BYTES)
@@ -105,9 +112,13 @@ async def attach(request: Request, run: Run, user: User, service: Service) -> Im
         raise HTTPException(422, str(exc)) from None
     except (ValueError, RecursionError, OverflowError):
         raise HTTPException(422, "Invalid IMPACT file or encoding.") from None
-    await annotate(
-        record, settings.oncokb_api_token if request.app.state.impact_oncokb_enabled else None
-    )
+    token = settings.oncokb_api_token if request.app.state.impact_oncokb_enabled else None
+    prepare(record, token)
     _readable(await service.get(run.run_id), user)
-    await asyncio.to_thread(storage.replace, service.storage, record)
+    revision = await asyncio.to_thread(storage.replace, service.storage, record, expected)
+    if not token:
+        return record
+    await annotate(record, token)
+    _readable(await service.get(run.run_id), user)
+    await asyncio.to_thread(storage.replace, service.storage, record, revision, annotation=True)
     return record
