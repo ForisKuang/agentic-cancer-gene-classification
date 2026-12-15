@@ -145,6 +145,46 @@ def test_same_parent_subtype_disagreement_keeps_only_the_headline(tarball):
     assert stats.class_disagreements == 2  # SYNTHOT1 (II vs Ib) and SYNTHOT4 (IIb vs IIa)
 
 
+@pytest.mark.parametrize(
+    "record_class, subtypes, iii_subtype, headline, agrees",
+    [
+        # marker names only: the bucket decides
+        ("I", ["synthetic_marker_a", "synthetic_marker_b"], None, "Ib", True),
+        ("III", [], "synthetic_marker_c", "IIIa", True),
+        # true bucket difference, with and without marker names
+        ("II", ["synthetic_marker_a"], None, "Ib", False),
+        ("III", [], None, "Ib", False),
+        # true class-name difference inside one bucket
+        ("I", ["Ia"], None, "Ib", False),
+        ("III", [], "IIIb", "IIIa", False),
+        # markers mixed with class names: only the class names are compared
+        ("I", ["synthetic_marker_a", "Ib"], None, "Ib", True),
+        ("I", ["synthetic_marker_a", "Ia"], None, "Ib", False),
+    ],
+)
+def test_only_class_name_subtypes_count_for_class_agreement(
+    record_class, subtypes, iii_subtype, headline, agrees
+):
+    record = gene_record("SYNTHOT1")
+    record["four_class"].update(
+        {"class": record_class, "class_i_ii_subtypes": subtypes, "class_iii_subtype": iii_subtype}
+    )
+    export = oi.ExportInfo("oncotagger_outputs_20261101", "20261101", "synthetic.tar.gz", "0" * 64)
+    stats = oi.ConversionStats()
+    bucket = oi.convert_record(record, {"headline": headline}, None, export, stats).decisions.bucket
+
+    assert stats.class_disagreements == (0 if agrees else 1)
+    assert ("superseded" in bucket.rule) is not agrees
+    assert bucket.rule.startswith(record["four_class"]["rule"]) is agrees
+    # The decision itself never depends on the record's own class or subtypes.
+    assert bucket.value == oi.HEADLINE_TO_BUCKET[headline]
+    assert bucket.subtypes == [headline]
+    baseline = oi.convert_record(
+        gene_record("SYNTHOT1"), {"headline": headline}, None, export
+    ).decisions.bucket
+    assert bucket.supporting_ids == baseline.supporting_ids and bucket.supporting_ids
+
+
 def test_retracted_abstract_is_dropped_everywhere(tarball):
     stats = oi.ConversionStats()
     records = _convert(tarball, stats)

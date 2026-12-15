@@ -803,9 +803,12 @@ def convert_record(
     record_subtypes = _strings(four_class.get("class_i_ii_subtypes")) + _strings(
         four_class.get("class_iii_subtype")
     )
-    # Agreement needs the same bucket AND, if the record names subtypes, the
+    # Agreement needs the same bucket AND, if the record names exact classes, the
     # headline among them: Ia in the record vs Ib in triage.tsv is a disagreement.
-    agrees = record_class == bucket and (not record_subtypes or headline in record_subtypes)
+    # Exports also put marker names in these fields; those say nothing about the
+    # class, so they are ignored here and the bucket alone decides.
+    record_classes = [s for s in record_subtypes if s in HEADLINE_TO_BUCKET]
+    agrees = record_class == bucket and (not record_classes or headline in record_classes)
     if not agrees:
         stats.class_disagreements += 1
     if agrees and four_class.get("rule"):
