@@ -1,7 +1,8 @@
 """Parse and validate one sample's gene-level expression file.
 
 Accepted: ``.tsv`` / ``.csv`` / ``.txt``, optionally gzip-compressed (``.gz``).
-Blank records and records whose first field starts with ``#`` are ignored.
+Blank records and comments are ignored, except that the final leading
+comment can supply a TPM-labelled header.
 
 - **Limits**: gzip is inflated in bounded chunks up to the expanded-size cap
   (by default the upload limit). Records are read by a quote-aware reader
@@ -243,6 +244,7 @@ class _BudgetedLines:
         self._max = max_chars
         self.used = 0
         self.line_no = 0
+        self.first_line = ""
 
     def __iter__(self) -> "_BudgetedLines":
         return self
@@ -250,6 +252,8 @@ class _BudgetedLines:
     def __next__(self) -> str:
         line = next(self._lines)
         self.line_no += 1
+        if not self.used:
+            self.first_line = line
         self.used += len(line)
         if self.used > self._max:
             raise _RecordTooLong(self.line_no)
@@ -263,7 +267,8 @@ Record = Tuple[int, List[str]]  # (first physical line, cleaned fields)
 
 
 def _records(
-    text: str, delimiter: str, limits: ParseLimits, *, strict: bool = True
+    text: str, delimiter: str, limits: ParseLimits, *, strict: bool = True,
+    leading_comment: Optional[List[str]] = None,
 ) -> Iterator[Record]:
     """Logical records, bounded and validated against ``limits``; malformed
     or oversized records raise ``SampleFileError``."""
@@ -295,6 +300,8 @@ def _records(
         if not raw or all(not value.strip() for value in raw):
             continue
         if raw[0].lstrip().startswith("#"):
+            if leading_comment is not None:
+                leading_comment[:] = [lines.first_line.lstrip().removeprefix("#").lstrip(" ")]
             continue
         if len(raw) > limits.max_columns:
             raise _reject(f"line {start}: more than {limits.max_columns} columns.")
@@ -303,7 +310,27 @@ def _records(
                 raise _reject(
                     f"line {start}: a field is longer than {limits.max_field_chars} characters."
                 )
+        leading_comment = None
         yield start, [_clean(value) for value in raw]
+
+
+def _commented_header(
+    comment: Sequence[str], delimiter: str, limits: ParseLimits, width: int
+) -> Optional[List[str]]:
+    if not comment:
+        return None
+    try:
+        record = next(_records(comment[0], delimiter, limits), None)
+    except SampleFileError:
+        return None  # ordinary comments do not have to follow the table format
+    if record is None:
+        return None
+    _, names = record
+    if not any(_TPM_HEADER.search(name.lower()) for name in names):
+        return None
+    if len(names) == width - 1:
+        return [""] + names  # R-style header
+    return names if len(names) == width else None
 
 
 def _detect_delimiter(text: str, limits: ParseLimits) -> Optional[str]:
@@ -643,7 +670,8 @@ def parse_expression_file(
             raise _reject("The file has no data rows.")
         raise _reject("Could not detect the delimiter: use tab- or comma-separated columns.")
     fields = {"delimiter": {"\t": "tab", ",": "comma"}.get(delimiter, "whitespace")}
-    records = _records(text, delimiter, limits)
+    leading_comment: List[str] = []
+    records = _records(text, delimiter, limits, leading_comment=leading_comment)
     try:
         prefix = list(islice(records, limits.profile_rows + 1))
     except SampleFileError as exc:
@@ -689,8 +717,9 @@ def parse_expression_file(
     fields["columns_from"] = "override" if (by_name or any(
         v is not None for v in override.values())) else "detected"
 
-    # Rule B: is the first record a header?
-    if candidate_names is None:
+    # Rule B: a commented TPM header is already outside the data records.
+    commented_names = _commented_header(leading_comment, delimiter, limits, width)
+    if commented_names is not None or candidate_names is None:
         has_header = False
     else:
         inferred_gene = override["gene"]
@@ -700,25 +729,29 @@ def parse_expression_file(
             )
             inferred_gene = shape_best.column.index if isinstance(shape_best, _Candidate) else None
         has_header = _row1_is_header(first, inferred_gene, r_style, mapper)
-    fields["has_header"] = has_header
+    names_for_layout = candidate_names if has_header else commented_names
+    fields["has_header"] = names_for_layout is not None
     for key, (spec, what) in by_name.items():
-        index, problem = _column_name(spec, candidate_names if has_header else None, what)
+        index, problem = _column_name(spec, names_for_layout, what)
         if problem:
             raise _reject(problem, **fields)
+        if key == "gene" and has_header and not _row1_is_header(first, index, r_style, mapper):
+            fields["has_header"] = False
+            raise _reject(
+                f"Gene column {spec!r} identifies a gene in the first row, so that row is data. "
+                "Choose the column by its 1-based number or add a header.", **fields
+            )
         override[key] = index
 
     # Rule A: the columns, under that decision.
-    names_for_layout = candidate_names if has_header else None
     layout = _select_layout(cols, names_for_layout, mapper, override["gene"], override["value"])
     if not isinstance(layout, _Layout):
         raise _reject(layout, **fields)
-    if has_header:
-        assert candidate_names is not None
-        names = [name or f"column_{i + 1}" for i, name in enumerate(candidate_names)]
-        data_prefix = prefix[1:]
-    else:
-        names = [f"column_{i + 1}" for i in range(width)]
-        data_prefix = prefix
+    names = [
+        name or f"column_{i + 1}"
+        for i, name in enumerate(names_for_layout or [""] * width)
+    ]
+    data_prefix = prefix[1:] if has_header else prefix
     gene_col, id_type, value_col = layout.gene, layout.id_type, layout.value
     gene_name, value_name = names[gene_col.index], names[value_col.index]
     fields.update(gene_column=gene_name[:MAX_LABEL_CHARS], gene_id_type=id_type,
@@ -730,7 +763,7 @@ def parse_expression_file(
             )
 
     warnings: List[ValidationWarning] = []
-    if has_header and not _TPM_HEADER.search(value_name.lower()):
+    if names_for_layout is not None and not _TPM_HEADER.search(value_name.lower()):
         hint = (
             " — its header suggests another unit"
             if _OTHER_UNIT_HEADER.search(value_name.lower()) else ""
