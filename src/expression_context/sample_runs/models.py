@@ -16,7 +16,7 @@ SAMPLE_RUN_STATUSES = ("uploaded", "analyzing", "done", "failed")
 
 GeneIdType = Literal["symbol", "ensembl", "entrez"]
 
-# e.g. P-0095866-T05-TG1; letters, digits, '.', '_' and '-'.
+# e.g. P-0000000-T01-TG1; letters, digits, '.', '_' and '-'.
 SAMPLE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 # uuid4().hex
 RUN_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
