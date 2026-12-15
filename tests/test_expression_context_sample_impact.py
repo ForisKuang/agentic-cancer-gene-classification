@@ -266,7 +266,7 @@ def test_sv_frame_and_single_gene(paired, outbound):
 
 def test_sv_redaction(paired):
     rows = ["Sample_Id\tSite1_Hugo_Symbol\tSite2_Hugo_Symbol\tSV_Status\tEvent_Info\tAnnotation"]
-    for desc in ["", "chr2:12345678 P-1111111-T01 TCGA-AB-1234 s_C_001234_P001_d 35012345"]:
+    for desc in ["", "chr2:12345678 P-1111111-T01 TCGA-AB-1234 s_C_001234_P001_d MRN 35012345"]:
         rows.append(f"{DNA}\tALK\tEML4\tSOMATIC\t{desc}\tSECRET")
     r = put(paired, {"sv": ("x", "\n".join(rows))})
     assert r.status_code == 200
@@ -485,3 +485,133 @@ def test_removal_guide():
 
     guide = Path(router.__file__).parents[1] / "REMOVAL.md"
     assert "EXPRESSION_CONTEXT_IMPACT_ONCOKB_ENABLED" in guide.read_text()
+
+
+@pytest.mark.parametrize(
+    "supplied,description,expected,conflict",
+    [
+        ("out_of_frame", "EML4-ALK", "out_of_frame", False),
+        ("out_of_frame", "in frame", "out_of_frame", True),
+        ("in_frame", "antisense", "antisense", True),
+        ("unknown", "not in frame", "out_of_frame", False),
+        ("unknown", "mid-exon", "mid_exon", False),
+    ],
+)
+def test_frame_precedence(paired, outbound, supplied, description, expected, conflict):
+    sv = dict(gene1="EML4", gene2="ALK", description=description, frame=supplied)
+    r = put(paired, doc=DOC | dict(svs=dict(status="assessed", findings=[sv])))
+    for response in (r, paired.client.get(paired.url)):
+        s = response.json()["svs"]["findings"][0]
+        assert s["frame"] == s["oncokb"]["caution"] == expected
+        assert s["frame_conflict"] is conflict
+        assert s["oncokb"]["highest_sensitive_level"] == "LEVEL_1"
+
+
+def test_same_gene_deletion(paired, outbound):
+    assert put(paired, {"sv": ("x", SV.replace("EML4", "ALK"))}).status_code == 200
+    assert outbound[0][0]["structuralVariantType"] == "DELETION"
+
+
+def test_retired_codes(paired, outbound):
+    for old, new in {
+        "GBM": "GB",
+        "AASTR": "ASTR",
+        "AODG": "ODG",
+        "AOAST": "GNOS",
+        "OAST": "GNOS",
+        "DIPG": "DMG",
+    }.items():
+        data = put(paired, FILES, oncotree_code=old).json()
+        assert data["oncotree_code"] == old and data["oncokb_tumor_type"] == new
+        assert len(outbound) == 3 and all(b[0]["tumorType"] == new for b in outbound)
+        outbound.clear()
+    assert put(paired, FILES, oncotree_code="ALL").json()["oncokb_tumor_type"] is None
+    assert not outbound
+
+
+def test_previous_symbols(paired, outbound, monkeypatch):
+    from src.expression_context.sample_runs.gene_map import GeneMapper
+
+    async def mapper():
+        return GeneMapper.build("test", [("KMT2D", 123)])
+
+    monkeypatch.setattr(paired.service, "gene_mapper", mapper)
+    rows = [
+        "Hugo_Symbol\tEntrez_Gene_Id\tTumor_Sample_Barcode\tHGVSp_Short\tVariant_Classification"
+    ]
+    for gene in ["RETIRED", "MLL2", "MLL3", "PARK2", "MRE11A", "H3F3A"]:
+        number = "123" if gene == "RETIRED" else ""
+        rows.append(f"{gene}\t{number}\t{DNA}\tp.G12D\tmissense")
+    data = put(paired, {"maf": ("x", "\n".join(rows))}).json()
+    expected = ["KMT2D", "KMT2D", "KMT2C", "PRKN", "MRE11", "H3-3A"]
+    assert [m["gene"] for m in data["mutations"]["findings"]] == expected
+    assert [q["gene"]["hugoSymbol"] for q in outbound[0]] == expected
+
+
+def test_tert_promoter(paired, outbound):
+    text = MAF.replace("BRAF", "TERT").replace("p.V600E", "").replace("missense", "5'Flank")
+    m = put(paired, {"maf": ("x", text)}).json()["mutations"]["findings"][0]
+    assert m["protein_change"] == "Promoter"
+    assert outbound[0][0]["alteration"] == "Promoter Mutation"
+
+
+def test_redaction_boundaries(paired):
+    safe = "chr17 41245466 chr2: 29446394 chr16:g. 81934177 MAP-4-ALK P2"
+    text = SV.replace("Fusion", safe + " MRN 35012345. P0001234-T01")
+    desc = put(paired, {"sv": ("x", text)}).json()["svs"]["findings"][0]["description"]
+    assert desc.startswith(safe)
+    assert "35012345" not in desc and "P0001234" not in desc
+
+
+def test_odd_calls_stay_local(paired, outbound):
+    row = MAF.splitlines()[-1]
+    text = "\n".join(
+        [
+            MAF,
+            row.replace("p.V600E", "p.G12D;"),
+            row.replace("p.V600E", "G12ins" + "A" * 150),
+            row.replace("BRAF", "HLA_A"),
+        ]
+    )
+    r = put(paired, {"maf": ("x", text)})
+    assert r.status_code == 200
+    calls = r.json()["mutations"]["findings"]
+    assert [m["oncokb"]["reason"] for m in calls] == [
+        None,
+        "unknown_protein_change",
+        "unknown_protein_change",
+        "unknown_gene",
+    ]
+    assert len(outbound) == len(outbound[0]) == 1
+
+
+def test_isolate_bad_query(paired, outbound, monkeypatch):
+    async def send(self, request, **kwargs):
+        batch = json.loads(request.content)
+        outbound.append(batch)
+        if any(q["alteration"] == "V600K" for q in batch):
+            return httpx.Response(400, request=request)
+        return httpx.Response(
+            200,
+            json=[{"dataVersion": "v2", "oncogenic": q["alteration"]} for q in batch],
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    row = MAF.splitlines()[-1]
+    text = "\n".join([MAF, row.replace("V600E", "V600K"), row.replace("V600E", "V600G")])
+    calls = put(paired, {"maf": ("x", text)}).json()["mutations"]["findings"]
+    assert [m["oncokb"]["status"] for m in calls] == ["annotated", "failed", "annotated"]
+    assert calls[2]["oncokb"]["oncogenic"] == "V600G"
+
+
+def test_impact_doc_removal():
+    from pathlib import Path
+
+    assert (
+        "docs/sample-impact.md"
+        in (Path(router.__file__).parents[1] / "REMOVAL.md")
+        .read_text()
+        .split("4. **")[1]
+        .split("5. **")[0]
+    )

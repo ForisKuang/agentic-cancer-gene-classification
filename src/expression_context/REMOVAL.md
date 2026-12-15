@@ -40,7 +40,7 @@ own removal notes in that directory.
    `..._m3.py`, `..._nullable.py`, `..._releases.py`, `..._store_gate.py`,
    `..._tumor_gate.py`, `..._web.py`; the fixtures folder includes the
    method-m3 set in `tests/fixtures/expression_context/m3/`.)
-4. **Delete the design doc** (optional): `git rm docs/expression-context.md`
+4. **Delete the design and attachment docs** (optional): `git rm docs/expression-context.md docs/sample-impact.md`
 5. **Drop the tables** (they only exist where the flag was ever enabled; the
    single-loader lease lives in a column of `expression_context_state`, and
    verdicts of the retired v1 literature gate are just rows of

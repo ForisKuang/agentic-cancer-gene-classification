@@ -1496,6 +1496,12 @@
         const line = text => summary.appendChild(node("div", text));
         line(`Confirmed by ${d.confirmed_by} · ${d.confirmed_at}`);
         const sections = [];
+        if (d.oncokb_tumor_type && d.oncokb_tumor_type !== d.oncotree_code) {
+          line(`OncoKB tumour code: ${d.oncotree_code} → ${d.oncokb_tumor_type}`);
+        } else if (d.oncokb_tumor_type === null) {
+          line(`Unknown OncoTree code: ${d.oncotree_code}. No alterations sent.`);
+        }
+        const reasons = new Map();
         const cautions = [];
         let failed = 0;
         let pending = 0;
@@ -1510,11 +1516,16 @@
             if (ann?.status === "failed") failed++;
             if (ann?.status === "not_annotated") {
               if (ann.reason === "pending") pending++;
-              else skipped++;
+              else {
+                skipped++;
+                const reason = ann.reason || "unspecified";
+                reasons.set(reason, (reasons.get(reason) || 0) + 1);
+              }
             }
             if (ann?.caution) {
               const partners = [item.gene1, item.gene2].filter(Boolean).join("–");
-              cautions.push(partners + ": " + ann.caution.replaceAll("_", " "));
+              const conflict = item.frame_conflict ? " (conflicting frame information)" : "";
+              cautions.push(partners + ": " + ann.caution.replaceAll("_", " ") + conflict);
             }
           }
         }
@@ -1523,6 +1534,7 @@
         line(["ERBB2", "EGFR", "MET"].map(gene =>
           gene + ": " + (d.amplification?.[gene] || "not_assessed").replaceAll("_", " ")).join(" · "));
         line(`OncoKB: ${failed} failed · ${skipped} not annotated · ${pending} pending`);
+        for (const [reason, count] of reasons) line(`${count} × ${reason.replaceAll("_", " ")}`);
         for (const caution of new Set(cautions)) line("Caution — " + caution);
       }
       const error = form.appendChild(node("div"));

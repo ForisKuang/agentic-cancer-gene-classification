@@ -24,6 +24,12 @@ def _terms(path):
 
 
 TUMOURS = _terms(HERE / "oncotree.txt")
+PRECURSORS = {
+    old: current
+    for line in _terms(HERE / "oncotree_precursors.tsv")
+    for old, current in [line.split("\t")]
+    if current in TUMOURS
+}
 # Single-letter HGVS and the compact splice/promoter conventions used in MAF.
 AA = r"[ACDEFGHIKLMNPQRSTVWYX*]"
 SITE = rf"{AA}[1-9][0-9]{{0,4}}"
@@ -83,13 +89,17 @@ def _items(record):
 
 def prepare(record: ImpactRecord, token: str | None):
     """Discard imported annotations before saving, including on disabled installations."""
+    code = record.oncotree_code
+    record.oncokb_tumor_type = code if code in TUMOURS else PRECURSORS.get(code)
     for item in _items(record):
         caution = (
             item.frame
             if isinstance(item, SV) and item.frame in ("antisense", "out_of_frame", "mid_exon")
             else None
         )
-        reason = _skip_reason(item, record.oncotree_code) or ("pending" if token else "disabled")
+        reason = _skip_reason(item, record.oncokb_tumor_type) or (
+            "pending" if token else "disabled"
+        )
         item.oncokb = Annotation(caution=caution, reason=reason)
 
 
@@ -98,6 +108,15 @@ async def _request(client, endpoint, payload):
         delay = 0.15
         try:
             response = await client.post(endpoint, json=payload)
+            if response.status_code == 400 and len(payload) > 1:
+                # Isolate a rejected alteration without changing result order
+                # or spawning extra workers. The same overall deadline applies.
+                middle = len(payload) // 2
+                results = []
+                for part in (payload[:middle], payload[middle:]):
+                    subset = await _request(client, endpoint, part)
+                    results.extend(subset if subset is not None else [None] * len(part))
+                return results
             if response.status_code == 429:
                 delay = max(0, float(response.headers.get("Retry-After", delay)))
             elif response.status_code < 500:
@@ -122,7 +141,7 @@ async def annotate(record: ImpactRecord, token: str | None):
     for item in _items(record):
         if item.oncokb.reason == "pending":
             endpoint, payload = _query(item)
-            payload["tumorType"] = record.oncotree_code
+            payload["tumorType"] = record.oncokb_tumor_type
             groups[endpoint].append((item, payload))
             item.oncokb = Annotation(
                 status="failed", reason="deadline", caution=item.oncokb.caution

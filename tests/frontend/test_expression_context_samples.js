@@ -312,9 +312,9 @@ async function testPrivateImpactForm() {
   const { nodes, panel, calls } = env({
     [`GET ${LIST}`]: response({ runs: [RUN] }),
     [`GET ${TYPES}`]: response([]),
-    [`GET ${url}`]: response({ impact_sample_id: "DNA-X", assay: unsafe,
+    [`GET ${url}`]: response({ impact_sample_id: "DNA-X", assay: unsafe, oncotree_code: "GBM", oncokb_tumor_type: "GB",
       confirmed_by: "curator@example.org", confirmed_at: "2026-01-02T03:04:05Z",
-      mutations: {status: "assessed", excluded_count: 3, findings: [{oncokb:{status: "failed"}}]},
+      mutations: {status: "assessed", excluded_count: 3, findings: [{oncokb:{status: "failed"}}, {oncokb:{status:"not_annotated", reason:"unknown_gene"}}]},
       cnas: {status: "not_assessed"}, svs: {status: "assessed",
         findings: [{gene1: "EML4", gene2: "ALK", oncokb:{caution: "out_of_frame"}}]},
       amplification: {ERBB2: "amplified", EGFR: "not_amplified", MET: "not_assessed"} }),
@@ -331,9 +331,18 @@ async function testPrivateImpactForm() {
   assert.ok(form.text.includes(unsafe));
   for (const text of ["curator@example.org", "2026-01-02T03:04:05Z", "Mutations: assessed",
     "CNAs: not assessed", "MSI: not assessed", "ERBB2: amplified", "EGFR: not amplified",
-    "MET: not assessed", "3 excluded", "1 failed", "EML4–ALK: out of frame"]) {
+    "MET: not assessed", "3 excluded", "1 failed", "GBM → GB", "unknown gene", "EML4–ALK: out of frame"]) {
     assert.ok(form.text.includes(text), text);
   }
+  const unknown = env({
+    [`GET ${LIST}`]: response({ runs: [RUN] }), [`GET ${TYPES}`]: response([]),
+    [`GET ${url}`]: response({ oncotree_code: "ZZZZ", oncokb_tumor_type: null }),
+  });
+  await unknown.panel.init();
+  const other = unknown.nodes["ec-samples-tbody"].findAll(n => n.tagName === "details")[0];
+  other.open = true;
+  await other.fire("toggle");
+  assert.ok(other.text.includes("Unknown OncoTree code"));
   await form.fire("submit", { preventDefault() {} });
   assert.strictEqual(form.findAll(n => n.attrs.role === "alert")[0].textContent, unsafe);
   assert.ok(form.findAll(n => n.innerHTML || n.tagName === "img").length === 0);

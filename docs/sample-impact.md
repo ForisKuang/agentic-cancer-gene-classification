@@ -50,7 +50,9 @@ empty list is negative. Missing metrics are never zero.
   (positive integers). Origin is somatic, germline or unknown. The count of
   excluded Wildtype, LOH and None MAF rows is `mutations.excluded_count`.
   Chromosomes 23 and 24 normalize to X and Y. NCBI_Build supplies genome_build.
-  Empty and NA protein changes are missing.
+  Empty and NA protein changes are missing. For TERT MAF rows classified
+  as `5'Flank`, a missing change becomes `Promoter`. The OncoKB query uses
+  [the annotator’s exact TERT alteration, `Promoter Mutation`](https://github.com/oncokb/oncokb-annotator/blob/77521cd2fc568422d87d84b73c24ca65b670a8e4/test_Annotation.py).
 - `cnas.findings` entries contain `gene`, `change` and optional numeric `value`.
   Discrete 2, 1, −1 and −2 map to `amplification`, `gain`, `shallow_deletion`
   and `deletion`. A discrete −1.5 also means deletion and retains its value.
@@ -61,9 +63,13 @@ empty list is negative. Missing metrics are never zero.
 - `svs.findings` entries contain `gene1`, optional `gene2`, `description`,
   `origin` (SOMATIC by default or GERMLINE), derived `fusion` (two distinct genes)
   and `sv_type` (DELETION, DUPLICATION, INSERTION, INVERSION, TRANSLOCATION
-  or UNKNOWN). The derived frame is in_frame, out_of_frame, antisense or
-  unknown. Out-of-frame and antisense findings carry the same caution on
-  their annotation. Display that caution with any level.
+  or UNKNOWN). A supplied frame survives when the description has none.
+  Disagreements set `frame_conflict`. The most cautious interpretation wins,
+  in descending priority: antisense, out_of_frame (including “not in frame”),
+  mid_exon, in_frame, unknown. The first three carry an annotation caution.
+  Display that caution with any level. Same-gene SVs retain their reported
+  type locally and use DELETION with functionalFusion false in OncoKB, per
+  [the official annotator](https://github.com/oncokb/oncokb-annotator/blob/77521cd2fc568422d87d84b73c24ca65b670a8e4/AnnotatorCore.py#L2017).
 - `msi` and `coverage_qc` have text values, `tmb` nonnegative mutations/Mb,
   and `tumour_purity` a fraction from 0 to 1. Each uses `status` and `value`. An assessed metric requires a value.
 
@@ -80,8 +86,12 @@ one or both of Site1_Hugo_Symbol and Site2_Hugo_Symbol, and optional
 Event_Info. Identifier patterns in descriptions are redacted. Annotation
 is never used as a description. Only exact sample matches are imported. Each file must match, so use
 JSON for a negative with no rows. Entrez_Gene_Id (including site-prefixed IDs) resolves
-offline with the active RNA bundle when a symbol is absent. Unresolved IDs
-are rejected with the line number.
+offline with the active RNA bundle for absent and retired symbols. For
+retired symbols without a usable ID, only unique previous-symbol mappings
+from the shipped HGNC table are accepted. Unresolved Entrez-only rows are
+rejected with the line number. Unsupported symbols and protein changes
+remain local with a reason. The protein field accepts up to 16,384 characters
+but only supported changes of at most 128 characters can leave the server.
 
 The sample wire and expanded limits each apply across files, including gzip.
 Tables use the sample reader's record, field and row budgets with up to 50,000
@@ -109,7 +119,12 @@ Only the structured alteration and tumour type are submitted. See the
 and [official request models](https://github.com/oncokb/oncokb/tree/master/core/src/main/java/org/mskcc/cbio/oncokb/apiModels/annotation).
 Outbound symbols must be on the shipped HGNC list, tumour types in the
 [pinned OncoTree release](https://oncotree.mskcc.org/api/tumorTypes?version=oncotree_2026_11_20)
-and protein changes in the supported single-letter grammar. Unrecognized
+and protein changes in the supported single-letter grammar. The original
+`oncotree_code` is preserved. The Samples tab shows the resolved
+`oncokb_tumor_type` and counts by skip reason. The pinned precursor table
+contains only retired codes with exactly one current successor. Unknown or
+ambiguous codes prevent all requests. HTTP 400 batches are bisected under
+the same deadline to isolate invalid alterations. Unrecognized
 values stay private with a skip reason. Single-gene SVs repeat the same
 partner in the request with functionalFusion false. At most 100 queries per
 batch, four workers per upload, five-second HTTP timeouts, one retry on
