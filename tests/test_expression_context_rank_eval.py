@@ -89,6 +89,43 @@ def test_bad_input_is_refused(tmp_path, capsys, cases, message):
     assert message in captured.err and captured.out == ""
 
 
+SECRET = "SYN-SECRET-7"
+
+
+@pytest.mark.parametrize(
+    "cases",
+    [[{"case_id": SECRET, "grades": {SECRET: SECRET}}] * 3,
+     [{"case_id": SECRET, "grades": {SECRET: 0}, "candidates": [row(SECRET)]}] * 3,
+     [{"case_id": SECRET, "grades": {SECRET: 2}}] * 3,
+     [{"case_id": SECRET, "grades": {SECRET: 2}, "analysis": SECRET}] * 3,
+     [{"case_id": SECRET, "grades": {SECRET: 2}, "analysis": "result.json"}] * 3,
+     [{"case_id": SECRET, "grades": {SECRET: 2}, "candidates": [row(SECRET, z=123.456, o=77.25)]}] * 3,
+     [{"case_id": SECRET, "grades": {SECRET: 2}, "candidates": [row(SECRET, z=None, e=0.77)]}] * 3,
+     [{"case_id": SECRET, "grades": {SECRET: 2}, "candidates": [row(SECRET)] * 2}] * 3,
+     [{"case_id": SECRET, SECRET: 1, "grades": {SECRET: 2}}] * 3,
+     [{"case_id": SECRET, "grades": {SECRET: 2}, "candidates": [row(SECRET)]}] * 3],
+)
+def test_errors_do_not_quote_the_input(tmp_path, capsys, cases):
+    """Review round 1: raw validation errors print the offending values."""
+    (tmp_path / "result.json").write_text(json.dumps(
+        {"result": {"candidates": [row(SECRET, z=SECRET)]}}))
+    assert rank_eval.main([str(write(tmp_path, cases))]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.startswith("rank_eval: ")
+    for value in (SECRET, "123.456", "77.25", "0.77", "Traceback", str(tmp_path)):
+        assert value not in captured.err
+
+
+def test_malformed_files_are_refused_without_quoting(tmp_path, capsys):
+    path = tmp_path / "grades.json"
+    for content in (f'{{"{SECRET}'.encode(), b"\xff" + SECRET.encode()):
+        path.write_bytes(content)
+        assert rank_eval.main([str(path)]) == 2
+        assert SECRET not in capsys.readouterr().err
+    assert rank_eval.main([str(tmp_path / SECRET)]) == 2
+    assert SECRET not in capsys.readouterr().err
+
+
 def test_documented_example_runs(tmp_path, capsys):
     """The example in the docs, whose first case points at a stored result."""
     blocks = re.findall(r"```json\n(.*?)```", DOC.read_text(), re.S)

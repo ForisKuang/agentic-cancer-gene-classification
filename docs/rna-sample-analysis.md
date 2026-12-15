@@ -2,26 +2,35 @@
 
 `src/expression_context/sample_analysis/` turns an uploaded sample run (gene-level TPM and a
 declared cancer type) into one versioned JSON result: where the sample sits among the TCGA
-cohorts, how unusual each gene is, which lineage its markers suggest, and at most 15 ranked
+cohorts, how unusual each gene is, what its lineage markers show, and at most 15 ranked
 genes. It produces data only; nothing renders it yet. Uploading is described in
 `expression-context.md`, the reference in `expression_stats/docs/sample-reference.md`, targets and
 markers in `rna-adc-knowledge.md`.
 
-**It is a research aid. The lineage call and the ranking weights are uncalibrated heuristics.**
+**It is a research aid. The lineage results are marker-program evidence, not a diagnosis, and they and
+the ranking weights are uncalibrated heuristics.**
 
 ## Reference bundle
 
 | Env var | Default | |
 | --- | --- | --- |
 | `EXPRESSION_CONTEXT_SAMPLES_REFERENCE_DIR` | unset | Local directory of a `sample_reference` bundle. The app never downloads one. |
-| `EXPRESSION_CONTEXT_SAMPLES_ANALYSIS_CONCURRENCY` | `1` | Analyses at once per process (1-8). |
+| `EXPRESSION_CONTEXT_SAMPLES_ANALYSIS_CONCURRENCY` | `1` | Analyses at once **per process** (1-8). With N replicas, up to N times as many run. |
 
 The bundle is verified and loaded once per process, in a thread, when the app starts: `bundle_id`,
 file sizes and SHA-256, array layouts, units, no pickles (the checks of the producer's
-`bundle.verify`, applied to the same bytes that are loaded). The outcome is kept until restart.
+`bundle.verify`, applied to the same bytes that are loaded). Digests only show that the bytes are the
+published ones, so the numbers are checked too: statistics finite for every cohort with samples (`sd` from
+two samples on), quantiles ordered, projection finite, normalisation constants and coverage limits in range.
+The outcome is kept until restart; a rejection is logged without quoting the files.
 Unset or invalid: the app starts, uploads work, runs stay `uploaded`, and the API answers
-`reference_unavailable`. Runs uploaded meanwhile are analyzed once a process starts with a valid
-bundle. `placement.py` is a port of the producer's NumPy code; a parity test in `tests/` compares the two.
+`reference_unavailable`.
+
+**Setting the directory for the first time backfills**: every existing `uploaded` run is analyzed, oldest
+first, not only new uploads. Runs that are `done` are not redone when the bundle, knowledge base or config
+changes; re-run them through the API.
+
+`placement.py` is a port of the producer's NumPy code; a parity test in `tests/` compares the two.
 
 ## API
 
@@ -40,14 +49,27 @@ same-origin writes; `no-store`).
 ## Running and storage
 
 `uploaded -> analyzing -> done | failed`. Every step is a conditional update of the run's row, so
-replicas sharing the table never analyze a run twice. A process that shuts down returns its run to
-`uploaded`. A process that dies leaves it `analyzing`; after 10 minutes any live process marks it
-`failed` (`interrupted`), and a curator can re-run it. It is not retried automatically, so an input
-that kills the process cannot do so repeatedly.
+replicas sharing the table never analyze a run twice.
 
-The result is `<EXPRESSION_SAMPLES_DIR>/<run_id>/analysis.json` (0600), so deleting the run deletes
-it. The analysis never creates that directory: if the run is deleted meanwhile the result is
-discarded. Logs carry the run id and error types, never sample ids or values.
+- **Attempts.** Each attempt has a unique id, stored in `analysis_attempt` while it owns the run. An attempt
+  that lost the run can never change its row again.
+- **Lease.** While it works, an attempt renews `analysis_lease_at` every 30 seconds, so a slow analysis keeps
+  its run. A lease not renewed for 5 minutes means the process died: any live process then marks the run
+  `failed` (`interrupted`), and a curator can re-run it. It is not retried automatically, so an input that
+  kills the process cannot do so repeatedly. An analysis still running after an hour counts as stuck and
+  stops renewing. A process that shuts down normally returns its run to `uploaded`. Leases compare the
+  clocks of different hosts, which must agree to well within those 5 minutes.
+- **Generations.** An attempt writes its own file, `<EXPRESSION_SAMPLES_DIR>/<run_id>/analysis.<attempt>.json`
+  (0600), which is never replaced. The update that ends the attempt also names the file in
+  `analysis_result`, and readers open only that one. The attempt that wins removes the files of earlier
+  attempts; one that lost removes only its own.
+- **Queue.** At most 200 run ids wait in memory per process. The `uploaded` rows are the queue that counts:
+  whatever does not fit stays there, and is picked up when the memory queue empties and by a sweep every
+  minute. A restart loses nothing.
+
+Deleting the run, or its retention expiring, removes its directory with every generation in it. The analysis
+never creates that directory: if the run is deleted meanwhile the result is discarded. Logs carry the run id
+and error types, never sample ids or values.
 
 ## Result (`schema_version` 1)
 
@@ -78,13 +100,49 @@ them agrees. `concordant`: more than half the votes agree. `discordant`: more th
 other cohort. Otherwise `indeterminate`: `weak_vote`, `insufficient_coverage` (the bundle's coverage
 gate), or `no_tcga_cohort`.
 
-**Lineage (uncalibrated).** Each group of `lineage_panel` scores the mean of its measured markers' z,
-capped at +/-3 and negated for markers expected to be low. A group can be called only with at least 3
-measured markers and half of its markers. The top group is called if its score is at least 1.0 and leads
-the next by at least 0.25; otherwise the call is `indeterminate`, with the reason. Genomic, non-gene and
-gene-family markers are listed in `skipped_markers`. z is relative to the declared cohort, so the subtype
-that makes up most of it scores near zero and is usually *not* called: the call finds what sets a sample
-apart.
+**Lineage (uncalibrated marker-program evidence, not a diagnosis).** Each group of `lineage_panel` scores the
+mean of its measured markers' z, capped at +/-3 and negated for markers expected to be low. Two separate
+parts of the result read these scores against different references:
+
+| | `lineage` (deviation) | `expressed_program` |
+| --- | --- | --- |
+| Question | What sets the sample apart from its declared cohort? | Which program does it express most? |
+| z against | the declared cohort (all cohorts if it has none) | all cohorts |
+| Outcome (`status`) | `called`, `typical`, `ambiguous`, `insufficient_markers` | `leading`, `unclear` |
+| Used for ranking | yes, the only source of `l` | no, descriptive only |
+
+Together they can say "a typical bladder sample, mostly luminal program". Neither overrides the other. They
+can differ: a deviation from the cohort can be modest next to the spread over all cohorts, so a called group
+need not be the leading program.
+
+- `called`: the top group scores at least 1.0 and leads the next by at least 0.25.
+- `typical`: every assessable group scores strictly between -1 and 1. The subtype that makes up most of a
+  cohort scores near zero, so its samples are typical, not unclear.
+- `ambiguous`: anything else, with `reason` `narrow_margin` or `low_scores_only` (a group is at -1 or less and
+  none reaches 1).
+- `insufficient_markers`: no group could be assessed (`too_few_markers`), or the knowledge base has none for
+  this cancer type (`no_groups`).
+- `expressed_program` is a contrast between the declared type's own groups: the top one is `leading` if its
+  score is positive and at least 0.25 ahead of the next. Otherwise it is `unclear`: `narrow_margin`,
+  `not_elevated`, `single_group` (nothing to contrast), `too_few_markers` or `no_groups`.
+
+A group is assessable with at least 3 measured markers and half of its markers. The others are in
+`not_assessable` with their coverage and the markers that were not measured; read `typical` and `leading`
+as statements about the assessable groups only. Genomic, non-gene and gene-family markers are in
+`skipped_markers`.
+
+Each group has `n_supporting` and `n_strongly_supporting`: markers with z of at least 1 and 2 in the expected
+direction. `near_threshold` (per group, and on `lineage` if any group has it) marks a score within 0.1 of the
+call threshold on either side. It changes no outcome: a score of 0.99 is not called even with several strong
+markers, because there are no labelled cases to justify another cutoff, but the flag and the counts show it.
+
+`runner_up` is the second assessable group whatever its score. `runner_up_credited` says whether its genes
+earn ranking credit, which takes a call and a positive runner-up score.
+
+`cautions` (in both parts) has `program_may_be_shared_with_other_tissue` when the sample is discordant, or when
+more than half the votes go to cohorts outside the declared type without one of them having the majority.
+Tissues share programs: brain tumours score neuroendocrine against bladder, which is no evidence of a
+neuroendocrine bladder cancer.
 
 **Ranking.** `S = e * (0.5*o + 0.3*a + 0.2*l)`:
 
@@ -92,7 +150,7 @@ apart.
 | --- | --- |
 | `o` | `clip(z, 0, 4) / 4`, against the declared cohort (all cohorts if it has none) |
 | `a` | approved in this cancer 1.0, approved elsewhere 0.8, late stage 0.6, clinical activity 0.4, discontinued 0.15, no ADC 0 |
-| `l` | 1 for a marker or target of the called group or its shared class, 0.5 for the runner-up, else 0. Markers expected to be *low* do not count. Both are 0 without a call; a group with a score of 0 or less is no runner-up. |
+| `l` | 1 for a marker or target of the called group or its shared class, 0.5 for the runner-up, else 0. Markers expected to be *low* do not count. Both are 0 without a call, and the runner-up earns nothing with a score of 0 or less (`runner_up_credited`). |
 | `e` | `sigmoid(log2(TPM+1) - log2(11))` |
 
 Sections fill in order and never share a gene: `fixed` (at most 6 standard targets, always shown, even
@@ -118,7 +176,8 @@ one left out. It prints NDCG@15 and recall@15 of grade-2 genes, held out and wit
 fewer than 3 cases and never changes the shipped weights; those are edited in `config.py`, with a new version.
 
 A case takes its candidates from a stored result (`analysis`: the API response or the bare result, relative
-to the grades file) or lists them inline. Genes shown but not graded count as 0. Synthetic example:
+to the grades file) or lists them inline. Use neutral case ids: the report repeats them. Error messages give
+positions and field names only, never ids, genes or values. Genes shown but not graded count as 0. Synthetic example:
 
 ```json
 {

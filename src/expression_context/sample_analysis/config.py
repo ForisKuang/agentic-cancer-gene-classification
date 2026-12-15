@@ -55,15 +55,24 @@ class AnalysisConfig(BaseModel):
     # --- discordance: share of neighbours a side needs, strictly more than this
     vote_majority: float = Field(default=0.5, ge=0.5, lt=1)
 
-    # --- lineage call (uncalibrated heuristic)
+    # --- lineage: deviation from the declared cohort, and expressed program
+    # (both uncalibrated heuristics)
     marker_z_cap: float = Field(default=3.0, gt=0)
-    # A group is scored but cannot be called below these.
+    # Below these a group's score is returned but never decides anything.
     lineage_min_markers: int = Field(default=3, ge=1)
     lineage_min_marker_fraction: float = Field(default=0.5, ge=0, le=1)
     # Mean capped z the top group needs (its markers are, on average, one robust
-    # SD from the cohort median), and its lead over the next group.
+    # SD from the cohort median), and its lead over the next group. A sample whose
+    # groups all score within +/- lineage_min_score is typical of its cohort.
     lineage_min_score: float = Field(default=1.0, gt=0)
     lineage_min_margin: float = Field(default=0.25, ge=0)
+    # Flag scores this close to lineage_min_score, on either side. Display only.
+    lineage_near_threshold: float = Field(default=0.1, ge=0)
+    # A marker supports its group from this z in the expected direction. Counts only.
+    marker_support_z: float = Field(default=1.0, gt=0)
+    marker_strong_support_z: float = Field(default=2.0, gt=0)
+    # Lead the top group needs over the next when scored against all cohorts.
+    program_min_margin: float = Field(default=0.25, ge=0)
 
     # --- ranking
     weights: RankWeights = Field(default_factory=RankWeights)

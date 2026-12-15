@@ -4,6 +4,7 @@ discordance, per-gene statistics, lineage call, ranking."""
 from __future__ import annotations
 
 import json
+import logging
 import math
 
 import numpy as np
@@ -28,12 +29,13 @@ from src.expression_context.sample_analysis.engine import (
     assess_discordance,
     resolve_declared,
 )
-from src.expression_context.sample_analysis.lineage import call_lineage
-from src.expression_context.sample_analysis.models import AnalysisResult, GeneExpression
+from src.expression_context.sample_analysis.lineage import call_lineage, expressed_program
+from src.expression_context.sample_analysis.models import AnalysisResult, Comparison, GeneExpression
 from src.expression_context.sample_analysis.ranking import RankItem, select
 from src.expression_context.sample_analysis.reference import (
     INVALID,
     NOT_CONFIGURED,
+    BundleInvalid,
     ReferenceProvider,
     load_bundle,
     percentile_rank,
@@ -118,6 +120,8 @@ def test_result_is_strict_json_and_versioned(reference):
     assert len(versions["knowledge_base_sha256"]) == 64
     assert versions["input_normalized_sha256"] == SHA
     assert any("uncalibrated" in text for text in document["limitations"])
+    assert any("marker-program evidence" in text and "not a diagnosis" in text
+               for text in document["limitations"])
     assert any("subtype" in text and "percentiles" in text for text in document["limitations"])
     assert text == run(ne_like_bladder(), "BLCA", reference, original_sha256="1" * 64).model_dump_json()
 
@@ -322,24 +326,197 @@ def test_lineage_direction_cap_and_contributions(monkeypatch):
     assert scores["up"].score == pytest.approx((3 + 1.5 + 1.5) / 3)  # 50 is capped at 3
     assert scores["down"].score == pytest.approx(-scores["up"].score)
     assert sum(m.contribution for m in scores["up"].markers) == pytest.approx(scores["up"].score)
-    assert call.call == "up" and call.runner_up is None  # a negative score is no runner-up
+    assert call.call == "up"
 
 
 @pytest.mark.parametrize(
-    "z, reason",
-    [({"A": 0.5, "B": 0.5, "C": 0.5, "D": 0, "E": 0, "F": 0}, "weak_evidence"),
-     ({"A": 2, "B": 2, "C": 2, "D": 1.9, "E": 1.9, "F": 1.9}, "narrow_margin"),
-     ({"A": 3, "B": 3, "D": 3}, "too_few_markers"),
-     ({"A": 2, "B": 2, "C": 2, "D": 1, "E": 1, "F": 1}, "clear_lead")],
+    "z, status, reason",
+    [({"A": 2, "B": 2, "C": 2, "D": 1, "E": 1, "F": 1}, "called", "clear_lead"),
+     ({"A": 1, "B": 1, "C": 1, "D": -5, "E": -5, "F": -5}, "called", "clear_lead"),
+     ({"A": 0.5, "B": 0.5, "C": 0.5, "D": 0, "E": 0, "F": 0}, "typical", "within_cohort_range"),
+     ({"A": 0.9, "B": 0.9, "C": 0.9, "D": -0.9, "E": -0.9, "F": -0.9}, "typical",
+      "within_cohort_range"),
+     ({"A": 0.5, "B": 0.5, "C": 0.5, "D": -1, "E": -1, "F": -1}, "ambiguous", "low_scores_only"),
+     ({"A": 2, "B": 2, "C": 2, "D": 1.9, "E": 1.9, "F": 1.9}, "ambiguous", "narrow_margin"),
+     ({"A": 3, "B": 3, "D": 3}, "insufficient_markers", "too_few_markers")],
 )
-def test_lineage_indeterminate_reasons(monkeypatch, z, reason):
+def test_lineage_outcomes(monkeypatch, z, status, reason):
     _groups(monkeypatch, one=["A", "B", "C"], two=["D", "E", "F"])
     call = _call(z)
-    assert call.reason == reason
-    assert (call.call is not None) == (call.status == "called") == (reason == "clear_lead")
+    assert (call.status, call.reason) == (status, reason)
+    assert (call.call, call.call_subtypes) == ("one" if status == "called" else None, [])
     assert len(call.groups) == 2
-    if reason == "clear_lead":
-        assert (call.call, call.runner_up, call.margin) == ("one", "two", 1)
+
+
+def test_type_without_lineage_groups_is_insufficient_not_typical():
+    for result in (call_lineage(None, _expression({}), "declared", DEFAULT_CONFIG),
+                   expressed_program(None, _expression({}), DEFAULT_CONFIG)):
+        assert result.status in ("insufficient_markers", "unclear") and result.reason == "no_groups"
+
+
+def test_groups_that_cannot_be_assessed_come_with_their_coverage(monkeypatch):
+    """A typical outcome must say what it could not look at."""
+    _groups(monkeypatch, one=["A", "B", "C"], sparse=["D", "E", "F", "G"])
+    call = _call({"A": 0, "B": 0, "C": 0, "D": 3, "E": 3})
+    assert call.status == "typical"  # "sparse" scores 3 but with two markers
+    assert [g.model_dump() for g in call.not_assessable] == [
+        {"name": "sparse", "n_markers": 4, "n_measured": 2, "unmeasured_markers": ["F", "G"]}]
+
+
+def test_near_miss_is_reported_but_not_called(monkeypatch):
+    """Review round 1: a neuroendocrine-like score of 0.99 with four markers at
+    z >= 2 stays below the cutoff. It must be visible; the cutoff must not move."""
+    markers = [f"NE{i}" for i in range(10)]
+    _groups(monkeypatch, ne=[*markers[:9], "-NE9"], other=["X", "Y", "Z"])
+    z = dict(zip(markers, (3.5, 2.6, 2.2, 2.0, 1.2, 0.4, -0.5, -0.6, -0.8, -0.4), strict=True))
+    call = _call({**z, "X": 0.1, "Y": 0.1, "Z": 0.1})
+    ne, other = call.groups
+    assert ne.score == pytest.approx(0.99)
+    assert (ne.n_supporting, ne.n_strongly_supporting) == (5, 4)
+    assert (other.n_supporting, other.n_strongly_supporting) == (0, 0)
+    assert (call.status, call.call) == ("typical", None)
+    assert call.near_threshold and ne.near_threshold and other.near_threshold is False
+    assert DEFAULT_CONFIG.lineage_min_score == 1.0
+
+
+def test_supporting_markers_follow_the_expected_direction(monkeypatch):
+    _groups(monkeypatch, one=["A", "-B", "-C", "D"])
+    group = _call({"A": -2.5, "B": -2.5, "C": 2.5, "D": 1.0}).groups[0]
+    assert (group.n_supporting, group.n_strongly_supporting) == (2, 1)  # B and D; B
+
+
+def test_near_threshold_flags_both_sides_of_the_cutoff(monkeypatch):
+    _groups(monkeypatch, one=["A", "B", "C"])
+    flags = [_call(dict.fromkeys("ABC", z)).near_threshold for z in (0.85, 0.95, 1.05, 1.15)]
+    assert flags == [False, True, True, False]
+
+
+@pytest.mark.parametrize("second, credited", [(0.5, True), (0.0, False), (-0.5, False)])
+def test_runner_up_is_reported_whatever_its_score(monkeypatch, second, credited):
+    _groups(monkeypatch, one=["A", "B", "C"], two=["D", "E", "F"], three=["G", "H", "I"],
+            sparse=["J", "K", "L"])
+    call = _call({**dict.fromkeys("ABC", 2), **dict.fromkeys("DEF", second),
+                  **dict.fromkeys("GHI", -2), "J": 1.5})
+    assert (call.call, call.runner_up, call.margin) == ("one", "two", 2 - second)
+    assert call.runner_up_credited is credited
+    # Without a call there is a runner-up, but no credit.
+    call = _call({**dict.fromkeys("ABC", 0.9), **dict.fromkeys("DEF", 0.8),
+                  **dict.fromkeys("GHI", -0.5)})
+    assert (call.call, call.runner_up, call.runner_up_credited) == (None, "two", False)
+
+
+@pytest.mark.parametrize("second, credit", [(0.5, 0.5), (-0.5, 0.0)])
+def test_ranking_credit_needs_a_positive_runner_up_and_a_high_marker(
+        monkeypatch, reference, second, credit):
+    """MET belongs to the runner-up, EGFR to the call but is expected low."""
+    from src.expression_context.sample_analysis import engine
+
+    _groups(monkeypatch, one=["ASCL1", "NEUROD1", "INSM1", "-EGFR"], two=["MET", "CHGA", "SYP"])
+    real = engine._Expression._compute
+
+    def compute(self, symbol):
+        gene = real(self, symbol)
+        fixed = {**dict.fromkeys(("ASCL1", "NEUROD1", "INSM1"), 2.0), "EGFR": -2.0,
+                 **dict.fromkeys(("MET", "CHGA", "SYP"), second)}
+        return gene.model_copy(update={"z": fixed[symbol]}) if symbol in fixed else gene
+
+    monkeypatch.setattr(engine._Expression, "_compute", compute)
+    result = run(sample(), "BLCA", reference)
+    assert (result.lineage.call, result.lineage.runner_up) == ("one", "two")
+    genes = by_symbol(result)
+    assert genes["MET"].l == credit and genes["EGFR"].l == 0
+    assert ("two" in genes["MET"].lineage_groups) is (credit > 0)
+
+
+def _program(pooled, z=None):
+    """``pooled``: z against all cohorts; ``z``: against the declared cohort."""
+    def lookup(symbol):
+        if symbol not in pooled:
+            return GeneExpression(symbol=symbol, status="missing")
+        comparison = Comparison(
+            cohorts=["X", "Y"], n_samples=2, median=0, mad=1, z=pooled[symbol], z_floor_applied=False,
+            percentile=50, quantile_grid_points=21, pooled=True)
+        return GeneExpression(symbol=symbol, status="measured", x=1, tpm=1, all_cohorts=comparison,
+                              z=(z or {}).get(symbol, 0.0))
+    return lookup
+
+
+@pytest.mark.parametrize(
+    "one, two, reason",
+    [(1.0, 0.5, "clear_lead"), (0.3, -2.0, "clear_lead"), (1.0, 0.9, "narrow_margin"),
+     (-0.1, -2.0, "not_elevated"), (1.0, None, "single_group"), (None, None, "too_few_markers")],
+)
+def test_expressed_program_is_a_contrast_between_groups(monkeypatch, one, two, reason):
+    _groups(monkeypatch, one=["A", "B", "C"], two=["D", "E", "F"])
+    pooled = {**(dict.fromkeys("ABC", one) if one is not None else {}),
+              **(dict.fromkeys("DEF", two) if two is not None else {})}
+    program = expressed_program(get_cancer_type("BLCA"), _program(pooled), DEFAULT_CONFIG)
+    leads = reason == "clear_lead"
+    assert (program.reason, program.status) == (reason, "leading" if leads else "unclear")
+    assert program.program == ("one" if leads else None)
+    assert program.z_reference == "all_cohorts" and program.descriptive_only
+    assert all(g.near_threshold is None for g in program.groups)
+    assert len(program.not_assessable) == [one, two].count(None)
+
+
+def test_typical_sample_still_has_an_expressed_program(monkeypatch):
+    """"A typical bladder sample, mostly luminal program": the two parts use
+    different references and neither overrides the other."""
+    _groups(monkeypatch, luminal=["A", "B", "C"], basal=["D", "E", "F"])
+    lookup = _program({**dict.fromkeys("ABC", 2.0), **dict.fromkeys("DEF", 0.5)})
+    cancer = get_cancer_type("BLCA")
+    call = call_lineage(cancer, lookup, "declared", DEFAULT_CONFIG)
+    program = expressed_program(cancer, lookup, DEFAULT_CONFIG)
+    assert (call.status, call.call, program.program) == ("typical", None, "luminal")
+    # The reverse: a deviation pooled scores would miss keeps its call.
+    lookup = _program({**dict.fromkeys("ABC", 0.2), **dict.fromkeys("DEF", 0.1)},
+                      z=dict.fromkeys("DEF", 2.0))
+    assert call_lineage(cancer, lookup, "declared", DEFAULT_CONFIG).call == "basal"
+    assert expressed_program(cancer, lookup, DEFAULT_CONFIG).status == "unclear"
+
+
+def test_expressed_program_never_affects_the_ranking(monkeypatch, reference):
+    from src.expression_context.sample_analysis import engine
+
+    before = run(ne_like_bladder(), "BLCA", reference)
+    assert before.expressed_program.groups and before.expressed_program.top_group
+    monkeypatch.setattr(engine, "expressed_program", lambda cancer, expression, config, cautions: (
+        before.expressed_program.model_copy(update={"status": "leading", "program": "Elsewhere"})))
+    after = run(ne_like_bladder(), "BLCA", reference)
+    assert after.expressed_program.program == "Elsewhere"
+    assert (after.lineage, after.sections, after.candidates) == (
+        before.lineage, before.sections, before.candidates)
+
+
+def test_sample_placed_elsewhere_carries_a_caution(reference):
+    """Review round 1: brain samples score neuroendocrine against bladder."""
+    values = ne_like_bladder()
+    elsewhere = {**sample("KIRC"), **{g: v for g, v in values.items() if not g.startswith("ZFILL")}}
+    result = run(elsewhere, "BLCA", reference)
+    assert result.discordance.state == "discordant" and result.lineage.call == "Neuroendocrine"
+    for part in (result.lineage, result.expressed_program):
+        caution, = part.cautions
+        assert (caution.code, caution.top_other_cohort) == (
+            "program_may_be_shared_with_other_tissue", "KIRC")
+        assert "another tissue" in caution.message
+    concordant = run(values, "BLCA", reference)
+    assert concordant.lineage.cautions == concordant.expressed_program.cautions == []
+
+
+def test_caution_also_covers_votes_split_between_other_cohorts(reference):
+    from src.expression_context.sample_analysis.engine import _lineage_cautions
+
+    declared, _ = resolve_declared("BLCA", reference)
+
+    def cautions(votes):
+        placed = {"status": "ok", "vote_fractions": votes, "cohort": max(votes, key=votes.get)}
+        return _lineage_cautions(assess_discordance(declared, placed, DEFAULT_CONFIG), DEFAULT_CONFIG)
+
+    assert cautions({"LUSC": 0.5, "KIRC": 0.5})  # indeterminate, yet nothing points to BLCA
+    assert cautions({"LUSC": 0.6, "BLCA": 0.4}) and not cautions({"LUSC": 0.5, "BLCA": 0.5})
+    assert not _lineage_cautions(
+        assess_discordance(declared, {"status": "insufficient_coverage"}, DEFAULT_CONFIG),
+        DEFAULT_CONFIG)
 
 
 def test_unscorable_markers_are_reported(reference):
@@ -354,9 +531,9 @@ def test_unscorable_markers_are_reported(reference):
     assert any(g.skipped_markers for g in result.lineage.groups)
 
 
-def test_indeterminate_call_gives_no_lineage_credit(reference):
+def test_typical_sample_gives_no_lineage_credit(reference):
     result = run(sample(), "BLCA", reference)
-    assert result.lineage.status == "indeterminate"
+    assert result.lineage.status == "typical"
     assert result.sections.lineage == [] and all(c.l == 0 for c in result.candidates)
 
 
@@ -485,3 +662,96 @@ async def test_invalid_bundles_are_rejected(tmp_path, damage):
     provider = ReferenceProvider(str(tmp_path / "b"))
     assert await provider.get() is None
     assert provider.unavailable_reason == INVALID and str(tmp_path) not in INVALID
+
+
+def _set(name, array, where, value):
+    """Damage one array; the digests stay consistent."""
+    def damage(path):
+        with np.load(path / name) as data:
+            changed = data[array].copy()
+        changed[where] = value
+        _resave(path, name, **{array: changed})
+    return pytest.param(damage, id=f"{array}={value}")
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [_set("genome_stats.npz", "median", ..., np.nan),
+     _set("genome_stats.npz", "median", (3, 1), np.inf),
+     _set("genome_stats.npz", "mad", (3, 1), np.nan),
+     _set("genome_stats.npz", "mad", (3, 1), -0.5),
+     _set("genome_stats.npz", "mean", (3, 1), np.nan),
+     _set("genome_stats.npz", "sd", (3, 1), np.nan),  # a cohort with n >= 2
+     _set("genome_stats.npz", "frac_zero", (3, 1), 1.5),
+     _set("genome_stats.npz", "n", 1, -1),
+     _set("genome_stats.npz", "quantiles", (3, 1, 4), np.nan),
+     _set("genome_stats.npz", "quantiles", (3, 1, 4), 1e6),
+     _set("genome_stats.npz", "quantile_levels", 4, 0.9),
+     _set("genome_stats.npz", "quantile_levels", -1, 0.99),
+     _set("panel.npz", "quantiles", (1, 1, 50), np.nan),
+     _set("panel.npz", "quantiles", (slice(None), 1), np.nan),  # a cohort that has samples
+     _set("panel.npz", "quantiles", (1, 1, 50), 1e6),
+     _set("panel.npz", "gene_index", 0, -1),
+     _set("panel.npz", "values", (1, 1), np.inf),
+     _set("projection.npz", "pca_mean", 5, np.nan),
+     _set("projection.npz", "pca_components", (2, 5), np.inf),
+     _set("projection.npz", "pca_components", 2, 0.0),
+     _set("projection.npz", "ref_pca", (5, 2), np.nan),
+     _set("projection.npz", "ref_tsne", (5, 1), np.nan),
+     _set("projection.npz", "ref_cohort_index", 5, 99),
+     _set("projection.npz", "pca_gene_index", 5, 10**6),
+     _set("projection.npz", "ref_knn_mean_distance_sorted", 5, 1e6),
+     _set("projection.npz", "knn_k", ..., 0),
+     _set("projection.npz", "renormalize_total", ..., 0.0),
+     _set("projection.npz", "renormalize_total", ..., np.nan),
+     _set("projection.npz", "zero_tpm_threshold", ..., -1.0),
+     _set("projection.npz", "zero_tpm_threshold", ..., np.nan),
+     _set("projection.npz", "min_gene_coverage", ..., np.nan),
+     _set("projection.npz", "min_pca_gene_coverage", ..., 80.0)],
+)
+def test_unusable_numbers_are_rejected(tmp_path, damage):
+    """Review round 1: a bundle with valid digests and an all-NaN median loaded."""
+    write_bundle(tmp_path / "b")
+    damage(tmp_path / "b")
+    with pytest.raises(BundleInvalid):
+        load_bundle(tmp_path / "b")
+
+
+def test_legitimate_gaps_are_accepted(tmp_path):
+    """What the producer writes for a cohort of one sample (no sd) and for an
+    empty one (no statistics at all)."""
+    path = tmp_path / "b"
+    write_bundle(path)
+    with np.load(path / "genome_stats.npz") as data:
+        stats = {a: data[a].copy() for a in data.files}
+    with np.load(path / "panel.npz") as data:
+        fine = data["quantiles"].copy()
+    stats["n"][1:3] = (1, 0)
+    stats["sd"][:, 1:3] = np.nan
+    for array in ("median", "mad", "mean", "frac_zero", "quantiles"):
+        stats[array][:, 2] = np.nan
+    fine[:, 2] = np.nan
+    _resave(path, "genome_stats.npz", **stats)
+    _resave(path, "panel.npz", quantiles=fine)
+    loaded = load_bundle(path)
+    assert not loaded.has_cohort("LUAD")
+    result = run(sample(), "BLCA", loaded)  # the empty cohort stays out of the pool
+    assert result.candidates and result.lineage.status == "typical"
+
+
+async def test_rejected_bundle_log_does_not_quote_its_contents(tmp_path, caplog):
+    for n, damage in enumerate((
+        lambda p: write_manifest(p, units="SECRET-VALUE"),
+        lambda p: write_manifest(p, schema_version="SECRET-VALUE"),
+        lambda p: (p / "manifest.json").write_text('{"SECRET-VALUE'),
+        lambda p: (p / "manifest.json").rename(p / "SECRET-VALUE"),
+        lambda p: write_manifest(p, files={"SECRET-VALUE": {}}),
+        lambda p: _resave(p, "panel.npz", sample_ids=np.asarray(["SECRET-VALUE", 1], dtype=object)),
+    )):
+        path = tmp_path / f"SECRET-VALUE-{n}"
+        write_bundle(path)
+        damage(path)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert await ReferenceProvider(str(path)).get() is None
+        assert "rejected" in caplog.text and "SECRET-VALUE" not in caplog.text

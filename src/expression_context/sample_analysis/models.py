@@ -92,26 +92,84 @@ class LineageGroupScore(Model):
     score: Optional[float] = None
     n_markers: int
     n_measured: int
-    # False: too few measured markers to be called, whatever the score.
+    # False: too few measured markers for the score to decide anything.
     callable: bool
+    # Markers at or beyond config.marker_support_z / marker_strong_support_z in
+    # the expected direction (the strong ones are counted in both).
+    n_supporting: int
+    n_strongly_supporting: int
+    # A callable group whose score is close to the call threshold, on either
+    # side. None in the expressed program, which has no such threshold.
+    near_threshold: Optional[bool] = None
     markers: List[MarkerContribution]
     # Genomic, non-gene and gene-family markers: expression can't score them.
     skipped_markers: List[SkippedMarker]
 
 
+class GroupCoverage(Model):
+    """A group with too few measured markers to be assessed."""
+
+    name: str
+    n_markers: int
+    n_measured: int
+    unmeasured_markers: List[str]
+
+
+class LineageCaution(Model):
+    code: Literal["program_may_be_shared_with_other_tissue"]
+    # Where most reference neighbours outside the declared cancer type are.
+    top_other_cohort: str
+    message: str
+
+
 class LineageCall(Model):
-    status: Literal["called", "indeterminate"]
-    reason: Literal["clear_lead", "no_groups", "too_few_markers", "weak_evidence", "narrow_margin"]
+    """Deviation: which marker program, if any, sets the sample apart from its
+    declared cohort. Evidence from markers, not a diagnosis. The only lineage
+    result that earns ranking credit."""
+
+    # typical: every callable group scores within the cohort's usual range.
+    # ambiguous: neither that nor one clear group.
+    status: Literal["called", "typical", "ambiguous", "insufficient_markers"]
+    reason: Literal["clear_lead", "within_cohort_range", "narrow_margin", "low_scores_only",
+                    "too_few_markers", "no_groups"]
     call: Optional[str] = None
     call_subtypes: List[str] = []
-    # Best callable group (the call, when there is one) and the next one with a
-    # positive score.
+    # The two best callable groups (the first is the call, when there is one),
+    # whatever their scores.
+    top_group: Optional[str] = None
+    runner_up: Optional[str] = None
+    # Whether the runner-up's genes earn ranking credit: only next to a call,
+    # and only with a positive score.
+    runner_up_credited: bool = False
+    margin: Optional[float] = None
+    # A callable group is close to the call threshold: read the outcome with care.
+    near_threshold: bool = False
+    z_reference: Literal["declared", "all_cohorts"]
+    calibrated: Literal[False] = False
+    cautions: List[LineageCaution] = []
+    groups: List[LineageGroupScore]
+    not_assessable: List[GroupCoverage] = []
+
+
+class ExpressedProgram(Model):
+    """The marker program the sample expresses most, against all cohorts, as a
+    contrast between the declared cancer type's groups. Descriptive: it never
+    changes ``LineageCall`` or the ranking."""
+
+    status: Literal["leading", "unclear"]
+    reason: Literal["clear_lead", "narrow_margin", "not_elevated", "single_group",
+                    "too_few_markers", "no_groups"]
+    program: Optional[str] = None
+    program_subtypes: List[str] = []
     top_group: Optional[str] = None
     runner_up: Optional[str] = None
     margin: Optional[float] = None
-    z_reference: Literal["declared", "all_cohorts"]
+    z_reference: Literal["all_cohorts"] = "all_cohorts"
+    descriptive_only: Literal[True] = True
     calibrated: Literal[False] = False
+    cautions: List[LineageCaution] = []
     groups: List[LineageGroupScore]
+    not_assessable: List[GroupCoverage] = []
 
 
 class ProgramRef(Model):
@@ -171,6 +229,7 @@ class AnalysisResult(Model):
     placement: Dict[str, Any]
     discordance: Discordance
     lineage: LineageCall
+    expressed_program: ExpressedProgram
     sections: RankedSections
     candidates: List[Candidate]
     warnings: List[str]

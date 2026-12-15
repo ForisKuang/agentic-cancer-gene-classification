@@ -31,7 +31,8 @@ DEFAULT_PENALTY = 0.1
 
 
 class GradeFileError(ValueError):
-    pass
+    """The message is printed: it says where the problem is, never what the
+    file contains (grades and candidates come from patient samples)."""
 
 
 class CandidateRow(BaseModel):
@@ -78,31 +79,59 @@ class Case(BaseModel):
     items: List[RankItem]
 
 
+_FIELDS = {name for model in (GradeFile, CaseInput, CandidateRow) for name in model.model_fields}
+
+
+def _problem(exc: Exception) -> str:
+    """What is wrong, without quoting the input: field names of the format,
+    positions (from 0) and error types. Other keys, e.g. genes, show as ``*``."""
+    if not isinstance(exc, ValidationError):
+        return type(exc).__name__
+    first = exc.errors(include_url=False, include_context=False, include_input=False)[0]
+    where = ".".join(str(part) if isinstance(part, int) or part in _FIELDS else "*"
+                     for part in first["loc"])
+    if first["type"] == "value_error":  # raised by this module's own validator
+        detail = "o, e and z must be given together, or all be null"
+    else:
+        detail = first["type"]
+    return f"{detail} at {where or 'the top level'}"
+
+
+def _load_analysis(path: Path) -> List[CandidateRow]:
+    document = json.loads(path.read_bytes())
+    document = document.get("result") or document  # an API response, or the bare result
+    return [CandidateRow.model_validate(row) for row in document["candidates"]]
+
+
+_UNREADABLE = (OSError, KeyError, TypeError, AttributeError, ValueError)
+
+
 def load_cases(path: Path) -> List[Case]:
-    """Raises ``GradeFileError``. ``analysis`` paths are relative to the file."""
+    """Raises ``GradeFileError``. ``analysis`` paths are relative to the file.
+    Cases are named by position: their ids could identify a sample."""
     try:
         parsed = GradeFile.model_validate_json(path.read_bytes())
-        cases = []
-        for case in parsed.cases:
-            if (case.analysis is None) == (case.candidates is None):
-                raise GradeFileError(f"case {case.case_id}: give either analysis or candidates")
-            rows = case.candidates
-            if rows is None:
-                document = json.loads((path.parent / case.analysis).read_bytes())
-                document = document.get("result") or document  # an API response, or the bare result
-                rows = [CandidateRow.model_validate(row) for row in document["candidates"]]
-            if len({row.symbol for row in rows}) != len(rows):
-                raise GradeFileError(f"case {case.case_id}: a candidate gene is listed twice")
-            if not any(case.grades.values()):
-                raise GradeFileError(f"case {case.case_id}: no gene is graded 1 or 2")
-            cases.append(Case(case_id=case.case_id, grades=case.grades, items=[
-                RankItem(symbol=r.symbol, fixed=r.fixed_target, a=r.a, l=r.l, o=r.o, e=r.e, z=r.z)
-                for r in rows
-            ]))
-    except GradeFileError:
-        raise
-    except (OSError, KeyError, TypeError, AttributeError, ValidationError, ValueError) as exc:
-        raise GradeFileError(f"cannot read the grades: {exc}") from exc
+    except _UNREADABLE as exc:
+        raise GradeFileError(f"cannot read the grades: {_problem(exc)}") from None
+    cases = []
+    for number, case in enumerate(parsed.cases, start=1):
+        if (case.analysis is None) == (case.candidates is None):
+            raise GradeFileError(f"case number {number}: give either analysis or candidates")
+        rows = case.candidates
+        if rows is None:
+            try:
+                rows = _load_analysis(path.parent / case.analysis)
+            except _UNREADABLE as exc:
+                raise GradeFileError(
+                    f"case number {number}: cannot read its analysis: {_problem(exc)}") from None
+        if len({row.symbol for row in rows}) != len(rows):
+            raise GradeFileError(f"case number {number}: a candidate gene is listed twice")
+        if not any(case.grades.values()):
+            raise GradeFileError(f"case number {number}: no gene is graded 1 or 2")
+        cases.append(Case(case_id=case.case_id, grades=case.grades, items=[
+            RankItem(symbol=r.symbol, fixed=r.fixed_target, a=r.a, l=r.l, o=r.o, e=r.e, z=r.z)
+            for r in rows
+        ]))
     if len({case.case_id for case in cases}) != len(cases):
         raise GradeFileError("case ids must be unique")
     if len(cases) < MIN_CASES:

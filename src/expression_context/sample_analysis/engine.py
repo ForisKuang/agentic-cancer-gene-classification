@@ -26,7 +26,11 @@ from src.expression_context.adc_knowledge import (
 )
 from src.expression_context.sample_analysis import placement as placing
 from src.expression_context.sample_analysis.config import DEFAULT_CONFIG, AnalysisConfig
-from src.expression_context.sample_analysis.lineage import call_lineage, linked_genes
+from src.expression_context.sample_analysis.lineage import (
+    call_lineage,
+    expressed_program,
+    linked_genes,
+)
 from src.expression_context.sample_analysis.models import (
     AnalysisResult,
     Candidate,
@@ -34,6 +38,7 @@ from src.expression_context.sample_analysis.models import (
     Discordance,
     GeneExpression,
     LineageCall,
+    LineageCaution,
     ProgramRef,
     RankedSections,
     Versions,
@@ -47,10 +52,11 @@ from src.expression_context.sample_analysis.ranking import (
 from src.expression_context.sample_analysis.reference import Reference
 
 LIMITATIONS = [
-    "The lineage call is an uncalibrated heuristic: its thresholds were not fitted to "
-    "samples with known subtypes.",
-    "Lineage markers are scored against the declared cohort, so a subtype that makes up most of "
-    "that cohort tends to score low.",
+    "The lineage results are marker-program evidence from an uncalibrated heuristic, not a "
+    "diagnosis: the thresholds were not fitted to samples with known subtypes.",
+    "The lineage call scores markers against the declared cohort, so a subtype that makes up most "
+    "of that cohort is reported as typical. The expressed program compares with all cohorts "
+    "instead; it is descriptive and does not affect the call or the ranking.",
     "The reference has no subtype labels, so percentiles within a subtype are not available.",
     "Comparisons with several cohorts together are approximated from per-cohort quantiles, "
     "weighted by cohort size; large cohorts dominate.",
@@ -124,6 +130,23 @@ def assess_discordance(declared: DeclaredCancer, placed: Dict, config: AnalysisC
         state=state, reason=reason, declared_fraction=agree, top_other_cohort=other,
         top_other_fraction=others[other] if other else None, vote_fractions=votes,
     )
+
+
+def _lineage_cautions(discordance: Discordance, config: AnalysisConfig) -> List[LineageCaution]:
+    """Tissues share marker programs (brain expresses neuroendocrine ones), so in
+    a sample placed elsewhere a program need not mean a subtype of the declared
+    cancer. Covers every discordant sample, and one whose votes mostly go to
+    other cohorts without any single one having the majority."""
+    if (discordance.declared_fraction is None or discordance.top_other_cohort is None
+            or 1.0 - discordance.declared_fraction <= config.vote_majority):
+        return []
+    return [LineageCaution(
+        code="program_may_be_shared_with_other_tissue",
+        top_other_cohort=discordance.top_other_cohort,
+        message=("Most of the sample's nearest reference samples are not of the declared cancer "
+                 f"type (most often {discordance.top_other_cohort}). Its marker program may be shared "
+                 "with another tissue rather than support a subtype of the declared cancer."),
+    )]
 
 
 class _Expression:
@@ -218,7 +241,7 @@ def _rank(cancer: Optional[CancerType], expression: _Expression, lineage: Lineag
     if cancer is not None and lineage.call is not None:
         linked.append((lineage.call, config.lineage_called,
                        linked_genes(cancer, panel, lineage.call)))
-        if lineage.runner_up is not None:
+        if lineage.runner_up_credited:
             linked.append((lineage.runner_up, config.lineage_runner_up,
                            linked_genes(cancer, panel, lineage.runner_up)))
 
@@ -305,8 +328,9 @@ def analyze_sample(
     discordance = assess_discordance(declared, placed, config)
     if discordance.state == "discordant":
         expression.compare_with_neighbor(discordance.top_other_cohort)
+    cautions = _lineage_cautions(discordance, config)
     lineage = call_lineage(
-        cancer, expression, "declared" if declared.cohorts else "all_cohorts", config
+        cancer, expression, "declared" if declared.cohorts else "all_cohorts", config, cautions
     )
     candidates, sections = _rank(cancer, expression, lineage, config)
     knowledge = load_knowledge()
@@ -325,6 +349,7 @@ def analyze_sample(
         placement=placed,
         discordance=discordance,
         lineage=lineage,
+        expressed_program=expressed_program(cancer, expression, config, cautions),
         sections=sections,
         candidates=candidates,
         warnings=_warnings(placed, declared, discordance),

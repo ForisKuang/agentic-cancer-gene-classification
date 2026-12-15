@@ -2,7 +2,9 @@
 
 ``load_bundle`` applies the checks of the producer's ``bundle.verify``
 (bundle_id over the manifest, each file's size and SHA-256, array layouts, no
-pickles) to the very bytes it then loads, so nothing is read unverified.
+pickles) to the very bytes it then loads, so nothing is read unverified. A
+digest only proves the bytes are the published ones, so the numbers are then
+checked for use: finite, ordered and in range (``_check_stats`` and friends).
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ POOL_POINTS = 200
 
 
 class BundleInvalid(ValueError):
-    pass
+    """The message is logged: it names files and arrays, never their contents."""
 
 
 def bundle_id(manifest: Dict[str, Any]) -> str:
@@ -68,7 +70,7 @@ def _load_file(path: Path, name: str, entry: Dict[str, Any]) -> Dict[str, np.nda
     missing = set(REQUIRED[name]) - set(layout)
     if missing:
         raise BundleInvalid(f"{name} manifest layout lacks required arrays {sorted(missing)}")
-    kept = {}
+    loaded = {}
     with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
         if set(arrays.files) != set(layout):
             raise BundleInvalid(f"{name} arrays differ from the manifest layout")
@@ -76,9 +78,106 @@ def _load_file(path: Path, name: str, entry: Dict[str, Any]) -> Dict[str, np.nda
             value = arrays[array]
             if list(value.shape) != spec["shape"] or value.dtype.str != spec["dtype"]:
                 raise BundleInvalid(f"{name}:{array} shape/dtype differs from the manifest")
-            if array in _KEEP[name]:
-                kept[array] = value
-    return kept
+            loaded[array] = value
+    _CHECKS[name](loaded)
+    return {array: loaded[array] for array in _KEEP[name]}
+
+
+def _require(condition: Any, problem: str) -> None:
+    if not bool(np.all(condition)):
+        raise BundleInvalid(f"Unusable numbers: {problem}")
+
+
+def _check_shapes(arrays: Dict[str, np.ndarray], **shapes: Tuple[int, ...]) -> None:
+    for array, shape in shapes.items():
+        _require(arrays[array].shape == shape, f"{array} has an unexpected shape")
+
+
+def _check_index(index: np.ndarray, size: int, name: str) -> None:
+    _require(index.dtype.kind in "iu", f"{name} is not an integer array")
+    _require((index >= 0) & (index < size), f"{name} is out of range")
+
+
+def _check_quantiles(arrays: Dict[str, np.ndarray], filled: np.ndarray) -> None:
+    """``filled``: the cohorts that have samples. Only they have quantiles."""
+    levels = arrays["quantile_levels"]
+    _require(levels.ndim == 1 and len(levels) >= 2, "quantile_levels is too short")
+    _require(np.isfinite(levels), "quantile_levels is not finite")
+    _require(np.diff(levels) > 0, "quantile_levels is not increasing")
+    _require(levels[0] == 0 and levels[-1] == 1, "quantile_levels does not span 0 to 1")
+    shape = (len(arrays["genes"]), len(arrays["cohorts"]), len(levels))
+    _check_shapes(arrays, quantiles=shape)
+    quantiles = arrays["quantiles"][:, filled]
+    _require(np.isfinite(quantiles), "quantiles is not finite")
+    _require(np.diff(quantiles, axis=2) >= 0, "quantiles is not ordered")
+
+
+def _check_stats(arrays: Dict[str, np.ndarray]) -> None:
+    n = arrays["n"]
+    shape = (len(arrays["genes"]), len(arrays["cohorts"]))
+    _check_shapes(arrays, n=shape[1:],
+                  **{a: shape for a in ("median", "mad", "mean", "sd", "frac_zero")})
+    _require(n.dtype.kind in "iu" and np.all(n >= 0) and np.any(n > 0),
+             "n is not a count of samples")
+    # The producer leaves a cohort without samples empty (NaN), and sd for n < 2.
+    filled = n > 0
+    for array in ("median", "mad", "mean", "frac_zero"):
+        _require(np.isfinite(arrays[array][:, filled]), f"{array} is not finite")
+    _require(np.isfinite(arrays["sd"][:, n >= 2]), "sd is not finite")
+    _require(arrays["mad"][:, filled] >= 0, "mad is negative")
+    _require(arrays["sd"][:, n >= 2] >= 0, "sd is negative")
+    zeros = arrays["frac_zero"][:, filled]
+    _require((zeros >= 0) & (zeros <= 1), "frac_zero is not a fraction")
+    _check_quantiles(arrays, filled)
+
+
+def _check_panel(arrays: Dict[str, np.ndarray]) -> None:
+    labels, n_cohorts = arrays["sample_cohort_index"], len(arrays["cohorts"])
+    _check_shapes(arrays, gene_index=(len(arrays["genes"]),), sample_ids=labels.shape,
+                  values=(len(arrays["genes"]), labels.size))
+    _check_index(labels, n_cohorts, "sample_cohort_index")
+    _require(np.isfinite(arrays["values"]), "values is not finite")
+    # Its quantiles cover whole cohorts, whose sizes are in genome_stats.npz:
+    # here a cohort may only be all NaN or not at all; ``Reference`` knows which.
+    _check_quantiles(arrays, ~np.isnan(arrays["quantiles"]).all(axis=(0, 2)))
+
+
+def _check_projection(arrays: Dict[str, np.ndarray]) -> None:
+    n_genes, n_samples = len(arrays["pca_gene_index"]), len(arrays["ref_cohort_index"])
+    n_components = len(arrays["pca_components"])
+    _require(min(n_genes, n_samples, n_components) > 0, "the projection is empty")
+    _check_shapes(
+        arrays, pca_genes=(n_genes,), pca_mean=(n_genes,), pca_components=(n_components, n_genes),
+        ref_pca=(n_samples, n_components), ref_tsne=(n_samples, 2), ref_sample_ids=(n_samples,),
+        explained_variance_ratio=(n_components,),
+        **{scalar: () for scalar in ("knn_k", "zero_tpm_threshold", "renormalize_total",
+                                     "min_gene_coverage", "min_pca_gene_coverage")},
+    )
+    for array in ("pca_mean", "pca_components", "ref_pca", "ref_tsne", "explained_variance_ratio"):
+        _require(np.isfinite(arrays[array]), f"{array} is not finite")
+    _require(np.any(arrays["pca_components"] != 0, axis=1), "a pca_components row is all zero")
+    _check_index(arrays["pca_gene_index"], len(arrays["universe_genes"]), "pca_gene_index")
+    _check_index(arrays["ref_cohort_index"], len(arrays["cohorts"]), "ref_cohort_index")
+    distances = arrays["ref_knn_mean_distance_sorted"]
+    _require(distances.ndim == 1 and distances.size > 0, "ref_knn_mean_distance_sorted is empty")
+    _require(np.isfinite(distances) & (distances >= 0),
+             "ref_knn_mean_distance_sorted is not a distance")
+    _require(np.diff(distances) >= 0, "ref_knn_mean_distance_sorted is not ordered")
+    _require(arrays["knn_k"].dtype.kind in "iu" and 1 <= arrays["knn_k"] <= n_samples,
+             "knn_k is out of range")
+    total, threshold = arrays["renormalize_total"], arrays["zero_tpm_threshold"]
+    _require(np.isfinite(total) and total > 0, "renormalize_total is not positive")
+    _require(np.isfinite(threshold) and 0 <= threshold < total,
+             "zero_tpm_threshold is out of range")
+    for array in ("min_gene_coverage", "min_pca_gene_coverage"):
+        _require(0 <= arrays[array] <= 1, f"{array} is not a fraction")  # False for NaN
+
+
+_CHECKS = {
+    "genome_stats.npz": _check_stats,
+    "panel.npz": _check_panel,
+    "projection.npz": _check_projection,
+}
 
 
 def load_bundle(directory: str | Path) -> "Reference":
@@ -86,14 +185,14 @@ def load_bundle(directory: str | Path) -> "Reference":
     directory = Path(directory).expanduser()
     manifest = json.loads((directory / MANIFEST).read_text())
     if manifest.get("schema_version") != SCHEMA_VERSION:
-        raise BundleInvalid(f"Unsupported schema_version {manifest.get('schema_version')!r}")
+        raise BundleInvalid("Unsupported schema_version")
     if bundle_id(manifest) != manifest.get("bundle_id"):
         raise BundleInvalid("bundle_id does not match the manifest contents")
     if manifest.get("units") != UNITS:
-        raise BundleInvalid(f"Unsupported units {manifest.get('units')!r}")
+        raise BundleInvalid("Unsupported units")
     files = manifest.get("files") or {}
     if set(files) != set(REQUIRED):
-        raise BundleInvalid(f"Bundle files {sorted(files)} != {sorted(REQUIRED)}")
+        raise BundleInvalid(f"Bundle files differ from {sorted(REQUIRED)}")
     loaded = {name: _load_file(directory / name, name, files[name]) for name in sorted(files)}
     return Reference(
         bundle_id=manifest["bundle_id"],
@@ -140,8 +239,11 @@ class Reference:
                 raise BundleInvalid(f"{name} cohorts differ from genome_stats.npz")
         if not np.array_equal(stats["genes"], model["universe_genes"]):
             raise BundleInvalid("projection.npz genes differ from genome_stats.npz")
+        _check_index(panel["gene_index"], len(stats["genes"]), "gene_index")
         if not np.array_equal(stats["genes"][panel["gene_index"]], panel["genes"]):
             raise BundleInvalid("panel.npz gene_index does not match its genes")
+        _require(np.isfinite(panel["quantiles"][:, stats["n"] > 0]),
+                 "panel.npz quantiles is not finite")
         self.gene_index = {str(gene): i for i, gene in enumerate(stats["genes"])}
         self._cohort_index = {cohort: i for i, cohort in enumerate(self.cohorts)}
         self._n = stats["n"]
@@ -234,7 +336,8 @@ class ReferenceProvider:
                     logger.info("Sample reference bundle %s loaded", self._reference.bundle_id)
                 except Exception as exc:  # missing, malformed or tampered: never fatal
                     self.unavailable_reason = INVALID
-                    logger.error("Sample reference bundle rejected (%s: %s)",
-                                 type(exc).__name__, exc)
+                    # Other exceptions can quote the file: log their type only.
+                    logger.error("Sample reference bundle rejected (%s)",
+                                 exc if isinstance(exc, BundleInvalid) else type(exc).__name__)
                 self._done = True
             return self._reference

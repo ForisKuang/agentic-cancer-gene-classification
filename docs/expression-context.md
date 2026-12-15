@@ -435,9 +435,9 @@ All created by the module, only when enabled; dropped on removal.
   `analysis_result` (the published result's generation).
   `MySQLSampleRunStore.ensure_schema` runs at startup and is idempotent: it
   creates the table, adds `deletion_requested_at`, the paging indexes and the
-  `analysis_*` columns to a
-  table created by an earlier version, and turns legacy `status='deleting'`
-  rows into pending deletions (marker set, status reset to `uploaded`).
+  `analysis_*` columns to a table created by an earlier version, and turns
+  legacy `status='deleting'` rows into pending deletions (marker set, status
+  reset to `uploaded`).
 
 ## Settings
 
