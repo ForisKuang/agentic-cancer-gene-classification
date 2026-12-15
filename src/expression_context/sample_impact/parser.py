@@ -9,10 +9,9 @@ from pydantic import ValidationError
 from ..sample_runs.models import SAMPLE_ID_PATTERN, SampleRunRecord
 from ..sample_runs.multipart import FormPart
 from ..sample_runs.parser import ParseLimits, _records, decompress
-from .models import CNA, SV, ImpactRecord, Mutation
+from .models import CALLS, CNA, SV, ImpactRecord, Mutation
 
-LIMITS = ParseLimits(max_columns=8192)
-CALLS = {"-2": "deletion", "-1": "shallow_deletion", "1": "gain", "2": "amplification"}
+LIMITS = ParseLimits(max_columns=50000)
 PREFIX = re.compile(r"^(P-?[0-9]+|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4})(?:[-_.]|$)", re.I)
 
 
@@ -28,7 +27,19 @@ def _integer(raw):
     return int(raw)
 
 
-def _mutation(row):
+def _symbol(row, entrez, line, prefix=""):
+    symbol = row.get(prefix + "Hugo_Symbol")
+    if symbol and symbol.upper() not in ("NA", "UNKNOWN"):
+        return symbol
+    number = row.get(prefix + "Entrez_Gene_Id")
+    if number and number not in ("NA", "0"):
+        if number not in entrez:
+            raise InvalidImpact(f"line {line}: Entrez ID cannot be resolved in the active bundle.")
+        return entrez[number]
+    return None
+
+
+def _mutation(row, gene, status):
     alt, ref, depth = (_integer(row.get(k)) for k in ("t_alt_count", "t_ref_count", "t_depth"))
     vaf = row.get("VAF") or row.get("vaf")
     if vaf in ("NA", ""):
@@ -41,7 +52,9 @@ def _mutation(row):
             if total and vaf is None:
                 vaf = alt / total
     return Mutation(
-        gene=row["Hugo_Symbol"],
+        gene=gene,
+        origin=status if status in {"somatic", "germline"} else "unknown",
+        genome_build=row.get("NCBI_Build") or None,
         protein_change=row.get("HGVSp_Short") or None,
         consequence=row["Variant_Classification"],
         vaf=float(vaf) if vaf is not None else None,
@@ -51,22 +64,21 @@ def _mutation(row):
     )
 
 
-def _sv(row):
+def _sv(row, first, second):
     kind = row.get("Class", "").upper()
-    description = row.get("Event_Info") or row.get("Annotation") or kind
+
     return SV(
-        gene1=row["Site1_Hugo_Symbol"],
-        gene2=row["Site2_Hugo_Symbol"],
-        description=description,
+        gene1=first or second,
+        gene2=second if first else None,
+        description=row.get("Event_Info") or None,
         origin=row["SV_Status"].upper(),
-        fusion=description.strip().lower() == "fusion",
         sv_type=kind
         if kind in {"DELETION", "INSERTION", "INVERSION", "TRANSLOCATION", "DUPLICATION"}
         else "UNKNOWN",
     )
 
 
-def _table(kind, text, sample):
+def _table(kind, text, sample, entrez):
     rows = _records(text, "\t", LIMITS)
     line, header = next(rows, (1, []))
     if not header or "" in header or len(set(header)) != len(header):
@@ -78,6 +90,17 @@ def _table(kind, text, sample):
             raise InvalidImpact(f"CNA line {line}: no matching sample column.")
     elif selector not in header:
         raise InvalidImpact(f"{kind} line {line}: missing sample column.")
+    # Only materialize the selected column and identifiers in wide matrices.
+    indices = (
+        {
+            key: header.index(key)
+            for key in ("Hugo_Symbol", "Entrez_Gene_Id", sample)
+            if key in header
+        }
+        if matrix
+        else {}
+    )
+    excluded = 0
     findings = []
     covered = set()
     seen = set()
@@ -85,17 +108,27 @@ def _table(kind, text, sample):
     for n, (line, cells) in enumerate(rows, 1):
         if n > LIMITS.max_rows or len(cells) != len(header):
             raise InvalidImpact(f"{kind} line {line}: row limit or incorrect field count.")
-        row = dict(zip(header, cells))
+        row = {key: cells[i] for key, i in indices.items()} if matrix else dict(zip(header, cells))
         if not matrix and row[selector] != sample:
             continue
         matched = True
         try:
             if kind == "maf":
-                findings.append(_mutation(row))
+                status = row.get("Mutation_Status", "").casefold()
+                if status in {"wildtype", "loh", "none"}:
+                    excluded += 1
+                    continue
+                findings.append(_mutation(row, _symbol(row, entrez, line), status))
             elif kind == "sv":
-                findings.append(_sv(row))
+                findings.append(
+                    _sv(
+                        row,
+                        _symbol(row, entrez, line, "Site1_"),
+                        _symbol(row, entrez, line, "Site2_"),
+                    )
+                )
             else:
-                gene = row["Hugo_Symbol"].upper()
+                gene = (_symbol(row, entrez, line) or "").upper()
                 if not re.fullmatch("[A-Z][A-Z0-9.-]{0,63}", gene) or gene in seen:
                     raise ValueError
                 seen.add(gene)
@@ -104,9 +137,13 @@ def _table(kind, text, sample):
                     continue
                 covered.add(gene)
                 if value != "0":
-                    findings.append(CNA(gene=gene, change=CALLS[value], value=int(value)))
+                    if value not in ("-2", "-1.5", "-1", "1", "2"):
+                        raise ValueError
+                    findings.append(CNA(gene=gene, change=CALLS[float(value)], value=float(value)))
             if len(findings) > 10000:
                 raise ValueError
+        except InvalidImpact:
+            raise
         except (ValueError, KeyError, OverflowError):
             raise InvalidImpact(
                 f"{kind} line {line}: invalid or missing alteration fields, duplicate gene or too many findings."
@@ -114,6 +151,8 @@ def _table(kind, text, sample):
     if not matched:
         raise InvalidImpact(f"{kind}: no matching sample rows.")
     section = {"status": "assessed", "findings": findings}
+    if kind == "maf":
+        section["excluded_count"] = excluded
     if kind == "cna":
         section.update(
             covered_genes=sorted(covered), status="assessed" if covered else "not_assessed"
@@ -162,7 +201,12 @@ def _location(text, path):
 
 
 def parse(
-    parts: dict[str, FormPart], run: SampleRunRecord, actor: str, now: datetime, budget: int
+    parts: dict[str, FormPart],
+    run: SampleRunRecord,
+    actor: str,
+    now: datetime,
+    budget: int,
+    entrez: dict[str, str],
 ) -> ImpactRecord:
     def field(key):
         return parts[key].content.decode().strip() if key in parts else ""
@@ -203,7 +247,9 @@ def parse(
             ):
                 raise InvalidImpact("Expected versioned JSON for the entered sample.")
         else:
-            doc[{"maf": "mutations", "cna": "cnas", "sv": "svs"}[kind]] = _table(kind, text, sample)
+            doc[{"maf": "mutations", "cna": "cnas", "sv": "svs"}[kind]] = _table(
+                kind, text, sample, entrez
+            )
     metadata = dict(
         impact_sample_id=sample,
         run_id=run.run_id,
@@ -226,22 +272,4 @@ def parse(
             f"Invalid IMPACT fields{where}. Check pairing, tumour code and section values."
         ) from None
 
-    # A shifted column can put a sample barcode in a syntactically valid
-    # gene or protein field. Refuse it before any annotation request.
-    identifiers = {run.run_id.upper(), run.sample_id.upper(), sample.upper(), actor.upper()}
-
-    def check_identifier(value: str):
-        if value.upper() in identifiers or PREFIX.match(value):
-            raise InvalidImpact("An alteration or tumour code contains an identifier.")
-
-    check_identifier(record.oncotree_code)
-    for mutation in record.mutations.findings:
-        check_identifier(mutation.gene)
-        if mutation.protein_change:
-            check_identifier(mutation.protein_change.removeprefix("p."))
-    for call in record.cnas.findings:
-        check_identifier(call.gene)
-    for variant in record.svs.findings:
-        check_identifier(variant.gene1)
-        check_identifier(variant.gene2)
     return record

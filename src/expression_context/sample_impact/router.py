@@ -91,7 +91,13 @@ async def attach(request: Request, run: Run, user: User, service: Service) -> Im
         if sum(len(p.content) for p in parts.values() if p.filename is not None) > limit:
             raise BodyTooLarge(limit)
         record = await asyncio.to_thread(
-            parse, parts, run, actor, service.clock(), service.max_decompressed_bytes
+            parse,
+            parts,
+            run,
+            actor,
+            service.clock(),
+            service.max_decompressed_bytes,
+            (await service.gene_mapper()).entrez,
         )
     except BodyTooLarge:
         raise HTTPException(413, "IMPACT files exceed the upload limit.") from None
