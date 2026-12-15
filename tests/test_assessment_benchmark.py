@@ -629,12 +629,13 @@ def test_only_papers_new_to_the_pool_count_as_added(tmp_path, flag, route, outco
     keys = ("oncotagger_papers_added", "oncotagger_papers_already_retrieved", "oncotagger_papers_cited")
     assert assessment_arms.route_taken(annotation) == route
     assert assessment_arms.evidence_result(annotation) == {
-        "evidence_outcome": outcome, **dict(zip(keys, counts))
+        "evidence_outcome": outcome, **dict(zip(keys, counts)), "annotation_failed": False
     }
     failed = {**annotation, "error": "Literature retrieval failed: x"}
     assert assessment_arms.evidence_result(failed) == {
-        "evidence_outcome": "annotation_failed", **dict.fromkeys(keys, 0)
+        "evidence_outcome": outcome, **dict(zip(keys, counts)), "annotation_failed": True
     }
+    assert assessment_arms.route_taken(failed) == "annotation_failed"
 
 
 @pytest.fixture
@@ -880,7 +881,8 @@ async def test_planned_route_not_taken_is_reported(monkeypatch, tmp_path, routed
     assert report["arms"]["assessment-haiku"]["route_mismatches"] == ["SYNTHGENE2"]
 
 
-async def test_failed_evidence_fetch_is_reported(monkeypatch, tmp_path, routed):
+@pytest.mark.parametrize("error", [None, "Synthesis error: x"])
+async def test_failed_evidence_fetch_is_reported(monkeypatch, tmp_path, routed, error):
     export = _oncotagger_export(tmp_path)
     record = next(r for r in assessments.read_assessments(export) if r.gene.symbol == "SYNTHGENE2")
     flag = _evidence_flag(record, error="ConnectError")
@@ -889,7 +891,7 @@ async def test_failed_evidence_fetch_is_reported(monkeypatch, tmp_path, routed):
         result = await _assessed_pipeline()(fusions)
         second = {"gene": "SYNTHGENE2", "cancer_associated": True, "citations": []}
         if settings.assessment_mode_enabled:
-            second["quality_flags"] = [flag]
+            second.update(quality_flags=[flag], error=error)
         return {**result, "annotations": [*result["annotations"], second]}
 
     monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
@@ -898,6 +900,8 @@ async def test_failed_evidence_fetch_is_reported(monkeypatch, tmp_path, routed):
     )
     assert report["arms"]["assessment-haiku"]["evidence_fetch_failed"] == ["SYNTHGENE2"]
     assert report["arms"]["normal"]["evidence_fetch_failed"] == []
+    assert report["arms"]["assessment-haiku"]["evidence_annotation_failed"] == (["SYNTHGENE2"] if error else [])
+    assert report["arms"]["assessment-haiku"]["route_mismatches"] == []
 
 
 async def test_evidence_genes_without_a_paper_are_told_apart(monkeypatch, tmp_path, routed, capsys):
@@ -930,27 +934,32 @@ async def test_evidence_genes_without_a_paper_are_told_apart(monkeypatch, tmp_pa
     )
     haiku, normal = report["arms"]["assessment-haiku"], report["arms"]["normal"]
     assert [(r["gene"], r["route_taken"], r["evidence_outcome"], r["oncotagger_papers_added"])
+            + (("failed",) if r["annotation_failed"] else ())
             for r in haiku["per_gene_report"]] == [
         ("SYNTHGENE1", "verdict_reuse", None, None),
         ("SYNTHGENE2", "evidence_only", "papers_added", 2),
         ("SYNTHGENE3", "evidence_no_papers", "no_usable_papers", 0),
         ("SYNTHGENE4", "evidence_no_papers", "no_papers_listed", 0),
-        ("SYNTHGENE5", "evidence_no_papers", "annotation_failed", 0),
+        ("SYNTHGENE5", "annotation_failed", "papers_added", 1, "failed"),
     ]
     assert haiku["per_gene_report"][3]["candidate_papers"] == 0
     assert haiku["evidence_without_papers"] == {
-        "SYNTHGENE3": "no_usable_papers", "SYNTHGENE4": "no_papers_listed", "SYNTHGENE5": "annotation_failed"
+        "SYNTHGENE3": "no_usable_papers", "SYNTHGENE4": "no_papers_listed"
     }
+    assert haiku["evidence_annotation_failed"] == ["SYNTHGENE5"]
+    assert normal["evidence_annotation_failed"] == []
     assert haiku["evidence_fetch_failed"] == [] and haiku["route_mismatches"] == []
     evidence = haiku["by_route"]["evidence_only"]
     assert evidence["genes_with_oncotagger_papers"] == ["SYNTHGENE2"]
-    assert evidence["genes_without_oncotagger_papers"] == ["SYNTHGENE3", "SYNTHGENE4", "SYNTHGENE5"]
+    assert evidence["genes_without_oncotagger_papers"] == ["SYNTHGENE3", "SYNTHGENE4"]
+    assert evidence["genes_annotation_failed"] == ["SYNTHGENE5"]
     assert normal["evidence_without_papers"] == {}
     assert {row["route_taken"] for row in normal["per_gene_report"]} == {"normal_pipeline"}
     capsys.readouterr()
     assessment_arms.print_arms_report(report)
     printed = capsys.readouterr().out
     assert "that got no new OncoTagger paper (normal pipeline in effect): SYNTHGENE3 (no_usable_papers)" in printed
+    assert "evidence_only genes whose annotation failed: SYNTHGENE5" in printed
 
 
 async def test_missing_timings_print_as_unavailable(monkeypatch, tmp_path, routed, capsys):
