@@ -388,7 +388,10 @@ def pipeline(monkeypatch, classed):
     async def retrieve(gene, fusions, **_kwargs):
         return [_paper(_RETRIEVED_PMID)], 1
 
-    async def efetch(pmids, client, *, filter_retracted=True, use_cache=True, strict=False):
+    async def efetch(pmids, client, *, filter_retracted=True, use_cache=True, strict=False,
+                     fail_closed=False):
+        # Assessment-mode callers use fail_closed; `strict` is the GFO path's option.
+        assert fail_closed and not strict
         state["efetched"].append(list(pmids))
         return [_paper(p) for p in pmids]
 

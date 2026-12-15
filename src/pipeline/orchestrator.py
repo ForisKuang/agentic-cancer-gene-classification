@@ -651,7 +651,7 @@ async def _oncotagger_evidence_records(
     assessment: "GeneAssessment",
 ) -> Tuple[List[LiteratureRecord], Optional[str]]:
     """(papers, error) for an EVIDENCE-tier record: its decision-supporting PMIDs
-    fetched like assessment mode does (strict efetch; retracted / unknown / abstract-less PMIDs dropped),
+    fetched like assessment mode does (fail_closed efetch; retracted / unknown / abstract-less PMIDs dropped),
     up to ASSESSMENT_MODE_MAX_PAPERS. A fetch failure is reported, not raised:
     the gene then gets the plain normal pipeline."""
     from src.pipeline import assessment_mode
