@@ -125,6 +125,10 @@ def register_expression_context(
     if settings.samples_enabled:
         from src.expression_context.sample_runs.router import router as samples_router
 
+        from src.expression_context.sample_impact.router import router as impact_router
+
+        app.state.impact_oncokb_enabled = settings.impact_oncokb_enabled
+        app.include_router(impact_router)
         app.include_router(samples_router)
     app.add_middleware(NavLinkMiddleware, nav_tab_enabled=settings.nav_tab_enabled)
 
