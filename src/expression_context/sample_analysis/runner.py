@@ -9,7 +9,8 @@ that lost its run can write its own file but never change what is served.
 
 While an attempt runs it renews its lease, for at most ``MAX_ATTEMPT``. A lease
 that lapses means the process died or the analysis is stuck: any live process
-then marks the run failed.
+then marks the run failed, and the attempt can no longer publish even if it
+finishes before that happens.
 
 The files live in the run's directory, so deleting the run deletes them, and
 that directory is never created here: a result computed for a run deleted
@@ -46,6 +47,9 @@ HEARTBEAT_SECONDS = 30.0
 # analysis isn't stopped, and may publish if it finishes while it owns the run.
 MAX_ATTEMPT = timedelta(hours=1)
 SWEEP_INTERVAL_SECONDS = 60.0
+# How long shutdown waits for the database to take a run back. After that the run
+# stays "analyzing" until its lease lapses.
+SHUTDOWN_SECONDS = 5.0
 # Run ids held in memory. The rest of a backlog waits as ``uploaded`` rows.
 QUEUE_LIMIT = 200
 
@@ -123,6 +127,7 @@ class SampleAnalysisRunner:
         max_attempt: timedelta = MAX_ATTEMPT,
         queue_limit: int = QUEUE_LIMIT,
         sweep_interval_seconds: float = SWEEP_INTERVAL_SECONDS,
+        shutdown_seconds: float = SHUTDOWN_SECONDS,
         analyze: Callable[..., Any] = analyze_sample,
     ) -> None:
         self.runs = runs
@@ -136,6 +141,7 @@ class SampleAnalysisRunner:
         self.max_attempt = max_attempt
         self.queue_limit = queue_limit
         self.sweep_interval_seconds = sweep_interval_seconds
+        self.shutdown_seconds = shutdown_seconds
         self.analyze = analyze
         self._queue: asyncio.Queue[str] = asyncio.Queue(maxsize=queue_limit)
         self._queued: Set[str] = set()
@@ -156,7 +162,12 @@ class SampleAnalysisRunner:
     async def aclose(self) -> None:
         for task in self._tasks:
             task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._tasks:
+            # A worker hands its run back within shutdown_seconds. The rest is for a
+            # database call that doesn't end when cancelled (the pool's lock can't).
+            _, pending = await asyncio.wait(self._tasks, timeout=2 * self.shutdown_seconds)
+            if pending:
+                logger.warning("%d sample analysis task(s) did not stop at shutdown", len(pending))
         self._tasks = []
         self._threads.shutdown(wait=False, cancel_futures=True)
 
@@ -172,11 +183,13 @@ class SampleAnalysisRunner:
         """Recover from restarts: fail runs whose process died, and queue runs
         still waiting (uploaded while no reference was configured, or queued in,
         or released by, a process that stopped)."""
-        now = self.clock()
+        await self._fail_abandoned(self.clock())
+        await self._refill()
+
+    async def _fail_abandoned(self, now: datetime) -> None:
         abandoned = await self.store.fail_abandoned(now - self.claim_lease, now)
         if abandoned:
             logger.warning("%d abandoned sample analysis run(s) marked failed", abandoned)
-        await self._refill()
 
     async def _refill(self) -> None:
         if await self.reference.get() is None:
@@ -205,7 +218,7 @@ class SampleAnalysisRunner:
     async def rerun(self, run_id: str) -> bool:
         """Queue a run again; False while it is being analyzed (or gone)."""
         now = self.clock()
-        await self.store.fail_abandoned(now - self.claim_lease, now)
+        await self._fail_abandoned(now)
         if not await self.store.requeue(run_id, now):
             return False
         self._put(run_id)
@@ -243,13 +256,26 @@ class SampleAnalysisRunner:
             await asyncio.gather(heartbeat, return_exceptions=True)
 
     async def _hand_back(self, run_id: str, attempt: str) -> None:
-        """Release the run and remove this attempt's file, unless it was already
-        published. Never raises: an error here would replace the cancellation,
-        and the worker would carry on instead of stopping."""
+        """``_release``, for at most ``shutdown_seconds``. Not ``wait_for``, which
+        would wait on for a database call that doesn't end when cancelled."""
+        task = asyncio.create_task(self._release(run_id, attempt))
         try:
-            if not await self.store.release(run_id, attempt, self.clock()):
+            done, _ = await asyncio.wait({task}, timeout=self.shutdown_seconds)
+        finally:
+            task.cancel()
+        if not done:
+            logger.warning("Handing back sample run %s at shutdown timed out", run_id)
+
+    async def _release(self, run_id: str, attempt: str) -> None:
+        """Release the run and remove this attempt's file, unless it was, or may
+        yet be, published. Never raises: an error here would replace the
+        cancellation, and the worker would carry on instead of stopping."""
+        try:
+            now = self.clock()
+            if not await self.store.release(run_id, attempt, now, now - self.claim_lease):
+                await self._fail_abandoned(now)  # if it was ours, but lapsed
                 state = await self.store.state(run_id)
-                if state is not None and state.result == attempt:
+                if state is not None and (state.result == attempt or state.status == "analyzing"):
                     return
             await asyncio.to_thread(self._discard, run_id, attempt)
         except Exception as exc:  # the lease lapses, and the next result clears the file
@@ -266,8 +292,8 @@ class SampleAnalysisRunner:
                              run_id, self.max_attempt)
                 return
             try:
-                if not await self.store.renew(run_id, attempt, now):
-                    return  # deleted or taken over; publishing will fail too
+                if not await self.store.renew(run_id, attempt, now, now - self.claim_lease):
+                    return  # deleted, lapsed or taken over; publishing will fail too
             except Exception as exc:  # the lease outlasts several failed renewals
                 logger.warning("Could not renew the analysis lease of sample run %s (%s)",
                                run_id, type(exc).__name__)
@@ -278,8 +304,12 @@ class SampleAnalysisRunner:
             return
         status, document = await asyncio.get_running_loop().run_in_executor(
             self._threads, self._compute, record, reference)
-        if not await self.store.renew(run_id, attempt, self.clock()):
-            return  # deleted or taken over meanwhile: write nothing
+        now = self.clock()
+        if not await self.store.renew(run_id, attempt, now, now - self.claim_lease):
+            # Deleted, lapsed or taken over meanwhile: write nothing. A lapsed run
+            # fails now, as if a sweep had come first.
+            await self._fail_abandoned(now)
+            return
         generation: Optional[str] = attempt
         earlier: List[Path] = []
         write = self._threads.submit(
@@ -295,10 +325,13 @@ class SampleAnalysisRunner:
             logger.error("Could not store the analysis of sample run %s (%s)",
                          run_id, type(exc).__name__)
             status, generation = "failed", None
-        if await self.store.publish(run_id, attempt, status, generation, self.clock()):
+        now = self.clock()
+        if await self.store.publish(run_id, attempt, status, generation, now,
+                                    now - self.claim_lease):
             await asyncio.to_thread(_remove, earlier)
         else:
             await asyncio.to_thread(self._discard, run_id, attempt)
+            await self._fail_abandoned(now)
 
     def _discard(self, run_id: str, attempt: str) -> None:
         """Remove the file of an attempt that did not publish; only its own."""

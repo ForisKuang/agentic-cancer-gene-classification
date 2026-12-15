@@ -340,6 +340,127 @@ async def test_shutdown_while_publishing_keeps_only_a_published_file(
         assert bench.files(run_id) == ["normalized.tsv.gz", "original.tsv"]
 
 
+class Stuck:
+    """A database call that stays pending. ``stubborn``: even when cancelled, until
+    it gets its answer, like one waiting for the connection pool's lock."""
+
+    def __init__(self, stubborn=False):
+        self.entered, self.answer = asyncio.Event(), asyncio.Event()
+        self.stubborn = stubborn
+
+    async def __call__(self, *args, **kwargs):
+        self.entered.set()
+        cancelled = None
+        while not self.answer.is_set():
+            try:
+                await self.answer.wait()
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+                if not self.stubborn:
+                    raise
+        if cancelled is not None:
+            raise cancelled
+        raise ConnectionError("database away")
+
+
+async def close_in_time(bench):
+    """Shut down with the database stuck; returns the runner's tasks."""
+    tasks = list(bench.runner._tasks)
+    await asyncio.wait_for(bench.service.aclose(), WAIT_SECONDS / 4)
+    return tasks
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+@pytest.mark.parametrize("call", ["release", "state", "fail_abandoned"])
+async def test_shutdown_does_not_wait_for_a_stuck_handback(tmp_path, bundle_dir, call, stubborn):
+    """Review round 3: a handback that never ends kept shutdown pending."""
+    clock, gate, stuck = Clock(), Gate(), Stuck(stubborn)
+    bench = Bench(tmp_path, bundle_dir, clock=clock, analyze=gate, shutdown_seconds=0.1)
+    run_id = await bench.add()
+    bench.service.start()
+    await until(gate.entered.is_set)
+    original = getattr(bench.store, call)
+    if call != "release":  # reached only when the release finds the run not ours
+        async def refused(*args):
+            return False
+
+        bench.store.release = refused
+    setattr(bench.store, call, stuck)
+    closing = asyncio.create_task(close_in_time(bench))
+    try:
+        await asyncio.wait_for(stuck.entered.wait(), WAIT_SECONDS)
+        gate.release.set()  # the computation finishing doesn't matter
+        assert all(task.cancelled() for task in await closing)  # stopped, not carried on
+        assert bench.status(run_id) == "analyzing"
+    finally:
+        gate.release.set()
+        stuck.answer.set()
+    setattr(bench.store, call, original)
+    clock.now += CLAIM_LEASE + timedelta(seconds=1)
+    await bench.runner.sweep()
+    assert bench.status(run_id) == "failed"  # the lease took care of it
+    assert bench.files(run_id) == ["normalized.tsv.gz", "original.tsv"]
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+@pytest.mark.parametrize("call", [
+    "fail_abandoned", "list_waiting", "claim", "get", "renew", "publish"])
+async def test_shutdown_does_not_wait_for_any_stuck_call(tmp_path, bundle_dir, call, stubborn):
+    """Every other database call of the sweep, the worker and the heartbeat."""
+    stuck, gate = Stuck(stubborn), Gate()
+    if call != "renew":
+        gate.release.set()
+    bench = Bench(tmp_path, bundle_dir, analyze=gate, shutdown_seconds=0.1,
+                  heartbeat_seconds=0.01 if call == "renew" else 3600)
+    run_id = await bench.add()
+    setattr(bench.runs if call == "get" else bench.store, call, stuck)
+    if call == "fail_abandoned":
+        await bench.runner.enqueue(run_id)
+    bench.service.start()
+    try:
+        await asyncio.wait_for(stuck.entered.wait(), WAIT_SECONDS)
+        tasks = await close_in_time(bench)
+        assert stubborn or all(task.cancelled() for task in tasks)
+    finally:
+        gate.release.set()
+        stuck.answer.set()
+    await asyncio.wait(tasks, timeout=WAIT_SECONDS)
+    assert all(task.cancelled() for task in tasks)
+
+
+@pytest.mark.parametrize("call", ["release", "state"])
+@pytest.mark.parametrize("committed", ["before", "after"])
+async def test_shutdown_keeps_a_file_that_may_be_published(tmp_path, bundle_dir, call, committed):
+    """Cancelled while publishing, with no answer on how that ended. The update
+    may have been made, or may still be made after shutdown."""
+    bench = Bench(tmp_path, bundle_dir, shutdown_seconds=0.1)
+    run_id = await bench.add()
+    publish, sent, stuck = bench.store.publish, [], Stuck()
+
+    async def unanswered(*args):
+        if committed == "before":
+            assert await publish(*args)
+        sent.append(args)
+        await asyncio.Event().wait()
+
+    async def refused(*args):
+        return False
+
+    bench.store.publish = unanswered
+    if call == "state":
+        bench.store.release = refused
+    state = bench.store.state
+    setattr(bench.store, call, stuck)
+    bench.service.start()
+    await until(lambda: sent)
+    await close_in_time(bench)
+    assert stuck.entered.is_set()
+    if committed == "after":
+        assert await publish(*sent[0])
+    bench.store.state = state
+    assert bench.status(run_id) == "done" and (await bench.read(run_id))[0] is not None
+
+
 class Clock:
     def __init__(self):
         self.now, self.calls = datetime.now(timezone.utc), 0
@@ -458,6 +579,89 @@ async def test_finishing_after_the_heartbeat_cutoff_still_publishes(tmp_path, bu
     assert bench.status(run_id) == "done" and (await bench.read(run_id))[0] is not None
 
 
+HOUR_LEASE = MAX_ATTEMPT + CLAIM_LEASE  # last heartbeat at the hour, then one lease
+
+
+@pytest.mark.parametrize("sweep_first", [False, True])
+@pytest.mark.parametrize("finished, status", [
+    (HOUR_LEASE, "done"),  # exactly one lease old: not yet lapsed
+    (HOUR_LEASE + timedelta(microseconds=1), "failed"),
+    (timedelta(minutes=66), "failed"),
+])
+async def test_a_lapsed_lease_ends_the_attempt_with_or_without_a_sweep(
+        tmp_path, bundle_dir, finished, status, sweep_first):
+    """Review round 3: without a sweep in between, a lapsed attempt published."""
+    clock, gate = Clock(), Gate()
+    bench = Bench(tmp_path, bundle_dir, clock=clock, analyze=gate, heartbeat_seconds=0.01)
+    run_id = await bench.add()
+    start = clock.now
+    task = asyncio.create_task(bench.runner.process(run_id))
+    await until(gate.entered.is_set)
+    try:
+        for minute in range(4, 61, 4):
+            clock.now = start + timedelta(minutes=minute)
+            await until(lambda: bench.store._analyses[run_id].lease_at == clock.now)
+        clock.now = start + finished
+        if sweep_first:
+            await bench.new_runner().sweep()
+    finally:
+        gate.release.set()
+    await task
+    assert bench.status(run_id) == status
+    result, reason = await bench.read(run_id)
+    if status == "done":
+        assert result is not None
+    else:
+        assert reason[0] == "interrupted"
+        assert bench.files(run_id) == ["normalized.tsv.gz", "original.tsv"]
+
+
+@pytest.mark.parametrize("sweep_first", [False, True])
+@pytest.mark.parametrize("over, status", [(timedelta(0), "done"),
+                                          (timedelta(microseconds=1), "failed")])
+async def test_a_lease_that_lapses_during_the_write(
+        tmp_path, bundle_dir, monkeypatch, over, status, sweep_first):
+    """Renewed, then lapsed before publishing: the publishing update checks too."""
+    clock = Clock()
+    bench = Bench(tmp_path, bundle_dir, clock=clock, heartbeat_seconds=3600)
+    run_id = await bench.add()
+    paused, resume = hold_the_write(monkeypatch)
+    task = asyncio.create_task(bench.runner.process(run_id))
+    try:
+        await until(paused.is_set)
+        clock.now += CLAIM_LEASE + over
+        if sweep_first:
+            await bench.new_runner().sweep()
+    finally:
+        resume.set()
+    await task
+    assert bench.status(run_id) == status
+    if status == "failed":
+        assert (await bench.read(run_id))[1][0] == "interrupted"
+        assert bench.files(run_id) == ["normalized.tsv.gz", "original.tsv"]
+
+
+@pytest.mark.parametrize("sweep_first", [False, True])
+async def test_shutdown_fails_a_lapsed_attempt(tmp_path, bundle_dir, sweep_first):
+    clock, sent = Clock(), []
+    bench = Bench(tmp_path, bundle_dir, clock=clock, heartbeat_seconds=3600)
+    run_id = await bench.add()
+
+    async def unanswered(*args):
+        sent.append(args)
+        await asyncio.Event().wait()
+
+    bench.store.publish = unanswered
+    bench.service.start()
+    await until(lambda: sent)
+    clock.now += CLAIM_LEASE + timedelta(seconds=1)
+    if sweep_first:
+        await bench.new_runner().sweep()
+    await close_in_time(bench)
+    assert bench.status(run_id) == "failed"
+    assert bench.files(run_id) == ["normalized.tsv.gz", "original.tsv"]
+
+
 async def test_lease_survives_failed_renewals(tmp_path, bundle_dir):
     gate = Gate()
     bench = Bench(tmp_path, bundle_dir, analyze=gate, heartbeat_seconds=0.01)
@@ -488,7 +692,7 @@ async def test_abandoned_claim_is_failed_not_stranded(tmp_path, bundle_dir):
         assert await bench.store.claim(run_id, attempt, start)
     (bench.storage.root / dead / f"analysis.{'d' * 32}.json").write_text("{}")  # died publishing
     clock.now = start + CLAIM_LEASE
-    await bench.store.renew(alive, "e" * 32, clock.now)
+    await bench.store.renew(alive, "e" * 32, clock.now, start)
     await bench.runner.sweep()  # exactly one lease old: not yet lapsed
     assert (bench.status(dead), bench.status(alive)) == ("analyzing", "analyzing")
     clock.now += timedelta(seconds=1)
@@ -814,38 +1018,55 @@ async def _store_contract(runs, store):
     assert await store.claim(one, a, start) and not await store.claim(one, b, later)
     assert await store.list_waiting(10) == [two, three]
     for _ in range(2):  # also when the timestamp does not change
-        assert await store.renew(one, a, start)
-    assert not await store.renew(one, b, later)
+        assert await store.renew(one, a, start, start)
+    assert not await store.renew(one, b, later, start)
     assert not await store.requeue(one, later)
-    assert not await store.publish(one, b, "done", b, later)
-    assert not await store.release(one, b, later)
-    assert await store.publish(one, a, "done", a, later)
+    assert not await store.publish(one, b, "done", b, later, start)
+    assert not await store.release(one, b, later, start)
+    assert await store.publish(one, a, "done", a, later, start)
     assert await store.state(one) == AnalysisState("done", a)
-    assert not await store.renew(one, a, later)
-    assert not await store.publish(one, a, "failed", None, later)
+    assert not await store.renew(one, a, later, start)
+    assert not await store.publish(one, a, "failed", None, later, start)
     assert await store.requeue(one, later)
     assert await store.state(one) == AnalysisState("uploaded", a)
-    assert await store.claim(one, b, later) and await store.release(one, b, later)
+    assert await store.claim(one, b, later) and await store.release(one, b, later, start)
     assert await store.state(one) == AnalysisState("uploaded", a)
 
     assert await store.claim(two, a, start)
     assert await store.fail_abandoned(start, later) == 0  # strictly older leases only
-    assert await store.renew(two, a, later)
+    assert await store.renew(two, a, later, start)
     assert await store.fail_abandoned(later, later) == 0  # renewed
     assert await store.fail_abandoned(later + timedelta(seconds=1), later) == 1
     assert await store.state(two) == AnalysisState("failed", None)
     # Claimed anew: the late first attempt can do nothing, not even renew.
     assert await store.requeue(two, later) and await store.claim(two, b, later)
-    assert not await store.renew(two, a, later)
-    assert not await store.publish(two, a, "done", a, later)
-    assert await store.publish(two, b, "done", b, later)
+    assert not await store.renew(two, a, later, start)
+    assert not await store.publish(two, a, "done", a, later, start)
+    assert await store.publish(two, b, "done", b, later, start)
+
+    # A lease exactly at the cutoff holds; one older than it has lapsed, for the
+    # attempt itself just as for a sweep, and before any sweep.
+    assert await store.requeue(two, later) and await store.claim(two, a, start)
+    for _ in range(2):  # an unchanged timestamp doesn't hide a lapsed lease either
+        assert not await store.renew(two, a, start, later)
+    assert not await store.publish(two, a, "done", a, later, later)
+    assert not await store.release(two, a, later, later)
+    assert await store.state(two) == AnalysisState("analyzing", b)
+    assert await store.fail_abandoned(start, later) == 0
+    assert await store.renew(two, a, later, start)  # refused calls changed nothing
+    assert await store.fail_abandoned(later, later) == 0
+    assert await store.publish(two, a, "done", a, later, later)
+    assert await store.requeue(two, later) and await store.claim(two, b, start)
+    assert await store.release(two, b, later, start)
+    assert await store.claim(two, b, start) and await store.fail_abandoned(later, later) == 1
+    assert await store.state(two) == AnalysisState("failed", None)
 
     # A run pending deletion is out of reach, whatever its status.
     assert await store.claim(three, a, start)
     await runs.mark_deletion(three, later)
-    assert not await store.renew(three, a, start)
-    assert not await store.publish(three, a, "done", a, later)
-    assert not await store.release(three, a, later)
+    assert not await store.renew(three, a, start, start)
+    assert not await store.publish(three, a, "done", a, later, start)
+    assert not await store.release(three, a, later, start)
     assert await store.fail_abandoned(later, later) == 0
     assert await status(three) == "analyzing"
     await runs.mark_deletion(one, later)

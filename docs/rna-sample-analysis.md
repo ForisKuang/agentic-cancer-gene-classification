@@ -55,15 +55,17 @@ replicas sharing the table never analyze a run twice.
 - **Attempts.** Each attempt has a unique id, stored in `analysis_attempt` while it owns the run. An attempt
   that lost the run can never change its row again.
 - **Lease.** While it works, an attempt renews `analysis_lease_at` every 30 seconds, so a slow analysis keeps
-  its run. A lease not renewed for 5 minutes has lapsed: any live process then marks the run `failed`
-  (`interrupted`), and a curator can re-run it. It is not retried automatically, so an input that kills the
-  process cannot do so repeatedly. Leases compare the clocks of different hosts, which must agree to well
-  within those 5 minutes.
+  its run. A lease not renewed for more than 5 minutes has lapsed: the attempt can no longer renew or publish,
+  and any live process (or the attempt itself, when it finishes) marks the run `failed` (`interrupted`). A
+  curator can re-run it. It is not retried automatically, so an input that kills the process cannot do so
+  repeatedly. Leases compare the clocks of different hosts, which must agree to well within those 5 minutes.
 - **One-hour heartbeat cutoff.** An analysis still running after an hour gets no more heartbeats, so a stuck one
   ends as `failed` once its lease lapses. This is not a hard deadline: the analysis is not stopped, and if it
-  finishes while it still owns the run, its result is published as usual.
+  finishes before its lease lapses, its result is published as usual.
 - **Shutdown.** A process that shuts down normally returns its run to `uploaded`. It does not wait for a result
   file that is still being written; that file is removed when the write completes.
+  If the database does not answer within seconds, shutdown goes on without it: the run stays `analyzing` until
+  its lease lapses, and a result file that may have been published is kept.
 - **Generations.** An attempt writes its own file, `<EXPRESSION_SAMPLES_DIR>/<run_id>/analysis.<attempt>.json`
   (0600), which is never replaced. The update that ends the attempt also names the file in
   `analysis_result`, and readers open only that one. The attempt that wins removes the files of earlier
