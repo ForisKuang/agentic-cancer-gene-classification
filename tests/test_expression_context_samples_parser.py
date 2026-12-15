@@ -269,8 +269,8 @@ def test_headerless_first_row_counts_as_data():
 
 def test_recognized_header_with_custom_value_label():
     rows = [(s, TPM) for s in symbols()]
-    result = parse(table(rows, header=("Hugo_Symbol", "P-0095866-T05-TG1")))
-    assert result.report.has_header and result.report.value_column == "P-0095866-T05-TG1"
+    result = parse(table(rows, header=("Hugo_Symbol", "P-0000000-T01-TG1")))
+    assert result.report.has_header and result.report.value_column == "P-0000000-T01-TG1"
     assert "value_column_not_tpm" in codes(result)
 
 
@@ -753,7 +753,7 @@ def test_headerless_tpm1_first_row_is_data():
 
 def test_r_style_header_plausible():
     rows = [(s, TPM) for s in symbols()]
-    for label in ("TPM", "sample_1", "P_0095866_T05"):  # (a) a TPM label / (b) a generic label
+    for label in ("TPM", "sample_1", "P_0000000_T01"):  # (a) a TPM label / (b) a generic label
         result = parse(("%s\n" % label).encode() + table(rows))
         assert result.report.has_header is True, label
         assert result.report.value_column == label and len(result.normalized) == N
