@@ -1400,3 +1400,244 @@ def test_no_live_civic_calls_in_matcher():
     assert "rest.genenames.org" not in text
     assert "httpx" not in text
     assert "urllib" not in text
+
+
+# ---------------------------------------------------------------------------
+# PR #207 round-1 review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_disease_name_vs_synonym_collision_is_unresolved_but_same_doid_resolves():
+    """Name on one DOID colliding with synonym on another DOID must be unresolved.
+
+    Mirrors real pinned DOID collisions such as 'sebaceous carcinoma' (4840 name
+    vs 4839 synonym). A single DOID matched by both its own name and synonym
+    still resolves cleanly.
+    """
+    ont = DoidOntology(
+        terms=[
+            DoidTermRow("162", "cancer", False, ()),
+            DoidTermRow("4840", "sebaceous carcinoma", False, ("sebaceous carcinoma",)),
+            DoidTermRow("4839", "sebaceous gland neoplasm", False, ("sebaceous carcinoma",)),
+            DoidTermRow("9256", "colorectal cancer", False, ("colorectal cancer", "CRC")),
+        ],
+        edges=[("4840", "162"), ("4839", "162"), ("9256", "162")],
+    )
+
+    # Collision across two distinct active DOIDs (4840 name vs 4839 synonym) -> unresolved
+    res_collision = ont.classify("sebaceous carcinoma", "4840")
+    assert res_collision.match_class == "unresolved"
+    assert res_collision.input_doid is None
+
+    res_collision_other = ont.classify("sebaceous carcinoma", "4839")
+    assert res_collision_other.match_class == "unresolved"
+    assert res_collision_other.input_doid is None
+
+    # Same DOID hit by both its own name and its own synonym -> still resolves as exact
+    res_same = ont.classify("colorectal cancer", "9256")
+    assert res_same.match_class == "exact"
+    assert res_same.input_doid == "9256"
+
+
+def test_input_alias_does_not_override_approved_civic_partner_with_or_without_resolver(
+    matching_index: Path,
+):
+    """Input alias list must never rewrite CIViC's approved partner EML4 into OTHER."""
+    other_with_eml4_alias = ResolvedGene(
+        input_symbol="OTHER",
+        canonical_symbol="OTHER",
+        hgnc_id="HGNC:99999",
+        alias_symbols=["EML4"],
+        prev_symbols=[],
+        resolved=True,
+    )
+    query = FusionMatchQuery(
+        five_prime_partner=other_with_eml4_alias,
+        three_prime_partner="ALK",
+    )
+
+    with CivicSnapshotIndex(matching_index) as idx:
+        # With an identity gene_resolver (exact repro from review)
+        res_with_resolver = match_fusion(idx, query, gene_resolver=lambda s: s)
+        by_vid_res = {m.variant_id: m for m in res_with_resolver.matches}
+        for vid in (5, 503, 504, 505):
+            assert by_vid_res[vid].match_tier == "partner_other_fusion"
+            assert by_vid_res[vid].matched_partner_sides == (
+                PartnerSideMatch("ALK", "three_prime", "three_prime"),
+            )
+
+        # Without a gene_resolver (no-resolver case): still must NOT rewrite CIViC's EML4
+        res_no_resolver = match_fusion(idx, query)
+        by_vid_no_res = {m.variant_id: m for m in res_no_resolver.matches}
+        for vid in (5, 503, 504, 505):
+            assert by_vid_no_res[vid].match_tier == "partner_other_fusion"
+            assert by_vid_no_res[vid].matched_partner_sides == (
+                PartnerSideMatch("ALK", "three_prime", "three_prime"),
+            )
+
+
+def test_ambiguous_alias_and_homodimer_alk_alk_matching(matching_index: Path):
+    """Ambiguous aliases never produce exact tiers; ALK::ALK handles same-gene partners safely."""
+    g1 = ResolvedGene(
+        input_symbol="EML4",
+        canonical_symbol="EML4",
+        hgnc_id="HGNC:1316",
+        alias_symbols=["SHARED_ALIAS"],
+        prev_symbols=[],
+        resolved=True,
+    )
+    g2 = ResolvedGene(
+        input_symbol="OTHER",
+        canonical_symbol="OTHER",
+        hgnc_id="HGNC:99999",
+        alias_symbols=["SHARED_ALIAS"],
+        prev_symbols=[],
+        resolved=True,
+    )
+
+    with CivicSnapshotIndex(matching_index) as idx:
+        # Ambiguous alias in resolved_genes must never produce an exact tier
+        res_ambig = match_fusion(
+            idx,
+            FusionMatchQuery(five_prime_partner="SHARED_ALIAS", three_prime_partner="ALK"),
+            resolved_genes={"EML4": g1, "OTHER": g2},
+        )
+        for m in res_ambig.matches:
+            assert m.match_tier not in {"exact_fusion_exon", "exact_fusion_pair"}
+
+        # Conflicting resolver vs resolved_genes for a partner must never produce an exact tier
+        res_conflict = match_fusion(
+            idx,
+            FusionMatchQuery(five_prime_partner="CONFLICT", three_prime_partner="ALK"),
+            resolved_genes={"CONFLICT": "EML4"},
+            gene_resolver=lambda s: "OTHER" if s == "CONFLICT" else s,
+        )
+        for m in res_conflict.matches:
+            assert m.match_tier not in {"exact_fusion_exon", "exact_fusion_pair"}
+
+        # ALK::ALK: EML4::ALK is partner_other_fusion (never exact/reverse), v::ALK is partner_agnostic
+        res_alk_alk = match_fusion(
+            idx,
+            FusionMatchQuery(five_prime_partner="ALK", three_prime_partner="ALK"),
+        )
+        by_vid = {m.variant_id: m for m in res_alk_alk.matches}
+        assert by_vid[5].match_tier == "partner_other_fusion"
+        assert by_vid[5].matched_partner_sides == (
+            PartnerSideMatch("ALK", "five_prime", "three_prime"),
+            PartnerSideMatch("ALK", "three_prime", "three_prime"),
+        )
+        assert by_vid[499].match_tier == "partner_agnostic_fusion"
+        assert by_vid[499].matched_partner_sides == (
+            PartnerSideMatch("ALK", "three_prime", "three_prime"),
+        )
+        assert all(m.match_tier != "reverse_order_fusion" for m in res_alk_alk.matches)
+
+
+def test_junction_exon_eligible_requires_at_least_one_scoring_eligible_record(tmp_path: Path):
+    """exact_fusion_exon with only flagged + predisposing records is display-only (not C3-eligible)."""
+
+    def _populate(conn: sqlite3.Connection) -> None:
+        # 1. Clean only -> somatic=True, junction=True
+        _insert_mp_and_variant(
+            conn,
+            mp_id=901,
+            mp_name="EML4::ALK e6::e20 (clean)",
+            variant_id=901,
+            feature_name="EML4::ALK",
+            variant="e6::e20",
+            five_partner="EML4",
+            three_partner="ALK",
+            vicc_name="ENST00000318522.5(EML4):e.6::ENST00000389048.3(ALK):e.20",
+            five_tx="ENST00000318522.5",
+            five_exon="6",
+            three_tx="ENST00000389048.3",
+            three_exon="20",
+        )
+        _insert_eid(conn, eid=9011, mp_id=901, mp_name="EML4::ALK e6::e20 (clean)")
+
+        # 2. Clean + flagged + predisposing -> somatic=True, junction=True
+        _insert_mp_and_variant(
+            conn,
+            mp_id=902,
+            mp_name="EML4::ALK e6::e20 (mixed)",
+            variant_id=902,
+            feature_name="EML4::ALK",
+            variant="e6::e20",
+            five_partner="EML4",
+            three_partner="ALK",
+            vicc_name="ENST00000318522.5(EML4):e.6::ENST00000389048.3(ALK):e.20",
+            five_tx="ENST00000318522.5",
+            five_exon="6",
+            three_tx="ENST00000389048.3",
+            three_exon="20",
+            eid_count=3,
+        )
+        _insert_eid(conn, eid=9021, mp_id=902, mp_name="EML4::ALK e6::e20 (mixed)")
+        _insert_eid(conn, eid=9022, mp_id=902, mp_name="EML4::ALK e6::e20 (mixed)", is_flagged=True)
+        _insert_eid(
+            conn,
+            eid=9023,
+            mp_id=902,
+            mp_name="EML4::ALK e6::e20 (mixed)",
+            evidence_type="Predisposing",
+        )
+
+        # 3. Flagged + predisposing only -> structural tier preserved, somatic=False, junction=False
+        _insert_mp_and_variant(
+            conn,
+            mp_id=903,
+            mp_name="EML4::ALK e6::e20 (ineligible only)",
+            variant_id=903,
+            feature_name="EML4::ALK",
+            variant="e6::e20",
+            five_partner="EML4",
+            three_partner="ALK",
+            vicc_name="ENST00000318522.5(EML4):e.6::ENST00000389048.3(ALK):e.20",
+            five_tx="ENST00000318522.5",
+            five_exon="6",
+            three_tx="ENST00000389048.3",
+            three_exon="20",
+            eid_count=2,
+        )
+        _insert_eid(
+            conn,
+            eid=9031,
+            mp_id=903,
+            mp_name="EML4::ALK e6::e20 (ineligible only)",
+            is_flagged=True,
+        )
+        _insert_eid(
+            conn,
+            eid=9032,
+            mp_id=903,
+            mp_name="EML4::ALK e6::e20 (ineligible only)",
+            evidence_type="Predisposing",
+        )
+
+    db = _make_synthetic_db(tmp_path / "junction_elig.sqlite", _populate)
+    query = FusionMatchQuery(
+        five_prime_partner="EML4",
+        three_prime_partner="ALK",
+        five_prime_exon=6,
+        three_prime_exon=20,
+        five_prime_transcript="ENST00000318522.5",
+        three_prime_transcript="ENST00000389048.3",
+        five_prime_exon_offset=0,
+        three_prime_exon_offset=0,
+    )
+    with CivicSnapshotIndex(db) as idx:
+        res = match_fusion(idx, query)
+    by_mp = {m.molecular_profile_id: m for m in res.matches}
+
+    assert by_mp[901].match_tier == "exact_fusion_exon"
+    assert by_mp[901].somatic_scoring_eligible is True
+    assert by_mp[901].junction_exon_eligible is True
+
+    assert by_mp[902].match_tier == "exact_fusion_exon"
+    assert by_mp[902].somatic_scoring_eligible is True
+    assert by_mp[902].junction_exon_eligible is True
+
+    assert by_mp[903].match_tier == "exact_fusion_exon"
+    assert by_mp[903].somatic_scoring_eligible is False
+    assert by_mp[903].junction_exon_eligible is False
+    assert "no_scoring_eligible_records" in by_mp[903].ineligibility_reasons

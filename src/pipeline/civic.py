@@ -279,7 +279,15 @@ class MatchedCivicAssertion:
 
 @dataclass(frozen=True)
 class CivicFusionMatch:
-    """One retained CIViC simple fusion Molecular Profile match."""
+    """One retained CIViC simple fusion Molecular Profile match.
+
+    Note on ``exact_fusion_exon``: qualifying for ``exact_fusion_exon`` requires
+    compatible exons, transcript families, and exon offsets on both sides
+    (missing values evaluate as ``"unknown"``, never ``"compatible"``). Current
+    ACGC inputs carry no exon offsets, so ``exact_fusion_exon`` is not reached
+    by ordinary ACGC inputs today; this matcher intentionally does not loosen
+    the rule or assume offset 0 (any policy change belongs to a later PR).
+    """
 
     molecular_profile_id: int
     molecular_profile_name: str
@@ -356,56 +364,92 @@ def _is_intergenic_symbol(symbol: str) -> bool:
     return not cleaned or cleaned in _INTERGENIC_PLACEHOLDERS or bool(_DASH_RUN_RE.fullmatch(cleaned))
 
 
-def _build_alias_map(
-    partners: Iterable[Union[str, ResolvedGene]],
+def _build_resolved_gene_maps(
     resolved_genes: Optional[Mapping[str, Union[str, ResolvedGene]]] = None,
-) -> dict[str, str]:
-    """Build an unambiguous uppercase alias/prev_symbol -> canonical_symbol map."""
-    candidates: dict[str, set[str]] = {}
+) -> tuple[dict[str, str], dict[str, str], frozenset[str]]:
+    """Build explicit direct-symbol, unambiguous-alias, and ambiguous-symbol maps.
 
-    def _register(rg: ResolvedGene) -> None:
-        if not rg.resolved or not rg.canonical_symbol:
-            return
-        canonical = rg.canonical_symbol.strip().upper()
-        if _is_intergenic_symbol(canonical):
-            return
-        for raw in (rg.canonical_symbol, rg.input_symbol, *rg.alias_symbols, *rg.prev_symbols):
-            token = (raw or "").strip().upper()
-            if token and not _is_intergenic_symbol(token):
-                candidates.setdefault(token, set()).add(canonical)
+    Only entries explicitly supplied in ``resolved_genes`` populate these maps;
+    an input ``ResolvedGene``'s ``alias_symbols`` list is never used to rewrite
+    an independently approved CIViC partner symbol.
+    """
+    direct_candidates: dict[str, set[str]] = {}
+    alias_candidates: dict[str, set[str]] = {}
 
-    for partner in partners:
-        if isinstance(partner, ResolvedGene):
-            _register(partner)
+    def _register_direct(token_raw: str, canonical_raw: str) -> None:
+        token = token_raw.strip().upper()
+        canonical = canonical_raw.strip().upper()
+        if token and not _is_intergenic_symbol(canonical):
+            direct_candidates.setdefault(token, set()).add(canonical)
+
+    def _register_alias(token_raw: str, canonical_raw: str) -> None:
+        token = token_raw.strip().upper()
+        canonical = canonical_raw.strip().upper()
+        if token and not _is_intergenic_symbol(canonical):
+            alias_candidates.setdefault(token, set()).add(canonical)
 
     if resolved_genes:
         for key, value in resolved_genes.items():
             if isinstance(value, ResolvedGene):
-                _register(value)
-                if value.resolved and value.canonical_symbol:
-                    token = key.strip().upper()
-                    canonical = value.canonical_symbol.strip().upper()
-                    if token and not _is_intergenic_symbol(canonical):
-                        candidates.setdefault(token, set()).add(canonical)
+                if not value.resolved or not value.canonical_symbol:
+                    continue
+                canonical = value.canonical_symbol.strip().upper()
+                if _is_intergenic_symbol(canonical):
+                    continue
+                _register_direct(key, canonical)
+                _register_direct(canonical, canonical)
+                if value.input_symbol:
+                    _register_direct(value.input_symbol, canonical)
+                for raw in (*value.alias_symbols, *value.prev_symbols):
+                    if raw:
+                        _register_alias(raw, canonical)
             elif isinstance(value, str):
-                token = key.strip().upper()
-                canonical = value.strip().upper()
-                if token and not _is_intergenic_symbol(canonical):
-                    candidates.setdefault(token, set()).add(canonical)
+                _register_direct(key, value)
 
-    return {
-        alias: next(iter(canon_set))
-        for alias, canon_set in candidates.items()
-        if len(canon_set) == 1
+    ambiguous: set[str] = {
+        sym for sym, cands in direct_candidates.items() if len(cands) > 1
+    } | {
+        sym for sym, cands in alias_candidates.items() if len(cands) > 1
     }
+    direct_map = {
+        sym: next(iter(cands))
+        for sym, cands in direct_candidates.items()
+        if len(cands) == 1
+    }
+    alias_map = {
+        sym: next(iter(cands))
+        for sym, cands in alias_candidates.items()
+        if len(cands) == 1 and sym not in direct_map and sym not in ambiguous
+    }
+    return direct_map, alias_map, frozenset(ambiguous)
 
 
-def _canonicalize_symbol(
+def _resolve_via_callback(
+    symbol: str,
+    gene_resolver: Optional[Callable[[str], Optional[Union[str, ResolvedGene]]]],
+) -> Optional[str]:
+    if gene_resolver is None:
+        return None
+    resolved = gene_resolver(symbol)
+    if isinstance(resolved, ResolvedGene):
+        if resolved.resolved and resolved.canonical_symbol:
+            sym = resolved.canonical_symbol.strip().upper()
+            return None if _is_intergenic_symbol(sym) else sym
+        return None
+    if isinstance(resolved, str):
+        sym = resolved.strip().upper()
+        return None if _is_intergenic_symbol(sym) else sym
+    return None
+
+
+def _canonicalize_query_partner(
     partner: Optional[Union[str, ResolvedGene]],
+    direct_map: Mapping[str, str],
     alias_map: Mapping[str, str],
+    ambiguous_symbols: frozenset[str],
     gene_resolver: Optional[Callable[[str], Optional[Union[str, ResolvedGene]]]] = None,
 ) -> Optional[str]:
-    """Canonicalize a partner symbol via ResolvedGene / alias_map / offline resolver."""
+    """Canonicalize a query partner; returns None if intergenic, ambiguous, or conflicting."""
     if partner is None:
         return None
 
@@ -413,29 +457,61 @@ def _canonicalize_symbol(
         if partner.resolved and partner.canonical_symbol:
             sym = partner.canonical_symbol.strip().upper()
             return None if _is_intergenic_symbol(sym) else sym
-        fallback = partner.input_symbol.strip().upper()
-        if _is_intergenic_symbol(fallback):
-            return None
-        return alias_map.get(fallback, fallback)
+        raw = partner.input_symbol.strip().upper()
+    else:
+        raw = str(partner).strip().upper()
 
+    if _is_intergenic_symbol(raw):
+        return None
+
+    resolver_sym = _resolve_via_callback(raw, gene_resolver)
+    if raw in direct_map:
+        mapped_sym: Optional[str] = direct_map[raw]
+    elif raw in ambiguous_symbols:
+        return None if resolver_sym is None else resolver_sym
+    else:
+        mapped_sym = alias_map.get(raw)
+
+    if resolver_sym is not None and mapped_sym is not None and resolver_sym != mapped_sym:
+        # Conflicting identities between resolver and resolved_genes -> unresolved.
+        return None
+
+    if resolver_sym is not None:
+        return resolver_sym
+    if mapped_sym is not None:
+        return mapped_sym
+    return raw
+
+
+def _canonicalize_civic_partner(
+    partner: Optional[str],
+    direct_map: Mapping[str, str],
+    ambiguous_symbols: frozenset[str],
+    gene_resolver: Optional[Callable[[str], Optional[Union[str, ResolvedGene]]]] = None,
+) -> Optional[str]:
+    """Canonicalize a CIViC partner symbol without letting input aliases override it.
+
+    An available ``gene_resolver`` takes precedence; explicit ``resolved_genes``
+    direct keys are checked next (with conflicts treated as unresolved). Query-
+    derived alias lists are never applied to CIViC partner symbols.
+    """
+    if partner is None:
+        return None
     raw = str(partner).strip().upper()
     if _is_intergenic_symbol(raw):
         return None
 
-    if raw in alias_map:
-        return alias_map[raw]
+    resolver_sym = _resolve_via_callback(raw, gene_resolver)
+    direct_sym = direct_map.get(raw)
 
-    if gene_resolver is not None:
-        resolved = gene_resolver(raw)
-        if isinstance(resolved, ResolvedGene):
-            if resolved.resolved and resolved.canonical_symbol:
-                sym = resolved.canonical_symbol.strip().upper()
-                return None if _is_intergenic_symbol(sym) else sym
-        elif isinstance(resolved, str):
-            sym = resolved.strip().upper()
-            if not _is_intergenic_symbol(sym):
-                return sym
-
+    if resolver_sym is not None and direct_sym is not None and resolver_sym != direct_sym:
+        return None
+    if resolver_sym is not None:
+        return resolver_sym
+    if direct_sym is not None:
+        return direct_sym
+    if raw in ambiguous_symbols:
+        return None
     return raw
 
 
@@ -729,19 +805,16 @@ class DoidOntology:
     def _lookup_text_unique(
         self, normalized_text: str
     ) -> tuple[Optional[str], Optional[Literal["name", "synonym"]], tuple[str, ...]]:
-        name_hits = self._by_name.get(normalized_text)
-        if name_hits:
-            if len(name_hits) == 1:
-                return name_hits[0], "name", ()
-            return None, None, tuple(sorted(name_hits))
-
-        syn_hits = self._by_synonym.get(normalized_text)
-        if syn_hits:
-            if len(syn_hits) == 1:
-                return syn_hits[0], "synonym", ()
-            return None, None, tuple(sorted(syn_hits))
-
-        return None, None, ()
+        name_hits = set(self._by_name.get(normalized_text) or ())
+        syn_hits = set(self._by_synonym.get(normalized_text) or ())
+        all_hits = sorted(name_hits | syn_hits)
+        if not all_hits:
+            return None, None, ()
+        if len(all_hits) > 1:
+            return None, None, tuple(all_hits)
+        matched_doid = all_hits[0]
+        kind: Literal["name", "synonym"] = "name" if matched_doid in name_hits else "synonym"
+        return matched_doid, kind, ()
 
     def resolve_tumor_type(self, tumor_type: Optional[str]) -> DoidResolution:
         """Resolve an input tumor type (explicit DOID or text) against pinned DOID.
@@ -1004,7 +1077,8 @@ def _classify_fusion_variant(
     input_three_tx: Optional[str],
     input_five_offset: Optional[int],
     input_three_offset: Optional[int],
-    alias_map: Mapping[str, str],
+    direct_map: Mapping[str, str],
+    ambiguous_symbols: frozenset[str],
     gene_resolver: Optional[Callable[[str], Optional[Union[str, ResolvedGene]]]] = None,
 ) -> Optional[
     tuple[
@@ -1045,12 +1119,16 @@ def _classify_fusion_variant(
     three_status = (variant.three_prime_partner_status or "").strip().upper()
 
     civic_five = (
-        _canonicalize_symbol(variant.five_prime_partner, alias_map, gene_resolver)
+        _canonicalize_civic_partner(
+            variant.five_prime_partner, direct_map, ambiguous_symbols, gene_resolver
+        )
         if five_status == "KNOWN"
         else None
     )
     civic_three = (
-        _canonicalize_symbol(variant.three_prime_partner, alias_map, gene_resolver)
+        _canonicalize_civic_partner(
+            variant.three_prime_partner, direct_map, ambiguous_symbols, gene_resolver
+        )
         if three_status == "KNOWN"
         else None
     )
@@ -1356,13 +1434,29 @@ class CivicMatcher:
         resolved_genes: Optional[Mapping[str, Union[str, ResolvedGene]]] = None,
         gene_resolver: Optional[Callable[[str], Optional[Union[str, ResolvedGene]]]] = None,
     ) -> FusionMatchResult:
-        """Match an ordered fusion query against all eligible simple fusion profiles."""
-        alias_map = _build_alias_map(
-            (query.five_prime_partner, query.three_prime_partner),
+        """Match an ordered fusion query against all eligible simple fusion profiles.
+
+        Note on ``exact_fusion_exon``: current ACGC inputs carry no exon offsets,
+        so ``exact_fusion_exon`` is not reached by ordinary ACGC inputs today;
+        missing offsets remain ``"unknown"`` (never assumed to be 0).
+        """
+        direct_map, alias_map, ambiguous_symbols = _build_resolved_gene_maps(
             resolved_genes=resolved_genes,
         )
-        query_five = _canonicalize_symbol(query.five_prime_partner, alias_map, gene_resolver)
-        query_three = _canonicalize_symbol(query.three_prime_partner, alias_map, gene_resolver)
+        query_five = _canonicalize_query_partner(
+            query.five_prime_partner,
+            direct_map,
+            alias_map,
+            ambiguous_symbols,
+            gene_resolver,
+        )
+        query_three = _canonicalize_query_partner(
+            query.three_prime_partner,
+            direct_map,
+            alias_map,
+            ambiguous_symbols,
+            gene_resolver,
+        )
 
         if query_five is None and query_three is None:
             return FusionMatchResult(
@@ -1402,7 +1496,8 @@ class CivicMatcher:
                 input_three_tx=input_three_tx,
                 input_five_offset=input_five_offset,
                 input_three_offset=input_three_offset,
-                alias_map=alias_map,
+                direct_map=direct_map,
+                ambiguous_symbols=ambiguous_symbols,
                 gene_resolver=gene_resolver,
             )
             if classified is None:
@@ -1508,7 +1603,9 @@ class CivicMatcher:
                 profile_reasons.append("no_scoring_eligible_records")
 
             junction_exon_eligible = (
-                match_tier == "exact_fusion_exon" and not profile_flagged
+                match_tier == "exact_fusion_exon"
+                and not profile_flagged
+                and has_eligible_record
             )
 
             retained.append(
