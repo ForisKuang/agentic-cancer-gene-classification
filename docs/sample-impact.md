@@ -14,7 +14,7 @@ Pairing must be `same_specimen_confirmed` or
 TCGA patient prefixes reject a pair. Matching names never confirm one.
 The server records the authenticated curator's email and UTC time on every
 save. The sample routes' role, ownership, same-origin and cache rules apply.
-Absent attachments and inaccessible runs answer 404. Never put IDs in URLs
+Absent attachments and inaccessible runs answer 404. A corrupt stored record returns a generic 503. Never put IDs in URLs
 or feedback. Raw uploads and filenames are discarded.
 
 ### JSON schema version 1
@@ -46,19 +46,26 @@ Unknown fields are rejected. Every section has `status` of `assessed` or
 empty list is negative. Missing metrics are never zero.
 
 - `mutations.findings` entries contain `gene`, `consequence`, optional
-  `protein_change`, `vaf` (0–1), `chromosome`, `start` and `end` (positive integers).
+  `protein_change`, `vaf` (0–1), `chromosome`, `genome_build`, `start` and `end`
+  (positive integers). Origin is somatic, germline or unknown. The count of
+  excluded Wildtype, LOH and None MAF rows is `mutations.excluded_count`.
+  Chromosomes 23 and 24 normalize to X and Y. NCBI_Build supplies genome_build.
+  Empty and NA protein changes are missing.
 - `cnas.findings` entries contain `gene`, `change` and optional numeric `value`.
   Discrete 2, 1, −1 and −2 map to `amplification`, `gain`, `shallow_deletion`
-  and `deletion`. Zero establishes coverage only. For ERBB2, EGFR and MET,
+  and `deletion`. A discrete −1.5 also means deletion and retains its value.
+  Contradictory values are rejected. Zero establishes coverage only. For ERBB2, EGFR and MET,
   the derived state is `amplified` on amplification, `not_amplified` for
   another call or explicit coverage in an assessed section, otherwise
   `not_assessed`. No coverage is inferred from panel name or missing rows.
-- `svs.findings` entries contain `gene1`, `gene2`, `description`, optional
-  `origin` (SOMATIC by default or GERMLINE), `fusion` (boolean, default false)
+- `svs.findings` entries contain `gene1`, optional `gene2`, `description`,
+  `origin` (SOMATIC by default or GERMLINE), derived `fusion` (two distinct genes)
   and `sv_type` (DELETION, DUPLICATION, INSERTION, INVERSION, TRANSLOCATION
-  or UNKNOWN).
+  or UNKNOWN). The derived frame is in_frame, out_of_frame, antisense or
+  unknown. Out-of-frame and antisense findings carry the same caution on
+  their annotation. Display that caution with any level.
 - `msi` and `coverage_qc` have text values, `tmb` nonnegative mutations/Mb,
-  and `tumour_purity` a fraction from 0 to 1. Each uses `status` and `value`.
+  and `tumour_purity` a fraction from 0 to 1. Each uses `status` and `value`. An assessed metric requires a value.
 
 ### Table conversion and lifecycle
 
@@ -69,17 +76,27 @@ Start_Position and End_Position. VAF comes from VAF/vaf or t_alt_count
 divided by t_depth or the sum of t_alt_count and t_ref_count. Discrete CNA
 uses Hugo_Symbol and a sample column, or Hugo_Symbol, Sample_Id and Value
 for DISCRETE_LONG. NA leaves coverage unknown. SV uses Sample_Id, SV_Status,
-Site1_Hugo_Symbol, Site2_Hugo_Symbol and Event_Info (fallback Annotation or
-Class). Only exact sample matches are imported. Each file must match, so use
-JSON for a negative with no rows. Entrez-only files and single-ended SVs
-need conversion to the two-gene or symbol-based schema before upload.
+one or both of Site1_Hugo_Symbol and Site2_Hugo_Symbol, and optional
+Event_Info. Identifier patterns in descriptions are redacted. Annotation
+is never used as a description. Only exact sample matches are imported. Each file must match, so use
+JSON for a negative with no rows. Entrez_Gene_Id (including site-prefixed IDs) resolves
+offline with the active RNA bundle when a symbol is absent. Unresolved IDs
+are rejected with the line number.
 
 The sample wire and expanded limits each apply across files, including gzip.
-Tables use the sample reader's record, field and row budgets with up to 8192
+Tables use the sample reader's record, field and row budgets with up to 50,000
 columns for wide matrices and 10,000 findings per section. Only the normalized
 record is written, mode 0600, by atomic rename inside the existing private
 run directory as `impact.json`. There is no extra database row. Run deletion
 and retention remove it with the directory before dropping the run row.
+
+Each PUT captures the current revision before parsing. The server saves the
+validated attachment before calling OncoKB and writes annotations back only
+if its revision still matches. Replacements and removals advance a private
+random token in `.impact-revision`. A stale PUT returns 409. Refresh before
+retrying. Interrupted annotations can remain pending until the next upload.
+Shared storage must support POSIX directory flock across replicas and atomic
+rename. Run deletion acquires the same lock during directory removal.
 
 ### Optional OncoKB
 
@@ -90,10 +107,15 @@ receives POST requests under `/api/v1/annotate/` for
 Only the structured alteration and tumour type are submitted. See the
 [endpoint definitions](https://github.com/oncokb/oncokb/blob/master/web/src/main/java/org/mskcc/cbio/oncokb/api/pub/v1/AnnotationsApiController.java)
 and [official request models](https://github.com/oncokb/oncokb/tree/master/core/src/main/java/org/mskcc/cbio/oncokb/apiModels/annotation).
-At most four workers per upload, five-second HTTP timeouts, one retry on
+Outbound symbols must be on the shipped HGNC list, tumour types in the
+[pinned OncoTree release](https://oncotree.mskcc.org/api/tumorTypes?version=oncotree_2026_11_20)
+and protein changes in the supported single-letter grammar. Unrecognized
+values stay private with a skip reason. Single-gene SVs repeat the same
+partner in the request with functionalFusion false. At most 100 queries per
+batch, four workers per upload, five-second HTTP timeouts, one retry on
 transport errors, 429 or server errors, and a 30-second overall deadline.
 Each finding has an `oncokb` object with `status`, nullable `data_version`,
 `oncogenic`, `highest_sensitive_level` and `highest_resistance_level`.
-An `annotated` record may have no level. Disabled, tokenless, germline SV
+An `annotated` record may have no level. Disabled, tokenless, germline
 and missing-protein queries remain `not_annotated`. Errors leave `failed`
 findings in the saved record. Replacing the upload runs annotation again.

@@ -1490,6 +1490,41 @@
       form.setAttribute("action", url);
       form.setAttribute("enctype", "multipart/form-data");
       const state = form.appendChild(node("strong", "Loading…"));
+      const summary = form.appendChild(node("div"));
+      function showRecord(d) {
+        summary.replaceChildren();
+        const line = text => summary.appendChild(node("div", text));
+        line(`Confirmed by ${d.confirmed_by} · ${d.confirmed_at}`);
+        const sections = [];
+        const cautions = [];
+        let failed = 0;
+        let pending = 0;
+        let skipped = 0;
+        for (const [key, label] of [["mutations", "Mutations"], ["cnas", "CNAs"], ["svs", "SVs"],
+          ["msi", "MSI"], ["tmb", "TMB"], ["tumour_purity", "Tumour purity"], ["coverage_qc", "Coverage QC"]]) {
+          const section = d[key];
+          const assessed = section?.status === "assessed";
+          sections.push(label + (assessed ? ": assessed" : ": not assessed"));
+          for (const item of section?.findings || []) {
+            const ann = item.oncokb;
+            if (ann?.status === "failed") failed++;
+            if (ann?.status === "not_annotated") {
+              if (ann.reason === "pending") pending++;
+              else skipped++;
+            }
+            if (ann?.caution) {
+              const partners = [item.gene1, item.gene2].filter(Boolean).join("–");
+              cautions.push(partners + ": " + ann.caution.replaceAll("_", " "));
+            }
+          }
+        }
+        line(sections.join(" · "));
+        if (d.mutations?.excluded_count) line(`Mutation rows: ${d.mutations.excluded_count} excluded`);
+        line(["ERBB2", "EGFR", "MET"].map(gene =>
+          gene + ": " + (d.amplification?.[gene] || "not_assessed").replaceAll("_", " ")).join(" · "));
+        line(`OncoKB: ${failed} failed · ${skipped} not annotated · ${pending} pending`);
+        for (const caution of new Set(cautions)) line("Caution — " + caution);
+      }
       const error = form.appendChild(node("div"));
       error.setAttribute("role", "alert");
       const fields = form.appendChild(node("div", null, "ec-samples-grid"));
@@ -1531,9 +1566,11 @@
           state.textContent = [d.impact_sample_id, d.oncotree_code, d.assay, d.panel_version,
             d.pairing === "same_specimen_confirmed" ? "Same specimen confirmed" :
               "Same patient, specimen pairing unconfirmed"].filter(Boolean).join(" · ");
+          showRecord(d);
           if (method === "PUT") form.reset();
         } else if (result.status === 204 || (method === "GET" && result.status === 404)) {
           attached = false;
+          summary.replaceChildren();
           state.textContent = "No DNA record attached";
         } else {
           if (method === "GET") state.textContent = "DNA status unavailable";
