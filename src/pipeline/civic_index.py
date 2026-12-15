@@ -278,6 +278,36 @@ class CivicSnapshotIndex:
         ).fetchall()
         return [str(r["parent_doid"]) for r in rows]
 
+    def get_doid_children(self, doid: str) -> list[str]:
+        key = doid.strip()
+        if key.upper().startswith("DOID:"):
+            key = key[5:].strip()
+        rows = self._conn.execute(
+            "SELECT child_doid FROM doid_edges WHERE parent_doid = ? ORDER BY child_doid",
+            (key,),
+        ).fetchall()
+        return [str(r["child_doid"]) for r in rows]
+
+    def get_all_doid_terms(self) -> list[DoidTermRow]:
+        rows = self._conn.execute(
+            "SELECT doid, name, deprecated, synonyms_json FROM doid_terms ORDER BY doid"
+        ).fetchall()
+        return [
+            DoidTermRow(
+                doid=str(r["doid"]),
+                name=str(r["name"]),
+                deprecated=bool(r["deprecated"]),
+                synonyms=tuple(json.loads(r["synonyms_json"])),
+            )
+            for r in rows
+        ]
+
+    def get_all_doid_edges(self) -> list[tuple[str, str]]:
+        rows = self._conn.execute(
+            "SELECT child_doid, parent_doid FROM doid_edges ORDER BY child_doid, parent_doid"
+        ).fetchall()
+        return [(str(r["child_doid"]), str(r["parent_doid"])) for r in rows]
+
 
 def _row_to_mp(row: sqlite3.Row) -> CivicMolecularProfileRow:
     return CivicMolecularProfileRow(
