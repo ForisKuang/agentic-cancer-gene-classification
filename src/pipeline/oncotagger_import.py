@@ -140,10 +140,13 @@ SCORE_HEADER_VARIANTS: Tuple[Dict[str, str], ...] = (
         "central_score": "central_score_v10",
     },
 )
-# A score column whatever its suffix or case ("central_score_v11", "central_v11"); one
-# outside the family in use is another scoring version, never an unrelated column.
+# A score column of any version: a score stem, in any case, that ends there or goes on
+# with a separator, a digit or a "v" ("central_score-new", "s1_score.2", "centralVNext").
+# The bare stem "central" is also a plain word, so after a separator it needs the digit or
+# "v" too: "central_nervous_system" is unrelated. So is a longer word ("central_scorer").
 _SCORE_SHAPED_RE = re.compile(
-    r"(?:stream[12]|s[12]|central)_score(?:(?![a-z])|v[0-9])|central_?v?[0-9]", re.IGNORECASE
+    r"(?:stream[12]|s[12]|central)[\W_]*score(?:$|[\W_0-9v])|central[\W_]*(?:$|[0-9v])",
+    re.IGNORECASE,
 )
 _SCORE_NULLS = frozenset({"", "na", "nan"})
 _GENE_RECORD_RE = re.compile(r"^triage/gene_records/(?P<sub>[^/]+)/genes/(?P<file>[^/]+)\.json$")

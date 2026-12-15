@@ -1118,6 +1118,13 @@ V10_COLUMNS = "gene\tstream1_score_v10\tstream2_score_v10\tcentral_score_v10"
     [
         "central_score_v11", "stream1_score_v9", "s2_score_v10", "central_score_V10",
         "Central_Score", "central_score_new", "central_score.2", "central_scorev11", "central_v11",
+        # every stem, with any separator (or none) and any version
+        *(
+            f"{stem}{suffix}"
+            for stem in ("stream1_score", "stream2_score", "central_score", "s1_score", "s2_score", "central")
+            for suffix in ("-v11", ".2", "VNext", "_vnext", " v11", "11", "__V11", "-2026")
+        ),
+        "Central", "S1_Score", "central-score-v11",
     ],
 )
 def test_a_score_column_of_another_version_is_rejected(tmp_path, extra):
@@ -1130,6 +1137,7 @@ def test_a_score_column_of_another_version_is_rejected(tmp_path, extra):
 
 def test_unrelated_columns_beside_the_v10_scores_are_accepted(tmp_path):
     unrelated = "stream1\tstream2\ts1_fda\ts2_n_marker_labels\tcentral_nervous_system\tcentral_scorer"
+    unrelated += "\ts1_strength\ts2_strength\tlevel\tlabel\tcentral_label\tcentrality\ts1_scored"
     change = _scores_mutation(lambda data: _replace_header(data, f"{V10_COLUMNS}\t{unrelated}"))
     scores = _scored(build_tarball(tmp_path, mutate=change))
     assert scores["SYNTHOT1"] == oi.GeneScores(0.9123, 0.8876, 0.93456789)
