@@ -1127,12 +1127,14 @@ Pieces:
   `stream2_score` and `central_score` (indexed with `export_id`). They are
   not part of the `gene-assessment/1` record and never appear in the JSONL;
   `--write-scores` puts `central_score` in a separate sidecar file beside it
-  (see "Using OncoTagger records in assessment mode"). Exactly two header spellings are accepted,
-  `s1_score`/`s2_score`/`central` (older runs) and
-  `stream1_score`/`stream2_score`/`central_score` (the Dec-3 download); any
-  other header set fails the import and the error lists the headers found.
-  The file must use exactly one of the two sets, complete, with no column from
-  the other (unrelated columns such as `level`, `label`, `s1_strength` are
+  (see "Using OncoTagger records in assessment mode"). Exactly three header spellings are accepted,
+  `s1_score`/`s2_score`/`central` (older runs),
+  `stream1_score`/`stream2_score`/`central_score` (the Dec-3 download) and
+  `stream1_score_v10`/`stream2_score_v10`/`central_score_v10` (the Dec-10
+  export); any other header set, including another version suffix, fails the
+  import and the error lists the headers found.
+  The file must use exactly one of these sets, complete, with no column from
+  another (unrelated columns such as `level`, `label`, `s1_strength` are
   fine). Values must be plain decimal numbers in [0, 1], checked on the exact
   decimal value (so `1.00000000000000001` is out of range); blank, `NA` and
   `nan` are stored as NULL; anything else (including `inf`) fails the import

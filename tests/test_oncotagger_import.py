@@ -798,6 +798,7 @@ OLDER_HEADER = {
     "stream2_score": "s2_score",
     "central_score": "central",
 }
+V10_HEADER = {column: f"{column}_v10" for column in OLDER_HEADER}
 
 
 def _scores_mutation(change):
@@ -816,6 +817,12 @@ def _older_header(data: bytes) -> bytes:
     )
 
 
+def _v10_header(data: bytes) -> bytes:
+    header, rest = data.split(b"\n", 1)
+    cells = [V10_HEADER.get(c, c) for c in header.decode().split("\t")]
+    return "\t".join(cells).encode() + b"\n" + rest
+
+
 def _scored(path: Path, stats=None) -> dict:
     info = oi.export_info(path, oi.sha256_file(path))
     return {a.gene.symbol: s for a, s in oi.iter_scored_assessments(path, info, stats)}
@@ -828,14 +835,21 @@ def test_fixture_puts_scores_tsv_after_the_gene_records(tarball):
     assert names.index(f"oncotagger_outputs_20261101/{oi.SCORES_TSV}") > last_record
 
 
-@pytest.mark.parametrize("variant", ["dec3", "older"])
-def test_scores_are_read_for_the_right_gene_in_both_header_variants(tmp_path, variant):
-    mutate = _scores_mutation(_older_header) if variant == "older" else None
-    if variant == "older":
-        built = build_tarball(tmp_path, mutate=mutate)
-        with tarfile.open(built, "r:gz") as archive:
-            member = archive.extractfile(f"oncotagger_outputs_20261101/{oi.SCORES_TSV}")
-            assert member.read().startswith(b"gene\ts1_score\ts2_score\tcentral\t")
+@pytest.mark.parametrize(
+    ("change", "header"),
+    [
+        (None, b"gene\tstream1_score\tstream2_score\tcentral_score\t"),
+        (_older_header, b"gene\ts1_score\ts2_score\tcentral\t"),
+        (_v10_header, b"gene\tstream1_score_v10\tstream2_score_v10\tcentral_score_v10\t"),
+    ],
+    ids=["dec3", "older", "dec10_v10"],
+)
+def test_scores_are_read_for_the_right_gene_in_every_header_variant(tmp_path, change, header):
+    mutate = _scores_mutation(change) if change else None
+    built = build_tarball(tmp_path, mutate=mutate)
+    with tarfile.open(built, "r:gz") as archive:
+        member = archive.extractfile(f"oncotagger_outputs_20261101/{oi.SCORES_TSV}")
+        assert member.read().startswith(header)
     path = build_tarball(tmp_path, mutate=mutate)
     stats = oi.ConversionStats()
     scores = _scored(path, stats)
@@ -869,6 +883,11 @@ def test_null_score_spellings(value):
         "gene\tscore1\tscore2\tcentral_score",  # neither variant complete
         "gene\ts1_score\tstream2_score\tcentral",  # a mix is neither
         "gene\tstream1_score\tstream2_score\tcentral_score\ts1_score\ts2_score\tcentral",  # both
+        "gene\tstream1_score_v10\tstream2_score_v10\tcentral_score",  # v10 mixed with Dec-3
+        "gene\tstream1_score_v10\tstream2_score_v10",  # v10 incomplete
+        "gene\tstream1_score\tstream2_score\tcentral_score\tcentral_score_v10",  # extra v10 column
+        "gene\tstream1_score_v11\tstream2_score_v11\tcentral_score_v11",  # no wildcard suffixes
+        "gene\tstream1_score_V10\tstream2_score_V10\tcentral_score_V10",  # exact spelling only
     ],
 )
 def test_unknown_score_headers_fail_naming_the_headers(tmp_path, header):

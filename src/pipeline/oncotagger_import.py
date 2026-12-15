@@ -122,7 +122,7 @@ _TOP_DIR_RE = re.compile(r"^oncotagger_outputs_(?P<date>[0-9]{8})$")
 TRIAGE_TSV = "triage/classes/triage.tsv"
 MANIFEST_TSV = "triage/gene_records/manifest.tsv"
 SCORES_TSV = "triage/scores/scores.tsv"
-# The two scores.tsv header variants seen so far (canonical name -> header).
+# The three scores.tsv header variants seen so far (canonical name -> header).
 # Exactly these are accepted; anything else is refused, never guessed.
 SCORE_HEADER_VARIANTS: Tuple[Dict[str, str], ...] = (
     # older runs (alongside s1_strength, s2_strength, level, label, ...)
@@ -132,6 +132,12 @@ SCORE_HEADER_VARIANTS: Tuple[Dict[str, str], ...] = (
         "stream1_score": "stream1_score",
         "stream2_score": "stream2_score",
         "central_score": "central_score",
+    },
+    # the Dec-10 export
+    {
+        "stream1_score": "stream1_score_v10",
+        "stream2_score": "stream2_score_v10",
+        "central_score": "central_score_v10",
     },
 )
 _SCORE_NULLS = frozenset({"", "na", "nan"})
@@ -886,7 +892,7 @@ def _score_columns(header: List[str], name: str) -> Dict[str, str]:
     """canonical column -> header, for the ONE score family scores.tsv uses.
 
     Exactly one SCORE_HEADER_VARIANTS family must be present, complete, and no
-    column of the other family may appear (``central`` beside
+    column of another family may appear (``central`` beside
     ``stream1_score``/``stream2_score``/``central_score`` is ambiguous).
     Unrelated columns (gene, level, label, s1_strength, ...) are ignored.
     Column names are already unique (:func:`_tsv_header`).
@@ -896,7 +902,7 @@ def _score_columns(header: List[str], name: str) -> Dict[str, str]:
     expected = " or ".join(", ".join(v.values()) for v in SCORE_HEADER_VARIANTS)
     found = ", ".join(header) or "none"
     if len(touched) > 1:
-        problem = "columns from both known score header sets"
+        problem = "columns from more than one known score header set"
     elif not touched or not set(touched[0].values()) <= present:
         problem = "no complete known score header set"
     else:
