@@ -78,26 +78,26 @@ def _merge_enriched_annotation(
 
 
 def _carry_external_evidence(
-    original: GeneAnnotation, enriched: GeneAnnotation, pooled: List[str], retracted: Set[str]
+    original: GeneAnnotation, enriched: GeneAnnotation, added: Optional[List[str]], retracted: Set[str]
 ) -> None:
     """Keep the evidence-only record and its flag, true for the new annotation.
 
-    ``pooled``: the external papers that were candidates for it.
+    ``added``: the external papers new to ACGC's own candidates (None: none were
+    offered to it), as GeneAnnotation.extra_pmids_added.
     """
     from src.pipeline.oncotagger_policy import EVIDENCE_FLAG_CODE, evidence_detail
 
-    enriched.external_evidence = {**(original.external_evidence or {}), "papers_in_pool": bool(pooled)}
+    enriched.external_evidence = {**(original.external_evidence or {}), "papers_in_pool": added is not None}
     strip_retracted_pmids_from_annotation(enriched, retracted)
     record = enriched.external_evidence
-    papers = _record_pmids(record, "papers")
     enriched.quality_flags = enriched.quality_flags + [
         flag.model_copy(update={"detail": evidence_detail(
             (flag.detail or "").split(": ", 1)[0],
             listed=len(_record_pmids(record, "tried_pmids")),
-            added=len(papers),
-            cited=len(set(papers) & set(enriched.citations)),
+            fetched=len(_record_pmids(record, "papers")),
+            added=None if added is None else len(added),
+            cited=len(set(added or ()) & set(enriched.citations)),
             error=record.get("error"),
-            pooled=bool(pooled),
         )})
         for flag in original.quality_flags
         if flag.code == EVIDENCE_FLAG_CODE
@@ -250,13 +250,16 @@ async def enrich_gene_annotation(
         local_mode=local_mode,
         local_backend=local_backend,
     )
-    candidates: List[LiteratureRecord] = []
+    added: Optional[List[str]] = None
     retracted: Set[str] = set()
     if annotation.external_evidence:
         from src.pipeline.orchestrator import merge_extra_records
 
         papers, retracted = await _fetch_papers(_record_pmids(annotation.external_evidence, "papers"))
         candidates = _evidence_candidates(annotation.external_evidence, papers)
+        if candidates:
+            retrieved = {record.pmid for record in records}
+            added = [paper.pmid for paper in candidates if paper.pmid not in retrieved]
         records = [record for record in merge_extra_records(records, candidates) if record.pmid not in retracted]
     timings["literature_retrieval"] = _elapsed_ms(retrieval_start)
 
@@ -311,7 +314,7 @@ async def enrich_gene_annotation(
     )
     enriched = _merge_enriched_annotation(annotation, enriched)
     if annotation.external_evidence:
-        _carry_external_evidence(annotation, enriched, [paper.pmid for paper in candidates], retracted)
+        _carry_external_evidence(annotation, enriched, added, retracted)
     timings["total"] = _elapsed_ms(total_start)
     enriched.timings_ms = timings
     return enriched

@@ -265,7 +265,7 @@ async def test_an_incomplete_refetch_fails_the_enrichment_and_can_be_retried(enr
 
 
 def _evidence_only_annotation(in_pool: bool) -> GeneAnnotation:
-    detail = evidence_detail("OncoTagger (x)", listed=2, added=2, cited=0, error=None, pooled=in_pool)
+    detail = evidence_detail("OncoTagger (x)", listed=2, fetched=2, added=2 if in_pool else None, cited=0, error=None)
     return GeneAnnotation(
         gene="SYNTHGENE2", in_oncokb=False, cancer_associated=True, citations=["90000099"],
         quality_flags=[
@@ -290,8 +290,19 @@ async def test_enrichment_carries_the_evidence_only_record_and_flag(enrichment_f
     assert enriched.external_evidence == original.external_evidence
     (flag,) = [f for f in enriched.quality_flags if f.code == EVIDENCE_FLAG_CODE]
     cited = len({"90000011", "90000012"} & set(enriched.citations))
-    assert evidence_outcome(flag.detail) == ("papers_added", 2, cited)
+    assert evidence_outcome(flag.detail) == ("papers_added", 2, 0, cited)
     assert "stale" not in [f.label for f in enriched.quality_flags]
+
+
+async def test_enrichment_counts_papers_its_own_search_found_apart(enrichment_fakes, monkeypatch):
+    async def retrieve(gene, fusions, **_kwargs):
+        return [_paper("90000011"), _paper("90000012")], 1
+
+    monkeypatch.setattr(enrichment, "retrieve_literature", retrieve)
+    enriched = await enrichment.enrich_gene_annotation(_evidence_only_annotation(in_pool=True))
+    (flag,) = [f for f in enriched.quality_flags if f.code == EVIDENCE_FLAG_CODE]
+    assert evidence_outcome(flag.detail) == ("papers_already_retrieved", 0, 2, 0)
+    assert enriched.external_evidence["papers_in_pool"] is True
 
 
 async def test_enrichment_does_not_add_papers_the_verdict_never_used(enrichment_fakes):

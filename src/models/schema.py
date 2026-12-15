@@ -553,9 +553,9 @@ class GeneAnnotation(BaseModel):
     # symbol resolution failed because the lookup service was unavailable.
     _analysis_tumor_type: Optional[str] = PrivateAttr(default=None)
     _symbol_lookup_failed: bool = PrivateAttr(default=False)
-    # Whether run_pipeline's extra (external producer) papers joined this
-    # annotation's candidate papers; see ExternalEvidence.papers_in_pool.
-    _extra_records_pooled: bool = PrivateAttr(default=False)
+    # The extra papers (OncoTagger EVIDENCE tier) that were new to the retrieved
+    # papers; None when no extra paper reached that merge.
+    _extra_pmids_added: Optional[List[str]] = PrivateAttr(default=None)
     # The pre-override pipeline annotation when a curator override was applied,
     # so runs are persisted pipeline-pure (see curation.result_payload_for_storage).
     _pipeline_annotation: Optional["GeneAnnotation"] = PrivateAttr(default=None)
@@ -579,15 +579,6 @@ class GeneAnnotation(BaseModel):
         self._analysis_tumor_type = value
 
     @property
-    def extra_records_pooled(self) -> bool:
-        """True when the extra papers run_pipeline supplied joined the candidate papers."""
-        return self._extra_records_pooled
-
-    @extra_records_pooled.setter
-    def extra_records_pooled(self, value: bool) -> None:
-        self._extra_records_pooled = value
-
-    @property
     def symbol_lookup_failed(self) -> bool:
         """True when the gene symbol couldn't be resolved because the lookup failed."""
         return self._symbol_lookup_failed
@@ -595,6 +586,15 @@ class GeneAnnotation(BaseModel):
     @symbol_lookup_failed.setter
     def symbol_lookup_failed(self, value: bool) -> None:
         self._symbol_lookup_failed = value
+
+    @property
+    def extra_pmids_added(self) -> Optional[List[str]]:
+        """Extra papers new to the retrieved ones (None: none reached the merge)."""
+        return self._extra_pmids_added
+
+    @extra_pmids_added.setter
+    def extra_pmids_added(self, value: Optional[List[str]]) -> None:
+        self._extra_pmids_added = value
 
 
 _PMID_PATTERN = re.compile(r"^[0-9]{1,9}$")

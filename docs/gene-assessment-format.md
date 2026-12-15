@@ -368,11 +368,14 @@ a pair, kappa when their gold labels are all one class. The overall metrics keep
 differ between Haiku and Opus by design. `route_mismatches` lists genes that did not follow their
 planned route.
 
-An `evidence_only` gene is only influenced by OncoTagger if at least one of its papers was obtained.
-`per_gene_report` gives its `route_taken` (`evidence_only` with papers, `evidence_no_papers` without),
-`candidate_papers`, `oncotagger_papers_added`, `oncotagger_papers_cited` and `evidence_outcome`
-(`papers_added`, `no_papers_listed`, `no_usable_papers`, `fetch_failed`, `papers_not_used` or
-`annotation_failed`).
+An `evidence_only` gene is only influenced by OncoTagger if at least one of its papers joined the
+candidate papers and ACGC's own search had not already found it. `per_gene_report` gives its
+`route_taken` (`evidence_only` with such new papers, `evidence_no_papers` without), `candidate_papers`,
+`oncotagger_papers_added` (new ones only), `oncotagger_papers_already_retrieved` (found by ACGC's own
+search too), `oncotagger_papers_cited` (of the new ones) and `evidence_outcome`: `papers_added`,
+`papers_already_retrieved` (no new one), `papers_not_used` (fetched, but the gene was finished before
+they were added, e.g. by `skip_literature_for_oncokb`), `no_papers_listed`, `no_usable_papers`,
+`fetch_failed` or `annotation_failed`.
 `evidence_without_papers` maps each gene that got none to the reason (`evidence_fetch_failed` is its
 `fetch_failed` subset), and `by_route.evidence_only` lists the genes with and without papers. Timings
 the run did not record are `null` (printed `n/a`), not 0.
