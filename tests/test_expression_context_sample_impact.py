@@ -202,3 +202,15 @@ def test_annotation(paired, monkeypatch, enabled, token, outcome):
         assert json.loads(request.content)[0]["tumorType"] == "BRCA"
         for private in (DNA, "7777777", CURATOR.email, h.run, "OTHER-ID", "missense"):
             assert private not in request.content.decode()
+
+
+def test_limits_and_identifier_in_alteration(paired, monkeypatch):
+    h = paired
+    monkeypatch.setattr(h.service, "max_decompressed_bytes", len(MAF.encode()) - 1)
+    assert put(h, {"maf": FILES["maf"]}).status_code == 422
+    monkeypatch.setattr(h.service, "max_decompressed_bytes", 4096)
+    bad = MAF.replace("p.V600E", DNA)
+    assert put(h, {"maf": ("x", bad)}).status_code == 422
+    monkeypatch.setattr(h.service, "max_upload_bytes", 100)
+    assert put(h, FILES).status_code == 413
+    assert not h.path.exists()

@@ -218,10 +218,30 @@ def parse(
             raise InvalidImpact("JSON metadata disagrees with the form or run.")
     doc.update(metadata, confirmed_by=actor, confirmed_at=now)
     try:
-        return ImpactRecord.model_validate(doc)
+        record = ImpactRecord.model_validate(doc)
     except ValidationError as exc:
         path = exc.errors(include_input=False)[0]["loc"]
         where = f" at line {_location(source, path)}" if source else ""
         raise InvalidImpact(
             f"Invalid IMPACT fields{where}. Check pairing, tumour code and section values."
         ) from None
+
+    # A shifted column can put a sample barcode in a syntactically valid
+    # gene or protein field. Refuse it before any annotation request.
+    identifiers = {run.run_id.upper(), run.sample_id.upper(), sample.upper(), actor.upper()}
+
+    def check_identifier(value: str):
+        if value.upper() in identifiers or PREFIX.match(value):
+            raise InvalidImpact("An alteration or tumour code contains an identifier.")
+
+    check_identifier(record.oncotree_code)
+    for mutation in record.mutations.findings:
+        check_identifier(mutation.gene)
+        if mutation.protein_change:
+            check_identifier(mutation.protein_change.removeprefix("p."))
+    for call in record.cnas.findings:
+        check_identifier(call.gene)
+    for variant in record.svs.findings:
+        check_identifier(variant.gene1)
+        check_identifier(variant.gene2)
+    return record
