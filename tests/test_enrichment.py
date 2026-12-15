@@ -115,16 +115,23 @@ def _paper(pmid: str) -> LiteratureRecord:
 @pytest.fixture
 def enrichment_fakes(monkeypatch):
     """The normal pipeline would call the gene NOT cancer associated and cite 90000099."""
-    state = {"retrieved": [], "efetched": [], "synthesized": []}
+    state = {"retrieved": [], "efetched": [], "synthesized": [], "retracted": set(), "missing": set()}
 
     async def retrieve(gene, fusions, **_kwargs):
         state["retrieved"].append(gene)
         return [_paper("90000099")], 1
 
     async def efetch(pmids, client, **kwargs):
-        assert kwargs.get("fail_closed") is True
+        # Live and unfiltered, so a retry is not answered from the cache and a
+        # retraction is told apart from a paper PubMed left out.
+        assert kwargs == {"filter_retracted": False, "use_cache": False, "fail_closed": True}
         state["efetched"].append(list(pmids))
-        return [_paper(pmid) for pmid in pmids]
+        return [
+            _paper(pmid).model_copy(update={
+                "publication_types": ["Retracted Publication"] if pmid in state["retracted"] else []
+            })
+            for pmid in pmids if pmid not in state["missing"]
+        ]
 
     async def select(gene, records, max_papers, **_kwargs):
         return records
@@ -170,7 +177,8 @@ async def test_enrichment_keeps_a_reused_verdict_and_fills_the_lazy_fields(enric
     enriched = await enrichment.enrich_gene_annotation(original)
     # Only OncoTagger's own papers are read again, cited ones first; no new search.
     assert enrichment_fakes["retrieved"] == []
-    assert enrichment_fakes["efetched"] == [["90000001", "90000002"]]
+    assert enrichment_fakes["efetched"] == [["90000002", "90000001"]]
+    assert enrichment_fakes["synthesized"] == [["90000001", "90000002"]]
     after = enriched.model_dump()
     filled = {"supporting_quotes", "evidence_cards", "cancer_type_prevalence", "gene_class",
               "signaling_pathways", "timings_ms"}
@@ -199,21 +207,61 @@ async def test_enrichment_of_a_reused_verdict_without_papers_makes_no_llm_call(e
     assert enriched.cancer_associated is True and enriched.gene_class is None
 
 
-async def test_enrichment_of_a_curated_reused_verdict_stores_the_pipeline_version(enrichment_fakes):
-    """The browser sends the curated view; the job must not store it as pipeline output."""
-    enriched = await enrichment.enrich_gene_annotation(_reused_annotation(
+def _curated_reused_annotation() -> GeneAnnotation:
+    """What the browser sends for a reused verdict a curator has edited."""
+    return _reused_annotation(
         cancer_associated=False, citations=["90000777"], cancer_association_rationale="Curator's.",
-        curated=True, curated_by="curator@example.org", curation_version=3,
+        gene_class="Filled earlier", curated=True, curated_by="curator@example.org", curation_version=3,
         curated_fields=["cancer_associated", "citations", "cancer_association_rationale"],
-        quality_flags=[
-            QualityFlag(code="external_assessment_used", label="External assessment verdict"),
-            QualityFlag(code="curator_set_cancer_association", label="Curator-set"),
-        ],
-    ))
-    assert enriched.cancer_associated is True and enriched.insufficient_evidence is False
-    assert "90000777" not in enriched.citations and enriched.cancer_association_rationale != "Curator's."
-    assert (enriched.curated, enriched.curated_by, enriched.curated_fields) == (False, None, [])
-    assert [flag.code for flag in enriched.quality_flags] == ["external_assessment_used"]
+        quality_flags=[QualityFlag(code="curator_set_cancer_association", label="Curator-set")],
+    )
+
+
+async def test_a_curated_reused_verdict_goes_back_to_the_saved_original(enrichment_fakes):
+    """The job stores the run's own text, never curated or regenerated text."""
+    original = _reused_annotation()
+    restored = enrichment.restore_pipeline_version(_curated_reused_annotation(), original)
+    enriched = await enrichment.enrich_gene_annotation(restored)
+    kept = ("cancer_associated", "cancer_association_rationale", "citations", "insufficient_evidence",
+            "quality_flags", "curated", "curated_by", "curated_fields", "external_assessment")
+    assert {k: getattr(enriched, k) for k in kept} == {k: getattr(original, k) for k in kept}
+    assert (enriched.gene_class, enriched.signaling_pathways) == ("Filled earlier", "MAPK")
+
+
+async def test_without_the_saved_original_curated_sections_are_not_replaced(enrichment_fakes):
+    shown = _curated_reused_annotation()
+    other = _reused_annotation(external_assessment={"producer": "oncotagger", "assessment_id": "other"})
+    for original in (None, other, GeneAnnotation(gene="SYNTHGENE1")):
+        enriched = await enrichment.enrich_gene_annotation(enrichment.restore_pipeline_version(shown, original))
+        assert enriched.cancer_association_rationale == "Curator's." and enriched.citations == ["90000777"]
+        assert enriched.curated is True and enriched.curation_version == 3  # still says whose text it is
+        assert enriched.signaling_pathways == "MAPK"
+
+
+async def test_a_retraction_found_by_enrichment_leaves_the_reused_verdict(enrichment_fakes):
+    enrichment_fakes["retracted"] = {"90000001"}
+    original = _reused_annotation()
+    original.external_assessment["papers"] = [
+        {"pmid": "90000002", "title": "B"}, {"pmid": "90000001", "title": "A"}]
+    enriched = await enrichment.enrich_gene_annotation(original)
+    assert enrichment_fakes["synthesized"] == [["90000002"]]
+    record = enriched.external_assessment
+    assert record["fetched_pmids"] == ["90000002"] and record["papers"] == [{"pmid": "90000002", "title": "B"}]
+    assert record["dropped_pmids"] == [{"pmid": "90000001", "reason": "retracted"}]
+    assert enriched.citations == [] and enriched.retrieved_pmids == ["90000002"]
+    assert {"retracted_citations_removed", "no_verified_citations"} <= {f.code for f in enriched.quality_flags}
+    assert enriched.cancer_associated is True and enriched.cancer_association_rationale == "Kept rationale."
+
+
+async def test_an_incomplete_refetch_fails_the_enrichment_and_can_be_retried(enrichment_fakes):
+    for original in (_reused_annotation(), _evidence_only_annotation(in_pool=True)):
+        before = original.model_dump()
+        enrichment_fakes["missing"] = {"90000002", "90000012"}
+        with pytest.raises(enrichment.ExternalPapersIncomplete, match="returned 1 of 2 papers"):
+            await enrichment.enrich_gene_annotation(original)
+        assert original.model_dump() == before
+        enrichment_fakes["missing"] = set()
+        assert (await enrichment.enrich_gene_annotation(original)).gene_class == "Kinase"
 
 
 def _evidence_only_annotation(in_pool: bool) -> GeneAnnotation:
@@ -249,5 +297,27 @@ async def test_enrichment_carries_the_evidence_only_record_and_flag(enrichment_f
 async def test_enrichment_does_not_add_papers_the_verdict_never_used(enrichment_fakes):
     original = _evidence_only_annotation(in_pool=False)
     enriched = await enrichment.enrich_gene_annotation(original)
-    assert enrichment_fakes["efetched"] == [] and enrichment_fakes["synthesized"] == [["90000099"]]
+    assert enrichment_fakes["synthesized"] == [["90000099"]]
     assert enriched.external_evidence == original.external_evidence
+
+
+@pytest.mark.parametrize("retracted", [{"90000012"}, {"90000011", "90000012"}])
+async def test_a_retraction_found_by_enrichment_leaves_the_evidence_only_record(
+    enrichment_fakes, monkeypatch, retracted
+):
+    """ACGC's own search still serves the retracted paper, from an older cache entry."""
+    async def retrieve(gene, fusions, **_kwargs):
+        return [_paper("90000099"), _paper("90000012")], 1
+
+    monkeypatch.setattr(enrichment, "retrieve_literature", retrieve)
+    enrichment_fakes["retracted"] = retracted
+    enriched = await enrichment.enrich_gene_annotation(_evidence_only_annotation(in_pool=True))
+    left = {"90000011", "90000012"} - retracted
+    assert set(enrichment_fakes["synthesized"][0]) == {"90000099"} | left
+    record = enriched.external_evidence
+    assert {paper["pmid"] for paper in record["papers"]} == left
+    assert {item["pmid"] for item in record["dropped_pmids"]} == retracted
+    assert record["papers_in_pool"] is bool(left)
+    assert not retracted & {*enriched.citations, *enriched.retrieved_pmids}
+    (flag,) = [f for f in enriched.quality_flags if f.code == EVIDENCE_FLAG_CODE]
+    assert evidence_outcome(flag.detail)[:2] == (("papers_added", 1) if left else ("no_usable_papers", 0))

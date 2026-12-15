@@ -7,12 +7,15 @@ summary.
 
 Assessment-mode annotations are handled so that opening a section never changes
 whose verdict is shown:
-- a reused external verdict (external_assessment) is kept as it is, with its
-  rationale, summary, citations and flags. Only missing lazy fields are filled,
-  from the same papers the verdict came with;
+- a reused external verdict (external_assessment) only gets its missing lazy
+  fields, from the same papers the verdict came with. Nothing already there is
+  replaced;
 - an evidence-only gene (external_evidence) is ACGC's own call, so it is
   re-derived as usual, with the external papers back in the candidate pool and
   the record and its flag carried over.
+Both fetch the external papers again. A paper PubMed now marks as retracted is
+removed from the result; any other missing paper fails the enrichment, so the
+annotation on screen stays and the curator can retry.
 """
 
 from __future__ import annotations
@@ -21,20 +24,15 @@ import asyncio
 import inspect
 import re
 from time import perf_counter
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from src.config import settings
 from src.models.schema import GeneAnnotation, LiteratureRecord
 from src.pipeline import literature
-from src.pipeline.curation import (
-    CURATED_RETRACTED_FLAG,
-    CURATION_UNAVAILABLE_FLAG,
-    CURATOR_CALL_FLAG,
-    NEWER_EVIDENCE_FLAG,
-)
 from src.pipeline.db_lookups import check_oncokb_membership, get_msk_genie_prevalence
 from src.pipeline.literature import rank_literature_for_synthesis, retrieve_literature
 from src.pipeline.llm_client import resolve_local_backend
+from src.pipeline.result_sanitizer import strip_retracted_pmids_from_annotation
 from src.pipeline.selection import select_papers_for_synthesis
 from src.pipeline.synthesis import build_gene_annotation, synthesize_gene_annotation
 
@@ -42,9 +40,11 @@ from src.pipeline.synthesis import build_gene_annotation, synthesize_gene_annota
 _LAZY_FIELDS = (
     "supporting_quotes", "evidence_cards", "cancer_type_prevalence", "gene_class", "signaling_pathways",
 )
-_CURATION_FLAGS = {
-    CURATED_RETRACTED_FLAG, CURATION_UNAVAILABLE_FLAG, CURATOR_CALL_FLAG, NEWER_EVIDENCE_FLAG,
-}
+
+
+class ExternalPapersIncomplete(RuntimeError):
+    """PubMed did not return every external paper, and not because of a retraction."""
+
 
 EnrichmentProgressCallback = Callable[[GeneAnnotation], Union[Awaitable[None], None]]
 
@@ -74,19 +74,31 @@ def _merge_enriched_annotation(
     enriched.cache_reason = original.cache_reason
     enriched.cached_at = original.cached_at
     enriched.last_pubmed_checked_at = original.last_pubmed_checked_at
-    if original.external_evidence:
-        _carry_external_evidence(original, enriched)
     return enriched
 
 
-def _carry_external_evidence(original: GeneAnnotation, enriched: GeneAnnotation) -> None:
-    """Keep the evidence-only record and its flag, recounting the cited papers."""
-    from src.pipeline.oncotagger_policy import EVIDENCE_FLAG_CODE, with_cited
+def _carry_external_evidence(
+    original: GeneAnnotation, enriched: GeneAnnotation, pooled: List[str], retracted: Set[str]
+) -> None:
+    """Keep the evidence-only record and its flag, true for the new annotation.
 
-    enriched.external_evidence = original.external_evidence
-    cited = len(set(_record_pmids(original.external_evidence, "papers")) & set(enriched.citations))
+    ``pooled``: the external papers that were candidates for it.
+    """
+    from src.pipeline.oncotagger_policy import EVIDENCE_FLAG_CODE, evidence_detail
+
+    enriched.external_evidence = {**(original.external_evidence or {}), "papers_in_pool": bool(pooled)}
+    strip_retracted_pmids_from_annotation(enriched, retracted)
+    record = enriched.external_evidence
+    papers = _record_pmids(record, "papers")
     enriched.quality_flags = enriched.quality_flags + [
-        flag.model_copy(update={"detail": with_cited(flag.detail, cited)})
+        flag.model_copy(update={"detail": evidence_detail(
+            (flag.detail or "").split(": ", 1)[0],
+            listed=len(_record_pmids(record, "tried_pmids")),
+            added=len(papers),
+            cited=len(set(papers) & set(enriched.citations)),
+            error=record.get("error"),
+            pooled=bool(pooled),
+        )})
         for flag in original.quality_flags
         if flag.code == EVIDENCE_FLAG_CODE
     ]
@@ -103,75 +115,85 @@ def _record_pmids(record: Optional[Dict[str, Any]], key: str) -> List[str]:
     return list(dict.fromkeys(p for p in pmids if isinstance(p, str) and re.fullmatch(r"[0-9]{1,10}", p)))
 
 
-async def _fetch_papers(pmids: List[str]) -> List[LiteratureRecord]:
-    """The external papers again. Raises when PubMed fails: the enrichment then
-    fails and the annotation on screen stays as it was."""
-    if not pmids:
-        return []
-    return await literature._efetch(pmids, literature._get_ncbi_client(), fail_closed=True)
+async def _fetch_papers(pmids: List[str]) -> Tuple[List[LiteratureRecord], Set[str]]:
+    """The external papers again, live: (usable papers, PMIDs now retracted).
 
-
-async def _with_external_papers(
-    annotation: GeneAnnotation, records: List[LiteratureRecord]
-) -> List[LiteratureRecord]:
-    """``records`` plus an evidence-only gene's papers, if its verdict was based on them."""
-    evidence = annotation.external_evidence
-    if not evidence or evidence.get("papers_in_pool") is not True:
-        return records
-    from src.pipeline.oncotagger_policy import EVIDENCE_QUERY_TIER
-    from src.pipeline.orchestrator import merge_extra_records
-
-    pmids = _record_pmids(evidence, "papers")[: settings.assessment_mode_max_papers]
-    return merge_extra_records(records, [
-        record.model_copy(update={"matched_query_tiers": [EVIDENCE_QUERY_TIER]})
-        for record in await _fetch_papers(pmids)
-    ])
-
-
-def _pipeline_version(annotation: GeneAnnotation, rebuilt: GeneAnnotation) -> GeneAnnotation:
-    """``annotation`` without the curator override the browser may have sent with it.
-
-    The job stores pipeline output and the live override is applied on every
-    poll, so curated content must not pass for the pipeline's. The external
-    record still holds the pipeline's call; other curated sections, whose
-    pipeline version is not known here, come from ``rebuilt``.
+    Raises when PubMed fails or leaves out a paper: the enrichment then fails
+    and the annotation on screen stays as it was. The cache is not used, so a
+    retry asks PubMed again and a new retraction is seen.
     """
-    result = annotation.model_copy(deep=True)
-    result.quality_flags = [flag for flag in result.quality_flags if flag.code not in _CURATION_FLAGS]
-    curated = set(annotation.curated_fields)
-    external = annotation.external_assessment or {}
-    if "cancer_associated" in curated:
-        result.cancer_associated = external.get("cancer_relevant") is True
-    if curated & {"cancer_associated", "citations"}:
-        result.insufficient_evidence = external.get("acgc_insufficient_evidence") is not False
-    for section, field in (
-        ("cancer_association_rationale", "cancer_association_rationale"),
-        ("citations", "citations"),
-        ("evidence_cards", "evidence_cards"),
-        ("supporting_quotes", "supporting_quotes"),
-        ("therapeutic_precedent", "clinical_actionability"),
-    ):
-        if section in curated:
-            setattr(result, field, getattr(rebuilt, field))
-    result.curated = False
-    result.curated_by = result.curated_at = result.curation_version = None
-    result.curated_fields = []
+    if not pmids:
+        return [], set()
+    records = await literature._efetch(
+        pmids, literature._get_ncbi_client(), filter_retracted=False, use_cache=False, fail_closed=True
+    )
+    missing = set(pmids) - {record.pmid for record in records}
+    if missing:
+        raise ExternalPapersIncomplete(
+            f"PubMed returned {len(pmids) - len(missing)} of {len(pmids)} papers. "
+            "Nothing was changed; please try again."
+        )
+    retracted = {record.pmid for record in records if literature._is_retracted_publication(record)}
+    return [record for record in records if record.pmid not in retracted], retracted
+
+
+def _evidence_candidates(
+    evidence: Dict[str, Any], papers: List[LiteratureRecord]
+) -> List[LiteratureRecord]:
+    """The external papers to offer ACGC again: only if its verdict was based on them."""
+    from src.pipeline.oncotagger_policy import EVIDENCE_QUERY_TIER
+
+    if evidence.get("papers_in_pool") is not True:
+        return []
+    return [
+        paper.model_copy(update={"matched_query_tiers": [EVIDENCE_QUERY_TIER]})
+        for paper in papers[: settings.assessment_mode_max_papers]
+    ]
+
+
+def restore_pipeline_version(
+    annotation: GeneAnnotation, original: Optional[GeneAnnotation]
+) -> GeneAnnotation:
+    """A reused verdict as the pipeline wrote it, if the browser sent a curated view.
+
+    The enrichment job stores pipeline output and every poll overlays the live
+    override, so after a revert the curated (or any regenerated) text must not
+    pass for the original. ``original`` is the gene's annotation in the saved
+    run. Without it, or if it is another annotation, the curated view is
+    returned as it is, still marked as curated.
+    """
+    if not annotation.external_assessment or not annotation.curated_fields or original is None:
+        return annotation
+
+    def identity(item: GeneAnnotation) -> Tuple[Any, ...]:
+        record = item.external_assessment or {}
+        return (item.gene, item.date_annotated, record.get("assessment_id"), record.get("rationale_status"))
+
+    if not original.external_assessment or identity(original) != identity(annotation):
+        return annotation
+    result = original.model_copy(deep=True)
+    for field in _LAZY_FIELDS:  # filled by an earlier enrichment
+        if not getattr(result, field) and field not in annotation.curated_fields:
+            setattr(result, field, getattr(annotation, field))
     return result
 
 
 async def _enrich_reused_verdict(
     annotation: GeneAnnotation, *, local_mode: bool, local_backend: Optional[str]
 ) -> GeneAnnotation:
-    """Fill the missing lazy fields of a reused external verdict; change nothing else."""
+    """Fill the missing lazy fields of a reused external verdict; change nothing
+    else, except to remove papers retracted since."""
     total_start = perf_counter()
     timings: Dict[str, float] = {}
+    enriched = annotation.model_copy(deep=True)
     prevalence = annotation.cancer_type_prevalence or get_msk_genie_prevalence(annotation.gene)
 
     retrieval_start = perf_counter()
-    fetched = _record_pmids(annotation.external_assessment, "fetched_pmids")
-    cited = set(annotation.citations)
-    fetched.sort(key=lambda pmid: pmid not in cited)  # stable: cited papers survive the cap
-    records = await _fetch_papers(fetched[: settings.max_papers_for_synthesis])
+    records, retracted = await _fetch_papers(_record_pmids(annotation.external_assessment, "fetched_pmids"))
+    strip_retracted_pmids_from_annotation(enriched, retracted)
+    cited = set(enriched.citations)
+    records.sort(key=lambda record: record.pmid not in cited)  # stable: cited papers survive the cap
+    records = records[: settings.max_papers_for_synthesis]
     timings["literature_retrieval"] = _elapsed_ms(retrieval_start)
 
     synthesis: Dict[str, Any] = {}
@@ -188,21 +210,18 @@ async def _enrich_reused_verdict(
             mode="full",
         )
         timings["synthesis"] = _elapsed_ms(synthesis_start)
-    if "citations" not in annotation.curated_fields:
-        # Cards and quotes must be about the papers the kept rationale cites.
-        synthesis = {**synthesis, "citations": list(annotation.citations)}
     rebuilt = build_gene_annotation(
         gene=annotation.gene,
         fusions=annotation.fusions,
         in_oncokb=annotation.in_oncokb,
         cancer_type_prevalence=prevalence,
         records=records,
-        synthesis_result=synthesis,
+        # Cards and quotes must be about the papers the kept rationale cites.
+        synthesis_result={**synthesis, "citations": list(enriched.citations)},
         mode="full",
     )
-    enriched = _pipeline_version(annotation, rebuilt)
     for field in _LAZY_FIELDS:
-        if not getattr(enriched, field):
+        if not getattr(enriched, field) and field not in annotation.curated_fields:
             setattr(enriched, field, getattr(rebuilt, field))
     timings["total"] = _elapsed_ms(total_start)
     enriched.timings_ms = timings
@@ -231,7 +250,14 @@ async def enrich_gene_annotation(
         local_mode=local_mode,
         local_backend=local_backend,
     )
-    records = await _with_external_papers(annotation, records)
+    candidates: List[LiteratureRecord] = []
+    retracted: Set[str] = set()
+    if annotation.external_evidence:
+        from src.pipeline.orchestrator import merge_extra_records
+
+        papers, retracted = await _fetch_papers(_record_pmids(annotation.external_evidence, "papers"))
+        candidates = _evidence_candidates(annotation.external_evidence, papers)
+        records = [record for record in merge_extra_records(records, candidates) if record.pmid not in retracted]
     timings["literature_retrieval"] = _elapsed_ms(retrieval_start)
 
     in_oncokb = annotation.in_oncokb
@@ -284,6 +310,8 @@ async def enrich_gene_annotation(
         retrieval_ranking=retrieval_scores,
     )
     enriched = _merge_enriched_annotation(annotation, enriched)
+    if annotation.external_evidence:
+        _carry_external_evidence(annotation, enriched, [paper.pmid for paper in candidates], retracted)
     timings["total"] = _elapsed_ms(total_start)
     enriched.timings_ms = timings
     return enriched

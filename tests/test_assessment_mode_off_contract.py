@@ -97,6 +97,7 @@ def test_openapi_has_no_assessment_surface(monkeypatch, fresh_openapi, enabled):
     props = components["GeneAnnotation"]["properties"]
     assert set(props) == set(GeneAnnotation.model_fields) - {"external_assessment", "external_evidence"}
     assert "external_evidence" not in json.dumps(schema)
+    assert "run_id" not in components["EnrichmentRequest"]["properties"]
     # The serializer that omits the unset field must not split the schema.
     assert not [name for name in components if name.startswith("GeneAnnotation-")]
 

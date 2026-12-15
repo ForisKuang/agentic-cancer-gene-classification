@@ -29,6 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from benchmarks.run_benchmark import DEFAULT_HOLDOUT, run_benchmark
 from src.api.curation_reevaluate_routes import router as curation_reevaluate_router
@@ -126,7 +127,7 @@ from src.pipeline.curation import (
     pipeline_result,
     result_payload_for_storage,
 )
-from src.pipeline.enrichment import enrich_gene_annotations
+from src.pipeline.enrichment import enrich_gene_annotations, restore_pipeline_version
 from src.pipeline.feedback_citations import build_citation_check_section
 from src.pipeline.fusion_context import annotate_fusion_position_contexts, parsed_input_from_fields
 from src.pipeline.fusion_oncogenicity_evidence import classify_fusion_oncogenicity, unscored as unscored_oncogenicity
@@ -454,6 +455,9 @@ class EnrichmentRequest(BaseModel):
             "used to apply that gene's tumor-scoped curator override to the enriched result."
         ),
     )
+    # Saved run the annotations are from, sent only for a reused external verdict
+    # (assessment mode), so hidden from OpenAPI like GeneAnnotation.external_assessment.
+    run_id: SkipJsonSchema[Optional[str]] = None
 
 
 class EnrichmentJobStatusResponse(BaseModel):
@@ -2675,9 +2679,31 @@ async def retry_run_annotations(
     )
 
 
+async def _saved_reused_verdicts(
+    request: EnrichmentRequest, http_request: Request
+) -> Dict[str, GeneAnnotation]:
+    """Pipeline versions, from the request's saved run, of the reused external
+    verdicts the browser sent with curated content. Empty when there are none or
+    the run can't be read."""
+    genes = {item.gene for item in request.annotations if item.external_assessment and item.curated_fields}
+    if not genes or not request.run_id:
+        return {}
+    try:
+        stored = await http_request.app.state.run_store.get_run(request.run_id) or {}
+        return {
+            item["gene"]: GeneAnnotation(**item)
+            for item in stored.get("annotations") or []
+            if item.get("gene") in genes
+        }
+    except Exception:
+        logger.exception("Could not read run %s for enrichment", request.run_id)
+        return {}
+
+
 @app.post("/v1/annotate/enrichment/jobs", response_model=EnrichmentJobCreateResponse)
 async def create_enrichment_job(
     request: EnrichmentRequest,
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(require_auth),
 ) -> EnrichmentJobCreateResponse:
     """Lazily enrich already-returned core annotations in the background."""
@@ -2690,11 +2716,10 @@ async def create_enrichment_job(
     )
     await _store_enrichment_job(job)
 
-    # Enrichment rebuilds each annotation from scratch (or, for a reused external
-    # verdict, undoes the curated sections: enrichment._pipeline_version), so
-    # nothing the client sent about curation survives; the job keeps that pipeline
-    # output (with the gene's tumor context) and polls overlay the live override
-    # server-side.
+    # Enrichment rebuilds each annotation from scratch, so nothing the client sent
+    # about curation survives; the job keeps that pipeline output (with the gene's
+    # tumor context) and polls overlay the live override server-side. A reused
+    # external verdict is not rebuilt: its pipeline version comes from the saved run.
     def with_tumor_context(annotation: GeneAnnotation) -> GeneAnnotation:
         annotation.analysis_tumor_type = request.tumor_types.get(annotation.gene)
         return annotation
@@ -2712,8 +2737,9 @@ async def create_enrichment_job(
         current.status = "running"
         await _store_enrichment_job(current)
         try:
+            originals = await _saved_reused_verdicts(request, http_request)
             enriched = await enrich_gene_annotations(
-                request.annotations,
+                [restore_pipeline_version(item, originals.get(item.gene)) for item in request.annotations],
                 local_backend=request.local_backend,
                 on_annotation=on_annotation,
             )

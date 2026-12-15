@@ -828,14 +828,6 @@ def test_evidence_detail_is_read_back(values, expected):
     assert policy.evidence_outcome(detail) == expected
 
 
-def test_with_cited_updates_only_the_cited_count():
-    detail = policy.evidence_detail("OncoTagger (x)", listed=12, added=10, cited=3, error=None)
-    assert policy.evidence_outcome(policy.with_cited(detail, 12)) == (policy.PAPERS_ADDED, 10, 12)
-    assert policy.with_cited(detail, 3) == detail
-    other = policy.evidence_detail("OncoTagger (x)", listed=0, added=0, cited=0, error=None)
-    assert policy.with_cited(other, 2) == other
-
-
 def test_unknown_evidence_detail_is_an_error():
     with pytest.raises(ValueError, match="not an OncoTagger evidence detail"):
         policy.evidence_outcome("OncoTagger: 1 paper")

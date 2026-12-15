@@ -327,8 +327,12 @@ assessment mode is on or off, they are left out of the OpenAPI schema. Their sha
 [`docs/schemas/external-assessment.schema.json`](schemas/external-assessment.schema.json) and
 [`docs/schemas/external-evidence.schema.json`](schemas/external-evidence.schema.json).
 
-Lazy enrichment (`POST /v1/annotate/enrichment/jobs`) keeps a reused verdict with its rationale,
-summary, citations and flags, and only fills missing fields, from the same papers.
+Lazy enrichment (`POST /v1/annotate/enrichment/jobs`) only fills the missing fields of a reused
+verdict, from the same papers; nothing already there is replaced. For both kinds of gene it fetches
+OncoTagger's papers again: one that is now retracted is removed as above, and if any other is missing
+the job fails, the annotation stays as it was and it can be retried. If the annotation sent carries
+curated content, send the optional `run_id` of its saved run too, so the job can go back to the
+original. Without it the curated sections stay as sent, still marked as curated.
 
 Genes without a usable record go through the normal pipeline unchanged.
 

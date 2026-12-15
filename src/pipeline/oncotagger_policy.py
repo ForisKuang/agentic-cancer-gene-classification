@@ -102,11 +102,6 @@ def evidence_outcome(detail: str) -> Tuple[str, int, int]:
     raise ValueError(f"not an OncoTagger evidence detail: {detail!r}")
 
 
-def with_cited(detail: str, cited: int) -> str:
-    """``detail`` with its cited count replaced, for an annotation whose citations changed."""
-    return _ADDED_RE.sub(rf"\g<1>\g<2>\g<3>{cited}", detail)
-
-
 def scores_path(assessment_file: str | Path) -> Path:
     """The central_score sidecar of an assessment file: ``<file>.scores.tsv``."""
     return Path(f"{assessment_file}.scores.tsv")
