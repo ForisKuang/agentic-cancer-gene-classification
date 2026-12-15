@@ -1107,7 +1107,10 @@ Pieces:
   `triage/classes/triage.tsv`. Retracted abstracts are dropped from every
   evidence list, export-wide: a PMID that any gene record marks as retracted is
   dropped from every gene, whether cited as `PMID:<n>`, a bare numeric id or
-  inside a nested evidence object. `tags/` and `site/` are never read. Alias-noise reviews and
+  inside a nested evidence object. In the Dec-10 export the only marker is the
+  title: one starting with `Retracted:`, `[Retracted`, or the label
+  `Retracted Article` / `Retracted Note`. A retraction notice
+  (`Retraction: ...`) is not itself treated as a retracted paper. `tags/` and `site/` are never read. Alias-noise reviews and
   the triage `driver` column are kept only as `flagged_calls`, which consumers
   never use. Provenance the export does not record (code, prompt and config
   versions, blinding mode, literature cutoff, produced-at) is written as

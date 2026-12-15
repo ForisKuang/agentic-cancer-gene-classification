@@ -390,17 +390,27 @@ def _read_tsv(
 # --- record mapping -------------------------------------------------------------
 
 
+# "Retracted Article: ...", "[RETRACTED ARTICLE] ...", "Retracted Note. ...": the
+# label must end there (punctuation, a spaced dash or the end of the title), so
+# "Retracted articles in oncology" or "Retracted article citations ..." is not one.
+_RETRACTED_TITLE_RE = re.compile(
+    r"[\s\[({<\"'*]*retracted\s+(?:article|note)\s*(?:[:.;,\])}>\"'*]|[-\u2013\u2014]\s|$)",
+    re.IGNORECASE,
+)
+
+
 def is_retracted_item(item: Dict[str, Any]) -> bool:
     """Whether an ``items.abstracts[]`` entry is a retracted publication.
 
-    TODO(oncotagger-export): confirm the real marker against the export's
-    README_oncotagger_outputs_<date>.txt. The README says retracted abstracts
-    are still inside the records but this repo has no copy of it, so this checks
-    the plausible markers conservatively, in one place:
+    In the Dec-10 export the title is the only marker: its abstracts have no
+    ``retracted`` field and never the publication type "Retracted Publication".
+    ("Retraction Notice" does occur there, on retraction notices as well as on
+    some retracted papers, so it is not used.) The other two markers are kept for exports that have them:
     - a ``retracted`` (or ``is_retracted``) boolean;
     - ``publication_types`` / ``pub_types`` containing "Retracted Publication"
       (PubMed's publication type for a retracted article);
-    - a title starting with "Retracted:", "RETRACTED:" or "[Retracted".
+    - a title starting with "Retracted:" or "[Retracted" (any case), or with the
+      label "Retracted Article" / "Retracted Note" (``_RETRACTED_TITLE_RE``).
     """
     if item.get("retracted") is True or item.get("is_retracted") is True:
         return True
@@ -412,8 +422,10 @@ def is_retracted_item(item: Dict[str, Any]) -> bool:
             isinstance(v, str) and v.strip().lower() == "retracted publication" for v in values
         ):
             return True
-    title = str(item.get("title") or "").lstrip().lower()
-    return title.startswith(("retracted:", "[retracted"))
+    title = str(item.get("title") or "")
+    return title.lstrip().lower().startswith(("retracted:", "[retracted")) or bool(
+        _RETRACTED_TITLE_RE.match(title)
+    )
 
 
 def _abstract_items(record: Dict[str, Any]) -> List[Dict[str, Any]]:

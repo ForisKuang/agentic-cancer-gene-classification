@@ -181,6 +181,14 @@ def test_retracted_abstract_is_dropped_everywhere(tarball):
         {"pmid": "1", "title": "Retracted: something"},
         {"pmid": "1", "title": "  RETRACTED: something"},
         {"pmid": "1", "title": "[Retracted] something"},
+        {"pmid": "1", "title": "Retracted Article: something"},
+        {"pmid": "1", "title": "RETRACTED ARTICLE: something"},
+        {"pmid": "1", "title": "Retracted Note: something"},
+        {"pmid": "1", "title": " [RETRACTED ARTICLE] something"},
+        {"pmid": "1", "title": "(Retracted  article) something"},
+        {"pmid": "1", "title": "Retracted note. Something"},
+        {"pmid": "1", "title": "Retracted Article \u2013 something"},
+        {"pmid": "1", "title": "Retracted Article"},
     ],
 )
 def test_retraction_detector_markers(item):
@@ -191,6 +199,13 @@ def test_retraction_detector_markers(item):
     "item",
     [
         {"pmid": "1", "title": "Study of retracted-protein binding"},
+        {"pmid": "1", "title": "Retracted articles in oncology: a survey"},
+        {"pmid": "1", "title": "Retracted article citations persist for years"},
+        {"pmid": "1", "title": "Retracted article-level metrics"},
+        {"pmid": "1", "title": "Retracted notes and their readers"},
+        {"pmid": "1", "title": "Why cite a retracted article: a survey"},
+        {"pmid": "1", "title": "SYNTHETIC study of the retracted state"},
+        {"pmid": "1", "title": "Retraction Note: something"},  # the notice, not the paper
         {"pmid": "1", "retracted": False},
         {
             "pmid": "1",
@@ -691,6 +706,22 @@ def test_pmid_retracted_in_one_gene_is_dropped_from_every_gene(tmp_path):
     assert [entry["id"] for entry in noise.value] == ["PMID:91000013"]
     # Counted once per gene whose own abstracts cite it: SYNTHOT1 and SYNTHOT2.
     assert stats.retracted_pmids_dropped == 2
+
+
+@pytest.mark.parametrize("title", ["RETRACTED ARTICLE: SYNTHETIC x", "Retracted Note: SYNTHETIC x"])
+def test_retracted_article_title_drops_the_pmid_from_every_gene(tmp_path, title):
+    """The title is the only marker the real export has; here SYNTHOT1 carries it."""
+    def retitle(record):
+        for item in record["items"]["abstracts"]:
+            if item["pmid"] == "91000009":
+                for key in ("retracted", "is_retracted", "publication_types", "pub_types"):
+                    item.pop(key, None)
+                item["title"] = title
+
+    marked = _mutate_record("SYNTHOT1", retitle)
+    citing = _mutate_record("SYNTHOT2", _cite_retracted_pmid_without_marker)
+    path = build_tarball(tmp_path, mutate=lambda rel, data: citing(rel, marked(rel, data)))
+    assert all("91000009" not in r.model_dump_json() for r in _convert(path).values())
 
 
 def test_retraction_marker_after_the_citing_gene_still_applies(tmp_path):
