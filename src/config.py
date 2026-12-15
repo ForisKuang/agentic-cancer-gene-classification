@@ -219,8 +219,8 @@ class Settings(BaseSettings):
     assessment_mode_source: Literal["file", "mysql"] = "file"
     assessment_mode_db_producer: str = "oncotagger"
     # OncoTagger class policy (src/pipeline/oncotagger_policy.py), applied only
-    # to producer "oncotagger" records read from gene_assessments
-    # (ASSESSMENT_MODE_SOURCE=mysql). By the exact headline:
+    # to producer "oncotagger" records, from gene_assessments or a file alike.
+    # By the exact headline:
     # - at or above ONCOTAGGER_REUSE_MIN_CLASS: REUSE (assessment mode adopts
     #   OncoTagger's verdict and only writes the rationale);
     # - below it, at or above ONCOTAGGER_EVIDENCE_MIN_CLASS (and, if set,
@@ -230,7 +230,8 @@ class Settings(BaseSettings):
     oncotagger_reuse_min_class: str = "IIb"
     oncotagger_evidence_min_class: str = "IIIb"
     # None/unset: no score filter. Scores are percentile ranks within one
-    # export; each gene's row is compared only within its own export.
+    # export; each gene's row is compared only within its own export. An
+    # assessment file needs its <file>.scores.tsv sidecar for this filter.
     oncotagger_evidence_min_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     # Prefix for the gene_assessments / assessment_imports tables
     # (src/pipeline/assessment_store.py); empty in production.

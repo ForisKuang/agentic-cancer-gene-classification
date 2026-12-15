@@ -12,7 +12,8 @@ uncompressed) with one top directory ``oncotagger_outputs_<YYYYMMDD>/``:
 - ``triage/scores/scores.tsv`` (optional): per-gene stream 1, stream 2 and
   central scores. They are NOT part of the gene-assessment/1 record: they
   travel beside it (:class:`GeneScores`, :func:`iter_scored_assessments`) into
-  the ``gene_assessments`` score columns only. See :func:`_score_columns` for
+  the ``gene_assessments`` score columns and, with ``--write-scores``, the
+  central score into the JSONL's ``<out>.scores.tsv`` sidecar. See :func:`_score_columns` for
   the accepted headers and "Scores" in src/pipeline/assessment_store.py for
   what they mean.
 - ``tags/`` and ``site/``: never read. Tag calls partly reflect curated
@@ -85,7 +86,7 @@ member is accepted only if byte-identical.
 
 CLI::
 
-    python -m src.pipeline.oncotagger_import --tarball <path> --out <file.jsonl>
+    python -m src.pipeline.oncotagger_import --tarball <path> --out <file.jsonl> [--write-scores]
     python -m src.pipeline.oncotagger_import --tarball <path> --load-mysql
 """
 
@@ -871,7 +872,7 @@ def convert_record(
 
 @dataclass(frozen=True)
 class GeneScores:
-    """One gene's scores.tsv values (0-1, or None). Database columns only."""
+    """One gene's scores.tsv values (0-1, or None). Never part of the record."""
 
     stream1_score: Optional[float] = None
     stream2_score: Optional[float] = None
@@ -1144,7 +1145,40 @@ def write_jsonl(records: Iterable[GeneAssessment], out: Path) -> int:
 # --- CLI ------------------------------------------------------------------------
 
 
-async def _load_mysql(path: Path, info: ExportInfo, out: Optional[Path], stats: ConversionStats):
+def _collect_scores(
+    scored: Iterable[Tuple[GeneAssessment, GeneScores]], rows: List[Tuple[str, Optional[float]]]
+) -> Iterator[GeneAssessment]:
+    """The records only; each one's (assessment_id, central_score) is appended to ``rows``."""
+    for record, scores in scored:
+        rows.append((record.assessment_id, scores.central_score))
+        yield record
+
+
+def write_scores(rows: Iterable[Tuple[str, Optional[float]]], out: Path) -> Path:
+    """Atomically write ``out``'s central_score sidecar (oncotagger_policy.scores_path)."""
+    from src.pipeline.oncotagger_policy import SCORES_HEADER, scores_path
+
+    target = scores_path(out)
+    handle, tmp = _temp_beside(target)
+    try:
+        with handle:
+            handle.write("\t".join(SCORES_HEADER) + "\n")
+            for assessment_id, score in rows:
+                handle.write(f"{assessment_id}\t{'' if score is None else repr(score)}\n")
+            _promote(handle, tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return target
+
+
+async def _load_mysql(
+    path: Path,
+    info: ExportInfo,
+    out: Optional[Path],
+    stats: ConversionStats,
+    with_scores: bool = False,
+):
     """Load into MySQL; with ``out``, also write the JSONL from the same conversion.
 
     The JSONL goes to a uniquely named temp file beside ``out`` while the
@@ -1152,6 +1186,7 @@ async def _load_mysql(path: Path, info: ExportInfo, out: Optional[Path], stats: 
     ``load_export`` returns ``loaded``, i.e. after the staging table was swapped
     in and recorded. If conversion, staging, the swap or anything else fails,
     the temp file is removed and an existing ``out`` is left untouched.
+    ``with_scores`` also writes ``out``'s scores sidecar, after ``out`` itself.
     """
     from src.pipeline.assessment_store import AssessmentStore
 
@@ -1164,12 +1199,14 @@ async def _load_mysql(path: Path, info: ExportInfo, out: Optional[Path], stats: 
             return await store.load_export(info, iter_scored_assessments(path, info, stats))
         handle, tmp = _temp_beside(out)
         complete = []
+        score_rows: List[Tuple[str, Optional[float]]] = []
 
         def records() -> Iterator[Tuple[GeneAssessment, GeneScores]]:
             # One conversion feeds both MySQL and the JSONL temp file (the
             # JSONL gets the record only, never the scores).
             for record, scores in iter_scored_assessments(path, info, stats):
                 handle.write(record.model_dump_json() + "\n")
+                score_rows.append((record.assessment_id, scores.central_score))
                 yield record, scores
             # Runs when the store drains the iterator, i.e. on the next() call
             # after the final yield. Invariant: load_export's staging always
@@ -1192,7 +1229,9 @@ async def _load_mysql(path: Path, info: ExportInfo, out: Optional[Path], stats: 
             handle.close()
             tmp.unlink(missing_ok=True)
             tmp = None
-            write_jsonl(iter_assessments(path, info, stats), out)
+            write_jsonl(_collect_scores(iter_scored_assessments(path, info, stats), score_rows), out)
+        if with_scores:
+            write_scores(score_rows, out)
         return result
     finally:
         try:
@@ -1221,10 +1260,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Load the records into MySQL gene_assessments (staging table + swap)",
     )
+    parser.add_argument(
+        "--write-scores",
+        action="store_true",
+        help="With --out: also write <out>.scores.tsv (central_score per record), which file mode "
+        "needs when ONCOTAGGER_EVIDENCE_MIN_SCORE is set",
+    )
     parser.add_argument("--export-date", help="YYYYMMDD, if the file name does not carry it")
     args = parser.parse_args(argv)
     if not args.out and not args.load_mysql:
         parser.error("give --out, --load-mysql, or both")
+    if args.write_scores and not args.out:
+        parser.error("--write-scores needs --out")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     tarball = Path(args.tarball)
@@ -1234,7 +1281,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         with materialize(tarball) as (path, digest):
             info = export_info(path, digest, file_name=tarball.name, export_date=args.export_date)
             if args.load_mysql:
-                result = asyncio.run(_load_mysql(path, info, out, stats))
+                result = asyncio.run(_load_mysql(path, info, out, stats, args.write_scores))
                 print(
                     json.dumps(
                         {
@@ -1246,7 +1293,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 )
             else:
-                write_jsonl(iter_assessments(path, info, stats), out)
+                score_rows: List[Tuple[str, Optional[float]]] = []
+                write_jsonl(_collect_scores(iter_scored_assessments(path, info, stats), score_rows), out)
+                if args.write_scores:
+                    write_scores(score_rows, out)
                 print(
                     json.dumps(
                         {

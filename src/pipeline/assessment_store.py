@@ -16,7 +16,8 @@ Scores
 ``stream2_score`` and ``central_score``, with ``INDEX (export_id,
 central_score)``. They come from OncoTagger's ``triage/scores/scores.tsv`` and
 are database columns ONLY: they are not part of the gene-assessment/1 record
-(``record_json``) or the JSONL. ``load_export`` takes them as side metadata:
+(``record_json``) or the JSONL (file mode reads central_score from an optional
+sidecar, see src/pipeline/oncotagger_policy.py). ``load_export`` takes them as side metadata:
 each item may be a ``GeneAssessment`` or a ``(GeneAssessment, scores)`` pair
 where ``scores`` has those three attributes (oncotagger_import.GeneScores).
 NULL means no scores.tsv, no row for the gene, or a blank/NA value; other

@@ -32,6 +32,10 @@ class AssessmentFileError(RuntimeError):
     """The configured assessment file is missing, unreadable or invalid."""
 
 
+class AssessmentScoresError(AssessmentFileError):
+    """ONCOTAGGER_EVIDENCE_MIN_SCORE is set but the file's central scores are not usable."""
+
+
 @dataclass(frozen=True)
 class AssessmentIndex:
     path: str
@@ -198,7 +202,7 @@ def _index_settings() -> dict:
     )
 
 
-# path -> ((mtime_ns, size, *index settings), index)
+# path -> (signature, index): file and scores-sidecar stat, index and policy settings
 _INDEX_CACHE: Dict[str, Tuple[tuple, AssessmentIndex]] = {}
 
 
@@ -208,11 +212,14 @@ def get_assessment_index(path: str) -> AssessmentIndex:
         stat = Path(path).stat()
     except OSError as exc:
         raise AssessmentFileError(f"Assessment file not found: {path}") from exc
-    signature = (stat.st_mtime_ns, stat.st_size, *_index_settings().values())
+    signature = (
+        stat.st_mtime_ns, stat.st_size, _scores_stat(path), *_index_settings().values(), *_policy_settings()
+    )
     cached = _INDEX_CACHE.get(path)
     if cached is not None and cached[0] == signature:
         return cached[1]
     index = build_index(read_assessments(path), path=path, **_index_settings())
+    index = apply_oncotagger_policy(index, _file_metadata(index, path))
     logger.info(
         "Loaded %d usable gene assessment(s) from %s (ignored: %s)", len(index), path, index.ignored or "none"
     )
@@ -234,12 +241,18 @@ def load_assessment_index_for_run() -> Tuple[Optional[AssessmentIndex], Optional
         return None, "Assessment mode is enabled but no assessment file is configured; normal pipeline used."
     try:
         return get_assessment_index(path), None
+    except AssessmentScoresError as exc:
+        logger.error("Assessment scores unusable, falling back to the normal pipeline: %s", exc)
+        return None, (
+            "ONCOTAGGER_EVIDENCE_MIN_SCORE is set but the assessment file's central scores could not be "
+            "loaded; normal pipeline used for every gene."
+        )
     except AssessmentFileError as exc:
         logger.error("Assessment file unusable, falling back to the normal pipeline: %s", exc)
         return None, "Assessment file could not be loaded; normal pipeline used for every gene."
 
 
-# --- MySQL source (ASSESSMENT_MODE_SOURCE=mysql) ---------------------------------
+# --- OncoTagger class policy (file and MySQL sources) ------------------------------
 
 
 def _policy_settings() -> tuple:
@@ -258,8 +271,9 @@ def apply_oncotagger_policy(
     IGNORE records are removed (counted as ``oncotagger_ignored:<class>``, or
     ``oncotagger_ignored:<class>:score`` when only the score filter excluded
     them); EVIDENCE records stay, tagged in ``tiers``. Records of other
-    producers are left exactly as they are. Metadata contains the stored class,
-    export ID and score, keyed by assessment ID.
+    producers are left exactly as they are. Metadata contains the class, export
+    ID and central score, keyed by assessment ID: the stored columns for MySQL,
+    :func:`_file_metadata` for a file. This is the only place the policy is applied.
     """
     from src.pipeline import oncotagger_policy as policy
 
@@ -301,6 +315,68 @@ def apply_oncotagger_policy(
     return AssessmentIndex(
         path=index.path, by_hgnc=by_hgnc, by_symbol=by_symbol, ignored=ignored, tiers=tiers
     )
+
+
+def _scores_stat(path: str) -> Optional[tuple]:
+    """Cache-signature part for the scores sidecar; None when the score filter is off."""
+    from src.pipeline.oncotagger_policy import scores_path
+
+    if settings.oncotagger_evidence_min_score is None:
+        return None
+    try:
+        stat = scores_path(path).stat()
+    except OSError:
+        return ()
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _file_metadata(index: AssessmentIndex, path: str) -> Dict[str, tuple[Optional[str], str, Optional[float]]]:
+    """apply_oncotagger_policy's metadata for the OncoTagger records of a file.
+
+    The class is the record's own headline (None unless it is exactly one known
+    class; never derived from the bucket). Scores come from the sidecar, and only
+    when the score filter is set and a record is in the evidence class range. A
+    missing or malformed sidecar, one without a row for such a record, or one
+    with no score for any of them raises AssessmentScoresError: the filter
+    would otherwise silently drop every evidence record.
+    """
+    from src.pipeline import oncotagger_policy as policy
+
+    reuse_min, evidence_min, min_score = _policy_settings()
+    records = [r for r in index.by_symbol.values() if r.provenance.producer == policy.PRODUCER]
+    classes = {r.assessment_id: policy.headline(r) for r in records}
+    scores: Dict[str, Optional[float]] = {}
+    needed = [] if min_score is None else [
+        assessment_id for assessment_id, final_class in classes.items()
+        if policy.tier(final_class, None, reuse_min_class=reuse_min, evidence_min_class=evidence_min,
+                       evidence_min_score=None) == policy.EVIDENCE
+    ]
+    if needed:
+        sidecar = policy.scores_path(path)
+        try:
+            scores = policy.read_scores(sidecar)
+        except (OSError, ValueError) as exc:
+            raise AssessmentScoresError(
+                f"ONCOTAGGER_EVIDENCE_MIN_SCORE is set but {sidecar} is not usable ({exc}); write it with "
+                "oncotagger_import --write-scores, or unset the score filter"
+            ) from exc
+        missing = [assessment_id for assessment_id in needed if assessment_id not in scores]
+        if missing:
+            raise AssessmentScoresError(
+                f"{sidecar} has no row for {len(missing)} record(s) of {path}, first {missing[0]}; "
+                "it belongs to another export"
+            )
+        if all(scores[assessment_id] is None for assessment_id in needed):
+            raise AssessmentScoresError(
+                f"ONCOTAGGER_EVIDENCE_MIN_SCORE is set but {sidecar} has no score for any evidence-class record"
+            )
+    return {
+        r.assessment_id: (classes[r.assessment_id], r.provenance.run_id.split(":")[0], scores.get(r.assessment_id))
+        for r in records
+    }
+
+
+# --- MySQL source (ASSESSMENT_MODE_SOURCE=mysql) ---------------------------------
 
 # producer -> (signature, index); the signature changes whenever an import swaps rows in.
 _DB_INDEX_CACHE: Dict[str, Tuple[tuple, AssessmentIndex]] = {}

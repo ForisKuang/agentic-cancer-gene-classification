@@ -1,9 +1,11 @@
 """Class policy for OncoTagger records in assessment mode (README "OncoTagger import").
 
-Applies only to producer "oncotagger" records read from gene_assessments
-(ASSESSMENT_MODE_SOURCE=mysql); file mode and other producers are untouched.
-Each record's tier comes from its exact final class (the triage.tsv headline,
-``gene_assessments.final_class``):
+Applies to producer "oncotagger" records, whether read from gene_assessments
+(ASSESSMENT_MODE_SOURCE=mysql) or from an assessment file; both go through
+assessments.apply_oncotagger_policy. Other producers are untouched.
+Each record's tier comes from its exact final class, the triage.tsv headline:
+``gene_assessments.final_class`` in MySQL, ``decisions.bucket.subtypes`` (exactly
+``[headline]``, see :func:`headline`) in a file:
 
 - REUSE: at or above ONCOTAGGER_REUSE_MIN_CLASS (default IIb). Assessment
   mode as before: ACGC adopts the verdict and writes only the rationale
@@ -17,11 +19,18 @@ Each record's tier comes from its exact final class (the triage.tsv headline,
   filter, an unrecognised class). The record is dropped from the index, so the
   gene goes through the normal pipeline exactly as if no assessment existed. A
   low class is never evidence AGAINST a gene.
+
+central_score is not part of the gene-assessment/1 record. In MySQL it is a
+column; for a file it comes from an optional sidecar, ``<file>.scores.tsv``
+(:func:`scores_path`), written by ``oncotagger_import --write-scores``. It is read
+only when ONCOTAGGER_EVIDENCE_MIN_SCORE is set.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+import math
+from pathlib import Path
+from typing import Dict, Optional
 
 from src.config import ONCOTAGGER_CLASS_ORDER
 from src.models.gene_assessment import GeneAssessment
@@ -32,6 +41,37 @@ EVIDENCE = "evidence"
 IGNORE = "ignore"
 # matched_query_tiers value for papers added by the EVIDENCE tier.
 EVIDENCE_QUERY_TIER = "oncotagger_evidence"
+# Header of the scores sidecar; one row per record, blank central_score = none.
+SCORES_HEADER = ("assessment_id", "central_score")
+
+
+def scores_path(assessment_file: str | Path) -> Path:
+    """The central_score sidecar of an assessment file: ``<file>.scores.tsv``."""
+    return Path(f"{assessment_file}.scores.tsv")
+
+
+def read_scores(path: Path) -> Dict[str, Optional[float]]:
+    """assessment_id -> central_score (None: no score). ValueError if malformed."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines or tuple(lines[0].split("\t")) != SCORES_HEADER:
+        raise ValueError(f"the header must be {', '.join(SCORES_HEADER)}")
+    scores: Dict[str, Optional[float]] = {}
+    for number, line in enumerate(lines[1:], start=2):
+        cells = line.split("\t")
+        if len(cells) != 2 or not cells[0]:
+            raise ValueError(f"line {number} is not assessment_id<TAB>central_score")
+        if cells[0] in scores:
+            raise ValueError(f"line {number} repeats {cells[0]}")
+        score = None
+        if cells[1]:
+            try:
+                score = float(cells[1])
+            except ValueError:
+                score = math.nan
+            if not 0 <= score <= 1:  # also false for nan
+                raise ValueError(f"line {number}: {cells[1]!r} is not a score in [0, 1]")
+        scores[cells[0]] = score
+    return scores
 
 
 def headline(record: GeneAssessment) -> Optional[str]:

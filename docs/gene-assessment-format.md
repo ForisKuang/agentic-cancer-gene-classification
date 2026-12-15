@@ -101,7 +101,7 @@ decision; see README "Using OncoTagger records in assessment mode"). The OncoTag
 | `bucket.value` | `I` \| `II` \| `III` \| `IV` | I: drug target with a phase ≥2 trial or FDA label/CDx. II: biomarker with ≥1 clinical trial or ≥5 large observational studies. III: functional/model evidence or ≥2 relevant cancer abstracts. IV: none of these. |
 | `bucket.rule` | string | The rule that set the bucket, as text. |
 | `bucket.rule_id` | string? | Stable rule identifier, if the producer has one. |
-| `bucket.subtypes` | string[] | Producer subtypes. Informational only. |
+| `bucket.subtypes` | string[] | Producer subtypes. Informational, except that ACGC routes OncoTagger records by their exact class, `[headline]` (README "Using OncoTagger records in assessment mode"). |
 | `bucket.supporting_ids` | EvidenceId[] | |
 | `cancer_relevant` | bool | **Must equal `bucket.value != "IV"`.** The validator enforces this. |
 | `actionable.value` | bool \| null | **Required key.** `null` means "not decided", never "false". |
@@ -215,6 +215,11 @@ Assessment mode is off by default. It is controlled by these settings (environme
 A file that cannot be read or validated is rejected whole (for example a truncated gzip, a Parquet
 file without `record_json`, or an invalid record). Every gene then goes through the normal pipeline,
 and the run carries a warning.
+
+OncoTagger records, from a file or MySQL, are first routed by their exact class: strong classes
+follow the steps below, middle classes only contribute papers to the normal pipeline, and weak or
+unknown classes are ignored (README, "Using OncoTagger records in assessment mode"). Other
+producers' usable records always follow the steps below.
 
 For a gene that has a usable record, in either annotation mode:
 

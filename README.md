@@ -1125,8 +1125,9 @@ Pieces:
 - **Scores.** `triage/scores/scores.tsv`, if the export has it, fills three
   nullable `DOUBLE` columns of `gene_assessments`: `stream1_score`,
   `stream2_score` and `central_score` (indexed with `export_id`). They are
-  database columns only: they are not part of the `gene-assessment/1` record
-  and never appear in the JSONL. Exactly two header spellings are accepted,
+  not part of the `gene-assessment/1` record and never appear in the JSONL;
+  `--write-scores` puts `central_score` in a separate sidecar file beside it
+  (see "Using OncoTagger records in assessment mode"). Exactly two header spellings are accepted,
   `s1_score`/`s2_score`/`central` (older runs) and
   `stream1_score`/`stream2_score`/`central_score` (the Dec-3 download); any
   other header set fails the import and the error lists the headers found.
@@ -1196,7 +1197,7 @@ record (the default 64 MiB does).
 | `ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS` | `""` | Comma-separated producers whose `blinding_mode: "unknown"` records pass the full-blinding gate (see below). |
 | `ONCOTAGGER_REUSE_MIN_CLASS` | `IIb` | Lowest OncoTagger class whose verdict is reused. |
 | `ONCOTAGGER_EVIDENCE_MIN_CLASS` | `IIIb` | Lowest class whose papers are used as evidence. Must be at or below the reuse floor. |
-| `ONCOTAGGER_EVIDENCE_MIN_SCORE` | unset | Optional `central_score` minimum for the evidence tier (0-1). Unset: no score filter. |
+| `ONCOTAGGER_EVIDENCE_MIN_SCORE` | unset | Optional `central_score` minimum for the evidence tier (0-1). Unset: no score filter. With an assessment file it needs the `<file>.scores.tsv` sidecar. |
 
 These are annotation-service settings (they act when genes are annotated), not
 sync-job settings. An unknown class, an evidence floor above the reuse floor, or
@@ -1206,7 +1207,7 @@ a score outside [0, 1] stops the service at startup.
 
 Assessment mode itself still needs `ASSESSMENT_MODE_ENABLED=true` (see
 [docs/gene-assessment-format.md](docs/gene-assessment-format.md#how-acgc-consumes-it-assessment-mode))
-and `ASSESSMENT_MODE_SOURCE=mysql`.
+and either `ASSESSMENT_MODE_SOURCE=mysql` or `ASSESSMENT_MODE_FILE=<converted JSONL>`.
 
 **Blinding.** The export records no blinding mode, so every OncoTagger record has
 `blinding_mode: "unknown"`, and the default
@@ -1219,18 +1220,31 @@ listed producers whose blinding is `unknown`; a record that says
 ignored. Prefer this over `ASSESSMENT_MODE_REQUIRE_FULL_BLINDING=false`, which
 drops the gate for every producer.
 
-**Class policy.** For `oncotagger` records read from `gene_assessments`, the
-exact class (`final_class`, the triage.tsv headline; order Ia > Ib > IIa > IIb >
+**Class policy.** For `oncotagger` records, read from `gene_assessments` or from
+an assessment file, the exact class (the triage.tsv headline: `final_class` in
+MySQL, the single entry of `decisions.bucket.subtypes` in a file; order Ia > Ib > IIa > IIb >
 IIIa > IIIb > IIIc > IV) picks one of three tiers:
 
 | Tier | Classes (defaults) | What ACGC does |
 |---|---|---|
 | REUSE | at or above `ONCOTAGGER_REUSE_MIN_CLASS` (Ia, Ib, IIa, IIb) | Adopts OncoTagger's verdict and only writes the rationale (assessment mode as before). |
 | EVIDENCE | below that, at or above `ONCOTAGGER_EVIDENCE_MIN_CLASS` (IIIa, IIIb), and `central_score >= ONCOTAGGER_EVIDENCE_MIN_SCORE` if that is set | Runs its normal pipeline. The record's decision-supporting PMIDs are fetched from PubMed (retracted and unknown ones dropped, at most `ASSESSMENT_MODE_MAX_PAPERS`) and join the retrieved papers as candidates. ACGC ranks, selects and decides the class itself; an info flag `oncotagger_evidence_context` says so. These genes skip the normal gene cache, so that cache never depends on assessment mode. OncoTagger's levels and trial IDs are not passed to the model. |
-| IGNORE | everything else (IIIc, IV) | No effect: the gene is annotated exactly as if there were no record. A low class is never evidence that a gene is not a cancer gene. |
+| IGNORE | everything else (IIIc, IV, or a record without exactly one known class) | No effect: the gene is annotated exactly as if there were no record. A low class is never evidence that a gene is not a cancer gene. |
 
-The policy applies only to `oncotagger` rows read from MySQL; an assessment
-file, and other producers, behave as before (every usable record is reused).
+Both sources go through the same code, so the same records get the same tiers.
+(Before this, a file skipped the policy and every usable OncoTagger verdict was
+reused, whatever its class.) Records from other producers are not tiered: every
+usable one is reused. A missing or unknown class is never guessed from the bucket.
+
+With a file, `central_score` comes from `<file>.scores.tsv` (columns
+`assessment_id`, `central_score`; blank means no score), which
+`oncotagger_import --out <file> --write-scores` writes. It is read only when
+`ONCOTAGGER_EVIDENCE_MIN_SCORE` is set and the file has evidence-class records.
+If it is then missing, malformed, lacks a row for one of those records, or has
+no score for any of them, the file is refused: the error is logged and every
+gene gets the normal pipeline with a run warning naming the setting (the
+benchmark stops instead). A record whose own score is blank is ignored, as in
+MySQL.
 
 **Scores.** Within one export each class occupies its own `central_score` band.
 In the Dec-3 export: I 0.8–1.0, II 0.6–0.8, IIIa/IIIb 0.4–0.6, IIIc 0.2–0.4,
@@ -1262,6 +1276,11 @@ python -m src.pipeline.oncotagger_import \
   --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz \
   --out oncotagger-assessments-20261101-gene-assessment-1.jsonl
 
+# Also write central_score to <out>.scores.tsv (needed only for ONCOTAGGER_EVIDENCE_MIN_SCORE)
+python -m src.pipeline.oncotagger_import \
+  --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz \
+  --out oncotagger-assessments-20261101-gene-assessment-1.jsonl --write-scores
+
 # Load into MySQL gene_assessments (staging table + atomic swap)
 python -m src.pipeline.oncotagger_import \
   --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz --load-mysql
@@ -1275,6 +1294,7 @@ python -m src.pipeline.oncotagger_import \
 `--export-date YYYYMMDD` is needed only if the file was renamed. `--out` is
 written to a uniquely named temp file beside it and renamed into place only
 when complete; with `--load-mysql` only after MySQL has published the export.
+The `--write-scores` sidecar is written the same way, after `--out`.
 On any failure an existing `--out` file is left untouched. Each run prints a
 summary: records written, exact duplicates skipped, retracted PMIDs dropped,
 records whose class disagreed with the headline, genes without scores, and

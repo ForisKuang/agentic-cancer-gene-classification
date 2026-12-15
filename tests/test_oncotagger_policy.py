@@ -76,7 +76,9 @@ def test_exemption_setting_is_parsed_and_used(monkeypatch, oncotagger_records, t
     monkeypatch.setattr(s, "assessment_mode_require_full_blinding", True)
     assessments._INDEX_CACHE.clear()
     try:
-        assert len(assessments.get_assessment_index(str(path))) == 4
+        # All four pass the gate; the class policy then ignores the class IV record.
+        index = assessments.get_assessment_index(str(path))
+        assert len(index) == 3 and index.ignored == {"oncotagger_ignored:IV": 1}
         # The setting is part of the cache signature: turning it off takes effect.
         monkeypatch.setattr(s, "assessment_mode_allow_unknown_blinding_producers", "")
         assert len(assessments.get_assessment_index(str(path))) == 0
@@ -314,13 +316,175 @@ async def test_db_index_applies_policy_and_reads_scores_in_each_snapshot(
     assert FakeDBStore.score_reads == 2 and sorted(index.by_symbol) == ["SYNTHOT1"]
 
 
-async def test_file_mode_is_untouched_by_the_policy(mysql_mode, monkeypatch, tmp_path):
+# --- the same policy for an assessment file (ASSESSMENT_MODE_SOURCE=file) ----------
+
+
+def _use_file(monkeypatch, tmp_path, records, scores=None):
+    """Point assessment mode at a JSONL of ``records``; ``scores`` writes the sidecar."""
     path = tmp_path / "records.jsonl"
-    path.write_text("".join(r.model_dump_json() + "\n" for r in FakeDBStore.records))
-    monkeypatch.setattr(mysql_mode, "assessment_mode_source", "file")
-    monkeypatch.setattr(mysql_mode, "assessment_mode_file", str(path))
-    index, _ = await assessments.load_assessment_index_for_run_async()
-    assert len(index) == 4 and index.tiers == {}  # IIIc and IV still reused, as before
+    path.write_text("".join(r.model_dump_json() + "\n" for r in records))
+    if scores is not None:
+        oi.write_scores(((r.assessment_id, scores.get(r.assessment_id)) for r in records), path)
+    monkeypatch.setattr(assessments.settings, "assessment_mode_source", "file")
+    monkeypatch.setattr(assessments.settings, "assessment_mode_file", str(path))
+    return path
+
+
+def _routing(index):
+    return ({symbol: (r.assessment_id, index.tier(r)) for symbol, r in index.by_symbol.items()},
+            set(index.by_hgnc), index.ignored)
+
+
+@pytest.mark.parametrize("min_score", [None, 0.5])
+@pytest.mark.parametrize("classes", [
+    ("IIb", "IIIa", "IIIc", "IV"), ("Ia", "IIIb", "IIIa", "IIIb"), ("Ib", "IIa", "IIIa", "IIIc"),
+])  # fmt: skip
+async def test_file_and_mysql_route_the_same_records_identically(
+    mysql_mode, monkeypatch, tmp_path, oncotagger_records, classes, min_score
+):
+    records = [_as_class(r, c) for r, c in zip(oncotagger_records, classes)]
+    # SYNTHOT2 below the cutoff, SYNTHOT4 without a score.
+    scores = dict(zip((r.assessment_id for r in records), (0.9, 0.49, 0.5, None)))
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", min_score)
+    FakeDBStore.records, FakeDBStore.scores = records, scores
+    from_mysql, _ = await assessments.load_assessment_index_for_run_async()
+    _use_file(monkeypatch, tmp_path, records, scores)
+    from_file, warning = await assessments.load_assessment_index_for_run_async()
+    assert warning is None and from_file.path.endswith("records.jsonl")
+    assert _routing(from_file) == _routing(from_mysql)
+
+
+@pytest.mark.parametrize("subtypes", [[], ["IIc"], ["iiia"], ["Ia", "Ib"]])
+def test_file_record_without_exactly_one_known_class_is_ignored(
+    mysql_mode, monkeypatch, tmp_path, classed, subtypes
+):
+    data = classed[0].model_dump(mode="json")
+    data["decisions"]["bucket"]["subtypes"] = subtypes  # bucket II is still there, and not used
+    path = _use_file(monkeypatch, tmp_path, [GeneAssessment.model_validate(data), classed[1]])
+    index = assessments.get_assessment_index(str(path))
+    assert sorted(index.by_symbol) == ["SYNTHOT2"]
+    assert index.ignored == {"oncotagger_ignored:unknown_class": 1}
+
+
+def test_file_policy_settings_are_part_of_the_cache_key(mysql_mode, monkeypatch, tmp_path, classed):
+    path = _use_file(monkeypatch, tmp_path, classed)
+    index = assessments.get_assessment_index(str(path))
+    assert assessments.get_assessment_index(str(path)) is index
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_class", "IV")
+    assert len(assessments.get_assessment_index(str(path))) == 4
+
+
+def test_file_score_filter_reads_the_sidecar_and_notices_changes(
+    mysql_mode, monkeypatch, tmp_path, classed
+):
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)
+    two = classed[1].assessment_id
+    path = _use_file(monkeypatch, tmp_path, classed, {two: 0.49})
+    index = assessments.get_assessment_index(str(path))
+    assert sorted(index.by_symbol) == ["SYNTHOT1"]
+    assert index.ignored["oncotagger_ignored:IIIa:score"] == 1
+    oi.write_scores([(two, 0.5)], path)
+    assert sorted(assessments.get_assessment_index(str(path)).by_symbol) == ["SYNTHOT1", "SYNTHOT2"]
+
+
+@pytest.mark.parametrize(
+    ("sidecar", "message"),
+    [
+        (None, "is not usable"),
+        ("gene\tcentral\n", "header must be"),
+        ("assessment_id\tcentral_score\n{two}\t1.5\n", "not a score in"),
+        ("assessment_id\tcentral_score\n{two}\tnan\n", "not a score in"),
+        ("assessment_id\tcentral_score\n{two}\t0.5\n{two}\t0.6\n", "repeats"),
+        ("assessment_id\tcentral_score\n{two}\n", "is not assessment_id"),
+        ("assessment_id\tcentral_score\noncotagger:20200101:HGNC:1\t0.5\n", "another export"),
+        ("assessment_id\tcentral_score\n{two}\t\n", "no score for any"),
+    ],
+)
+async def test_score_filter_without_usable_scores_fails_loudly(
+    mysql_mode, monkeypatch, tmp_path, classed, sidecar, message
+):
+    path = _use_file(monkeypatch, tmp_path, classed)
+    if sidecar is not None:
+        policy.scores_path(path).write_text(sidecar.format(two=classed[1].assessment_id))
+    # Without the filter the sidecar is never read.
+    assert len(assessments.get_assessment_index(str(path))) == 2
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)
+    with pytest.raises(assessments.AssessmentScoresError, match=message):
+        assessments.get_assessment_index(str(path))
+    index, warning = await assessments.load_assessment_index_for_run_async()
+    assert index is None and "ONCOTAGGER_EVIDENCE_MIN_SCORE" in warning
+
+
+def test_score_filter_needs_no_sidecar_without_evidence_class_records(
+    mysql_mode, monkeypatch, tmp_path, classed
+):
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)
+    path = _use_file(monkeypatch, tmp_path, [classed[0], classed[3]])  # IIb, IV
+    assert sorted(assessments.get_assessment_index(str(path)).by_symbol) == ["SYNTHOT1"]
+
+
+def test_other_producers_in_a_file_are_reused_whatever_their_class(
+    mysql_mode, monkeypatch, tmp_path, classed
+):
+    other = [_as_class(r, r.decisions.bucket.subtypes[0], producer="other-assessor") for r in classed]
+    monkeypatch.setattr(mysql_mode, "assessment_mode_allow_unknown_blinding_producers", "other-assessor")
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)  # no sidecar needed
+    path = _use_file(monkeypatch, tmp_path, other)
+    index = assessments.get_assessment_index(str(path))
+    assert len(index) == 4 and index.tiers == {} and index.ignored == {}
+
+
+async def test_mysql_fallback_to_a_file_is_routed_too(mysql_mode, monkeypatch, tmp_path, classed):
+    _use_file(monkeypatch, tmp_path, classed)
+    monkeypatch.setattr(mysql_mode, "assessment_mode_source", "mysql")
+    FakeDBStore.records = []  # no rows: falls back to the file
+    index, warning = await assessments.load_assessment_index_for_run_async()
+    assert "file was used instead" in warning
+    assert index.tiers == {classed[1].assessment_id: "evidence"} and len(index) == 2
+
+
+def test_write_scores_cli_round_trips_the_export_scores(tmp_path, capsys):
+    tarball = build_tarball(tmp_path / "export")
+    out = tmp_path / "out" / "records.jsonl"
+    assert oi.main(["--tarball", str(tarball), "--out", str(out)]) == 0
+    assert [p.name for p in out.parent.iterdir()] == ["records.jsonl"]  # opt-in only
+    plain = out.read_bytes()
+    assert oi.main(["--tarball", str(tarball), "--out", str(out), "--write-scores"]) == 0
+    assert out.read_bytes() == plain
+    assert sorted(p.name for p in out.parent.iterdir()) == ["records.jsonl", "records.jsonl.scores.tsv"]
+    info = oi.export_info(tarball, oi.sha256_file(tarball))
+    assert policy.read_scores(policy.scores_path(out)) == {
+        record.assessment_id: scores.central_score
+        for record, scores in oi.iter_scored_assessments(tarball, info)
+    }
+    with pytest.raises(SystemExit):
+        oi.main(["--tarball", str(tarball), "--load-mysql", "--write-scores"])
+
+
+@pytest.mark.parametrize("status", ["loaded", "already_loaded"])
+def test_write_scores_with_load_mysql(tmp_path, monkeypatch, status):
+    class LoadStore:
+        @classmethod
+        async def create(cls):
+            return cls()
+
+        async def ensure_schema(self):
+            pass
+
+        async def load_export(self, info, records):
+            count = len(list(records)) if status == "loaded" else 0
+            return assessment_store.LoadResult(info.export_id, status, count)
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(assessment_store, "AssessmentStore", LoadStore)
+    tarball = build_tarball(tmp_path / "export")
+    out = tmp_path / "out" / "records.jsonl"
+    argv = ["--tarball", str(tarball), "--load-mysql", "--out", str(out), "--write-scores"]
+    assert oi.main(argv) == 0
+    scores = policy.read_scores(policy.scores_path(out))
+    assert len(scores) == 4 and scores["oncotagger:20261101:HGNC:999102"] == 0.4721
 
 
 # --- end to end through run_pipeline ---------------------------------------------
@@ -581,3 +745,23 @@ async def test_non_oncotagger_producer_in_mysql_is_reused_whatever_its_class(
     monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.8)
     assert await assessments.get_db_assessment_index("other-assessor") is index
     assert FakeDBStore.score_reads == 0
+
+
+@pytest.mark.parametrize("gene", ["SYNTHOT1", "SYNTHOT2", "SYNTHOT3", "SYNTHOT4"])
+async def test_each_route_gives_the_same_result_from_a_file_and_from_mysql(
+    mysql_mode, pipeline, monkeypatch, tmp_path, classed, gene
+):
+    from_mysql = _comparable(_one(await orchestrator.run_pipeline([gene], run_store=_RunStore())))
+    seen_mysql = {key: list(value) for key, value in pipeline.items()}
+    for value in pipeline.values():
+        value.clear()
+    _use_file(monkeypatch, tmp_path, classed)
+    from_file = _comparable(_one(await orchestrator.run_pipeline([gene], run_store=_RunStore())))
+    if from_mysql.get("cached_at"):
+        from_mysql = {**from_mysql, "cached_at": None, "last_pubmed_checked_at": None}
+        from_file = {**from_file, "cached_at": None, "last_pubmed_checked_at": None}
+    assert from_file == from_mysql and pipeline == seen_mysql
+    route = {"SYNTHOT1": "reuse", "SYNTHOT2": "evidence"}.get(gene, "ignore")
+    assert bool(pipeline["from_assessment"]) == (route == "reuse")
+    assert bool(pipeline["efetched"]) == (route == "evidence")
+    assert bool(pipeline["prompts"]) == (route != "reuse")
