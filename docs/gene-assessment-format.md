@@ -353,14 +353,17 @@ planned route.
 
 An `evidence_only` gene is only influenced by OncoTagger if at least one of its papers joined the
 candidate papers and ACGC's own search had not already found it. `per_gene_report` gives its
-`route_taken` (`evidence_only` with such new papers, `evidence_no_papers` without), `candidate_papers`,
+`route_taken` (`evidence_only` with such new papers, `evidence_no_papers` without, `annotation_failed`
+if the annotation is an error), `candidate_papers`,
 `oncotagger_papers_added` (new ones only), `oncotagger_papers_already_retrieved` (found by ACGC's own
 search too), `oncotagger_papers_cited` (of the new ones) and `evidence_outcome`: `papers_added`,
 `papers_already_retrieved` (no new one), `papers_not_used` (fetched, but the gene was finished before
-they were added, e.g. by `skip_literature_for_oncokb`), `no_papers_listed`, `no_usable_papers`,
-`fetch_failed` or `annotation_failed`.
-`evidence_without_papers` maps each gene that got none to the reason (`evidence_fetch_failed` is its
-`fetch_failed` subset), and `by_route.evidence_only` lists the genes with and without papers. Timings
+they were added, e.g. by `skip_literature_for_oncokb`), `no_papers_listed`, `no_usable_papers` or
+`fetch_failed`. These always repeat the gene's flag; whether the annotation failed is the separate
+`annotation_failed` field. `evidence_without_papers` maps each gene that got none to the reason,
+`evidence_annotation_failed` lists the failed genes (in neither the "with" nor the "without" list),
+and `evidence_fetch_failed` every gene with that outcome. `by_route.evidence_only` lists the genes
+with papers, without papers and failed. Timings
 the run did not record are `null` (printed `n/a`), not 0.
 
 The preflight's `planned_llm_calls` counts, per arm, the first call of each step (rationale, synthesis,
