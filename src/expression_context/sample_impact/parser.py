@@ -10,7 +10,7 @@ from ..sample_runs.models import SAMPLE_ID_PATTERN, SampleRunRecord
 from ..sample_runs.multipart import FormPart
 from ..sample_runs.parser import ParseLimits, _records, decompress
 from .models import CALLS, CNA, SV, ImpactRecord, Mutation, merge_gene
-from .symbols import GENES, canonical, resolve
+from .symbols import GENES, canonical, cdkn2a_reason, resolve
 
 LIMITS = ParseLimits(max_columns=50000)
 PREFIX = re.compile(r"^(P-?[0-9]+|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4})(?:[-_.]|$)", re.I)
@@ -32,8 +32,13 @@ def _symbol(row, entrez, line, prefix="", *, mutation=False):
     raw = row.get(prefix + "Hugo_Symbol", "")
     number = row.get(prefix + "Entrez_Gene_Id")
     mapped = entrez.get(number) if number and number not in ("NA", "0") else None
+    sequence = mutation or bool(prefix)
+    if number == "1029" and sequence:
+        mapped = "CDKN2A"
+    if sequence and raw and cdkn2a_reason(raw, mapped):
+        return raw, None, mapped == "CDKN2A"
     if raw and raw.upper() not in ("NA", "UNKNOWN"):
-        gene = resolve(raw, mutation=mutation, mapped=mapped)
+        gene = resolve(raw, sequence=sequence, mapped=mapped)
         mismatch = bool(raw.upper() in GENES and mapped and canonical(mapped) != gene)
         return gene, raw if gene != raw else None, mismatch
     if mapped:
@@ -155,7 +160,8 @@ def _table(kind, text, sample, entrez):
                 value = row[sample if matrix else "Value"]
                 if value == "NA":
                     continue
-                covered.add(gene)
+                if not mismatch:
+                    covered.add(gene)
                 if value == "0":
                     zeros.setdefault(gene, []).append((source, mismatch))
                 else:
@@ -202,7 +208,7 @@ def _table(kind, text, sample, entrez):
                 source: gene for gene, rows in zeros.items() for source, _ in rows if source
             },
             covered_genes=sorted(covered),
-            status="assessed" if covered else "not_assessed",
+            status="assessed" if covered or findings else "not_assessed",
         )
     return section
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 
 from .models import CNA, SV, Annotation, ImpactRecord, Mutation
-from .symbols import GENES, P14
+from .symbols import GENES, cdkn2a_reason
 
 BASE = "https://www.oncokb.org/api/v1/annotate/"
 DEADLINE = 30
@@ -47,8 +47,20 @@ PROTEIN = re.compile(
 def _skip_reason(item, tumour):
     if isinstance(item, CNA) and item.change == "conflicting":
         return "conflicting"
-    if isinstance(item, Mutation) and (item.source_gene or item.gene).upper() in P14:
-        return "p14arf_reading_frame"
+    if isinstance(item, SV):
+        pairs = [(item.gene1, item.source_gene1), (item.gene2, item.source_gene2)]
+    else:
+        pairs = [(item.gene, item.source_gene)]
+        if isinstance(item, CNA):
+            pairs.extend((item.gene, s.gene) for s in item.sources)
+    for gene, source in pairs:
+        if gene:
+            for name in (gene, source):
+                if name and (
+                    reason := cdkn2a_reason(name, "CDKN2A" if item.gene_id_mismatch else gene)
+                ):
+                    if reason == "p14arf_reading_frame" or not item.gene_id_mismatch:
+                        return reason
     if item.gene_id_mismatch:
         return "gene_id_mismatch"
     if (
@@ -106,11 +118,7 @@ def prepare(record: ImpactRecord, token: str | None):
     code = record.oncotree_code
     record.oncokb_tumor_type = code if code in TUMOURS else PRECURSORS.get(code)
     for item in _items(record):
-        caution = (
-            item.frame
-            if isinstance(item, SV) and item.frame in ("antisense", "out_of_frame", "mid_exon")
-            else None
-        )
+        caution = item.oncokb.caution if isinstance(item, SV) else None
         reason = _skip_reason(item, record.oncokb_tumor_type) or (
             "pending" if token else "disabled"
         )
@@ -143,6 +151,7 @@ async def _request(client, endpoint, batch, budget):
             for item, _ in batch:
                 item.oncokb.reason = "request_limit"
             return
+        retryable = False
         delay = 0.15
         try:
             response = await client.post(endpoint, json=[payload for _, payload in batch])
@@ -151,6 +160,7 @@ async def _request(client, endpoint, batch, budget):
                 await _request(client, endpoint, batch[:middle], budget)
                 await _request(client, endpoint, batch[middle:], budget)
                 return
+            retryable = response.status_code == 429 or response.status_code >= 500
             if response.status_code == 429:
                 delay = max(0, float(response.headers.get("Retry-After", delay)))
             elif response.status_code < 500:
@@ -164,14 +174,14 @@ async def _request(client, endpoint, batch, budget):
                     return
                 break
         except httpx.TransportError:
-            pass
+            retryable = True
         except (ValueError, httpx.HTTPError):
             break
         if not attempt:
             await asyncio.sleep(delay)
     for item, _ in batch:
         item.oncokb.reason = "annotation_failed"
-        item.oncokb.retryable = False
+        item.oncokb.retryable = retryable
 
 
 async def annotate(record: ImpactRecord, token: str | None):

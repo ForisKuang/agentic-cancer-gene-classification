@@ -32,11 +32,31 @@ P14 = {"CDKN2AP14ARF", "P14ARF"}
 P16 = {"CDKN2AP16INK4A", "P16INK4A"}
 
 
-def resolve(symbol: str, *, mutation: bool = False, mapped: str | None = None) -> str:
+def cdkn2a_reason(source: str, target: str | None) -> str | None:
+    """Only allow known CDKN2A names to inherit its reading frame."""
+    key = source.upper()
+    if (
+        not key
+        or key == "CDKN2A"
+        or key in P16 | {"P16", "INK4A"}
+        or (target == "CDKN2A" and _previous().get(key) == "CDKN2A")
+    ):
+        return None
+    if target == "CDKN2A" or key not in GENES:
+        if "ARF" in key or "P14" in key:
+            return "p14arf_reading_frame"
+        if target == "CDKN2A":
+            return "gene_id_mismatch"
+    return None
+
+
+def resolve(symbol: str, *, sequence: bool = False, mapped: str | None = None) -> str:
     """Keep non-symbol text local even if the row also contains an Entrez ID."""
     key = symbol.upper()
+    if sequence and cdkn2a_reason(symbol, mapped):
+        return symbol
     if key in P14:
-        return symbol if mutation else "CDKN2A"
+        return "CDKN2A"
     if key in P16:
         return "CDKN2A"
     if key in GENES:

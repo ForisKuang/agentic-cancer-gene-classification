@@ -744,9 +744,9 @@ def test_mismatch_and_odd_values(paired, outbound, monkeypatch):
 @pytest.mark.parametrize(
     "phrase",
     [
-        "not predicted to be in frame",
+        "not in-frame",
         "non in-frame",
-        "is not an in-frame fusion",
+        "not in frame",
         "out of reading frame",
         "frameshift",
     ],
@@ -772,12 +772,14 @@ def test_same_gene_caution_and_source(paired, outbound):
 
 
 def test_more_identifier_patterns(paired):
-    safe = "chr17 41245466 chr2: 29446394 chr16:g. 81934177 MAP-4-ALK"
+    safe = "chr17 41245466 chr2: 29446394 chr16:g. 81934177 MAP-4-ALK bp41245466 bp_41245466 chr2p29446394 dup2345678"
     text = SV.replace(
-        "Fusion", safe + " DMP-0001234 P_0001234_T01 MRNs 35012345 MRN is 35012345 xP-0001234-T01"
+        "Fusion",
+        safe
+        + " DMP-0001234 P_0001234_T01 MRNs 35012345 MRN is 35012345 xP-0001234-T01 DMP_0001234 DMP0001234 MRN was 12345 MRN number 12345 MRN no. 12345 MRN#12345 MRN:12345",
     )
     desc = put(paired, {"sv": ("x", text)}).json()["svs"]["findings"][0]["description"]
-    assert desc.startswith(safe) and "0001234" not in desc and "35012345" not in desc
+    assert desc == safe + " [redacted]" * 12
 
 
 @pytest.mark.parametrize("stop", ["deadline", "request_limit"])
@@ -816,3 +818,99 @@ def test_json_alias_calls_without_values(paired, outbound):
     call["sources"][0]["change"] = "amplification"
     assert put(paired, doc=result).status_code == 422
     assert len(outbound) == 1
+
+
+def test_cdkn2a_allowlist(paired, outbound, monkeypatch):
+    from src.expression_context.sample_runs.gene_map import GeneMapper
+
+    async def mapper():
+        return GeneMapper.build("test", [("CDKN2A", 1029)])
+
+    monkeypatch.setattr(paired.service, "gene_mapper", mapper)
+    blocked = ["p14-ARF", "ARF", "CDKN2A-p14ARF", "p14", "p19ARF", "CDKN2A.p14ARF", "OTHER", "BRAF"]
+    allowed = ["", "CDKN2A", "p16", "INK4A", "p16INK4A", "CDKN2Ap16INK4A", "CDKN2", "MLM"]
+    rows = [
+        "Hugo_Symbol\tEntrez_Gene_Id\tTumor_Sample_Barcode\tHGVSp_Short\tVariant_Classification"
+    ]
+    rows.extend(f"{g}\t1029\t{DNA}\tp.R58*\tnonsense" for g in blocked + allowed)
+    calls = put(paired, {"maf": ("x", "\n".join(rows))}).json()["mutations"]["findings"]
+    assert [c["gene"] for c in calls] == blocked + ["CDKN2A"] * len(allowed)
+    assert [c["oncokb"]["reason"] for c in calls[: len(blocked)]] == [
+        "p14arf_reading_frame"
+    ] * 6 + ["gene_id_mismatch"] * 2
+    assert len(outbound[0]) == len(allowed)
+
+
+def test_arf_sv_partners(paired, outbound):
+    rows = [
+        "Sample_Id\tSite1_Hugo_Symbol\tSite2_Hugo_Symbol\tSV_Status\tSite1_Entrez_Gene_Id\tSite2_Entrez_Gene_Id",
+        f"{DNA}\tCDKN2Ap14ARF\tBRAF\tSOMATIC\t1029\t",
+        f"{DNA}\tBRAF\tp19ARF\tSOMATIC\t\t1029",
+    ]
+    table = put(paired, {"sv": ("x", "\n".join(rows))}).json()
+    svs = [dict(gene1="p14ARF"), dict(gene1="BRAF", gene2="CDKN2A", source_gene2="ARF")]
+    doc = put(paired, doc=DOC | dict(svs=dict(status="assessed", findings=svs))).json()
+    for result, names in [(table, ["CDKN2Ap14ARF", "p19ARF"]), (doc, ["p14ARF", "ARF"])]:
+        a, b = result["svs"]["findings"]
+        assert [a["gene1"], b["gene2"]] == names
+        assert a["oncokb"]["reason"] == b["oncokb"]["reason"] == "p14arf_reading_frame"
+    assert not outbound
+
+
+def test_unclear_frame(paired, outbound):
+    phrases = [
+        "In-frame fusion, no frameshift",
+        "predicted not to be in frame",
+        "not predicted to be in frame",
+        "is not an in-frame fusion",
+        "in frame or out of frame",
+        "no frameshift",
+        "frame unclear",
+        "without in frame",
+        "never in frame",
+        "unlikely in frame",
+        "cannot be in frame",
+        "isn't in frame",
+    ]
+    svs = [dict(gene1="ALK", description=text) for text in phrases]
+    svs.append(dict(gene1="ALK", description=phrases[0], frame="in_frame"))
+    result = put(paired, doc=DOC | dict(svs=dict(status="assessed", findings=svs))).json()
+    calls = result["svs"]["findings"]
+    assert [s["frame"] for s in calls] == ["unknown"] * len(phrases) + ["in_frame"]
+    assert all(
+        not s["frame_conflict"] and s["oncokb"]["caution"] == "frame_wording_unclear" for s in calls
+    )
+    assert paired.client.get(paired.url).json() == result
+
+
+def test_mismatch_headlines(paired, outbound, monkeypatch):
+    from src.expression_context.sample_runs.gene_map import GeneMapper
+
+    async def mapper():
+        return GeneMapper.build("test", [("KRAS", 677)])
+
+    monkeypatch.setattr(paired.service, "gene_mapper", mapper)
+    rows = f"Hugo_Symbol\tEntrez_Gene_Id\t{DNA}\nMET\t677\t0\nEGFR\t677\t2\nERBB2\t677\t-2"
+    result = put(paired, {"cna": ("x", rows)}).json()
+    assert set(result["amplification"].values()) == {"not_assessed"} and not outbound
+
+
+@pytest.mark.parametrize("status", [429, 503, None, 400])
+def test_retryable_failures(paired, outbound, monkeypatch, status):
+    async def send(self, request, **kwargs):
+        if status is None:
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(status, request=request, headers={"Retry-After": "0"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    ann = put(paired, {"maf": ("x", MAF)}).json()["mutations"]["findings"][0]["oncokb"]
+    assert ann["status"] == "failed" and ann["retryable"] is (status != 400)
+
+
+def test_missing_and_lowercase_chromosomes(paired, outbound):
+    rows = [MAF.splitlines()[0]] + [
+        MAF.splitlines()[-1].replace("\t7\t", f"\t{v}\t") for v in ["NA", ".", "", "x", "y"]
+    ]
+    calls = put(paired, {"maf": ("x", "\n".join(rows))}).json()["mutations"]["findings"]
+    assert [c["chromosome"] for c in calls] == [None, None, None, "X", "Y"]
+    assert len(outbound[0]) == 5

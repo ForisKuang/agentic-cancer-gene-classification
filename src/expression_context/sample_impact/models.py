@@ -11,7 +11,7 @@ from pydantic import (
     model_validator,
 )
 
-from .symbols import P14, P16, resolve
+from .symbols import P14, P16, cdkn2a_reason, resolve
 
 Gene = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 Text = Annotated[str, StringConstraints(min_length=1, max_length=2048)]
@@ -29,7 +29,7 @@ class Model(BaseModel):
 class Annotation(Model):
     status: Literal["annotated", "not_annotated", "failed"] = "not_annotated"
     reason: Text | None = None
-    caution: Literal["out_of_frame", "antisense", "mid_exon"] | None = None
+    caution: Literal["frame_wording_unclear", "out_of_frame", "antisense", "mid_exon"] | None = None
     queried_as_deletion: bool = False
     retryable: bool = False
     data_version: Text | None = None
@@ -50,10 +50,13 @@ class SingleGene(Alteration):
     @model_validator(mode="after")
     def normalize_gene(self):
         original = self.source_gene or self.gene
-        if isinstance(self, Mutation) and original.upper() in P14:
+        if isinstance(self, Mutation) and (
+            self.gene_id_mismatch or cdkn2a_reason(original, self.gene)
+        ):
+            self.gene_id_mismatch |= self.gene == "CDKN2A"
             self.gene = original
             return self
-        self.gene = resolve(self.gene, mutation=isinstance(self, Mutation))
+        self.gene = resolve(self.gene, sequence=isinstance(self, Mutation))
         if original != self.gene:
             self.source_gene = original
         return self
@@ -73,11 +76,20 @@ class Mutation(SingleGene):
     @field_validator("chromosome", mode="before")
     @classmethod
     def sex_chromosome(cls, value):
-        return (
-            {"23": "X", "24": "Y", "chr23": "X", "chr24": "Y"}.get(value, value)
-            if isinstance(value, str)
-            else value
-        )
+        if not isinstance(value, str):
+            return value
+        if value in ("", "NA", "."):
+            return None
+        return {
+            "23": "X",
+            "24": "Y",
+            "chr23": "X",
+            "chr24": "Y",
+            "x": "X",
+            "y": "Y",
+            "chrx": "chrX",
+            "chry": "chrY",
+        }.get(value, value)
 
     vaf: Fraction | None = None
     chromosome: Text | None = None
@@ -129,12 +141,41 @@ class CNA(SingleGene):
 
 # An unlabelled eight-digit number may be a breakpoint.
 BARCODE = re.compile(
-    r"(?:DMP-\d+|P[-_]?\d{7,}|\bP-\d+)(?:[-_][A-Z0-9]+)*"
-    r"|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}(?:-[A-Z0-9]+)*|S_[A-Z]_\d+(?:_[A-Z0-9]+)+"
-    r"|\b(?:MRNs?|medical record (?:number|no\.?)|patient (?:id|number))\s*(?:is\s+)?[:#=-]?\s*\d{8}\b",
+    r"\bP(?:-\d+|\d{7,})(?:-[A-Z0-9]+)*|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}(?:-[A-Z0-9]+)*|S_[A-Z]_\d+(?:_[A-Z0-9]+)+"
+    r"|\b(?:MRN|medical record (?:number|no\.?)|patient (?:id|number))\s*[:#=-]?\s*\d{8}\b"
+    r"|\bDMP[-_]?\d{7,}\b|\bP_\d{7}(?:_T\d+(?:_[A-Z0-9]+)*)?\b"
+    r"|\bxP-\d{7}(?:-[A-Z0-9]+)*\b"
+    r"|\bMRNs?\s*(?:is|was|number|no\.?)?\s*[#:]?\s*\d+\b",
     re.I,
 )
 FRAME_PRIORITY = ("unknown", "in_frame", "mid_exon", "out_of_frame", "antisense")
+
+
+def frame_wording(description: str | None) -> tuple[set[str], bool]:
+    text = re.sub(r"[-_ ]+", " ", (description or "").lower())
+    evidence = {
+        term
+        for term in ("mid_exon", "antisense")
+        if re.search(r"\b" + term.replace("_", " ") + r"\b", text)
+    }
+    if "frame" not in text:
+        return evidence, False
+    negations = re.findall(r"\b(?:not|no|non|without|never|unlikely|cannot)\b|n't\b", text)
+    inside = re.search(r"\bin frame\b", text)
+    outside = re.search(r"\bout of (?:reading )?frame\b|\bframe ?shift\b", text)
+    if not negations and inside and "out of" not in text and not outside:
+        evidence.add("in_frame")
+    elif not negations and outside and not inside:
+        evidence.add("out_of_frame")
+    elif (
+        len(negations) == 1
+        and text.count("frame") == 1
+        and re.search(r"\b(?:not|non) in frame\b", text)
+    ):
+        evidence.add("out_of_frame")
+    else:
+        return evidence, True
+    return evidence, False
 
 
 class SV(Alteration):
@@ -153,7 +194,18 @@ class SV(Alteration):
 
     @model_validator(mode="after")
     def derive_fusion(self):
-        first, second = resolve(self.gene1), resolve(self.gene2) if self.gene2 else None
+        def partner(gene, source):
+            if not gene:
+                return None
+            if cdkn2a_reason(source or gene, gene):
+                self.gene_id_mismatch |= gene == "CDKN2A"
+                return source or gene
+            return resolve(gene, sequence=True)
+
+        first, second = (
+            partner(self.gene1, self.source_gene1),
+            partner(self.gene2, self.source_gene2),
+        )
         if self.gene1 != first:
             self.source_gene1 = self.source_gene1 or self.gene1
         if self.gene2 != second:
@@ -162,22 +214,18 @@ class SV(Alteration):
         self.fusion = self.gene2 is not None and self.gene1 != self.gene2
         if self.description:
             self.description = BARCODE.sub("[redacted]", self.description)
-        text = re.sub(r"[-_ ]+", " ", (self.description or "").lower())
-        text = re.sub(
-            r"\b(?:(?:not|non) (?:predicted to be )?(?:an? )?in frame|out of (?:reading )?frame|frame ?shift)\b",
-            "out of frame",
-            text,
-        )
-        evidence = {self.frame}
-        for term in FRAME_PRIORITY[1:]:
-            if re.search(r"\b" + term.replace("_", " ") + r"\b", text):
-                evidence.add(term)
+        evidence, unclear = frame_wording(self.description)
+        evidence.add(self.frame)
         # Preserve conflicts across serialization, even when the description
         # supplied the higher-priority frame and the original no longer wins.
         self.frame_conflict = self.frame_conflict or len(evidence - {"unknown"}) > 1
         self.frame = max(evidence, key=FRAME_PRIORITY.index)
-        if self.frame in ("out_of_frame", "antisense", "mid_exon"):
+        if unclear:
+            self.oncokb.caution = "frame_wording_unclear"
+        elif self.frame in ("out_of_frame", "antisense", "mid_exon"):
             self.oncokb.caution = self.frame
+        else:
+            self.oncokb.caution = None
         return self
 
 
@@ -266,7 +314,8 @@ class CopyNumbers(Section[CNA]):
         for gene, calls in sorted(grouped.items()):
             result = merge_gene(gene, calls)
             if result.change == "neutral":
-                covered.add(gene)
+                if not result.gene_id_mismatch:
+                    covered.add(gene)
                 for call in calls:
                     if call.source_gene:
                         self.coverage_sources[call.source_gene] = gene
@@ -277,8 +326,10 @@ class CopyNumbers(Section[CNA]):
         return self
 
     def states(self):
-        calls = {c.gene: c.change for c in self.findings}
-        covered = set(self.covered_genes) | calls.keys()
+        calls = {c.gene: c.change for c in self.findings if not c.gene_id_mismatch}
+        covered = (set(self.covered_genes) | calls.keys()) - {
+            c.gene for c in self.findings if c.gene_id_mismatch
+        }
         return {
             gene: "conflicting"
             if calls.get(gene) == "conflicting"
