@@ -591,7 +591,7 @@ def evidence_result(annotation: Dict[str, Any]) -> Dict[str, Any]:
         outcome, added, cited = None, None, None
     else:
         outcome, added, cited = policy.evidence_outcome(flag.get("detail") or "")
-        if annotation.get("error") and outcome == policy.PAPERS_ADDED:
+        if annotation.get("error") and outcome in (policy.PAPERS_ADDED, policy.PAPERS_NOT_USED):
             outcome, added, cited = ANNOTATION_FAILED, 0, 0
     return {"evidence_outcome": outcome, "oncotagger_papers_added": added, "oncotagger_papers_cited": cited}
 

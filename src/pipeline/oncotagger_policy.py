@@ -51,6 +51,8 @@ PAPERS_ADDED = "papers_added"
 NO_PAPERS_LISTED = "no_papers_listed"  # the record has no supporting PMID
 NO_USABLE_PAPERS = "no_usable_papers"  # each one was retracted, unknown or without an abstract
 FETCH_FAILED = "fetch_failed"
+# Fetched, but ACGC finished the gene before adding them (OncoKB shortcut, failed retrieval).
+PAPERS_NOT_USED = "papers_not_used"
 # Header of the scores sidecar; one row per record, blank central_score = none.
 SCORES_HEADER = ("assessment_id", "central_score")
 
@@ -61,18 +63,30 @@ _NOT_ADDED_TEXT = {
         "none of its supporting papers could be used (not in PubMed, retracted or without an abstract)"
     ),
     FETCH_FAILED: "its papers could not be fetched",
+    PAPERS_NOT_USED: "its papers were fetched but not used, because ACGC finished this gene without them",
 }
-_ADDED_RE = re.compile(r": ([1-9][0-9]*) supporting papers fetched, ([0-9]+) cited ")
+_ADDED_RE = re.compile(r"(: )([1-9][0-9]*)( supporting papers fetched, )([0-9]+)(?= cited )")
 
 
-def evidence_detail(source: str, *, listed: int, added: int, cited: int, error: Optional[str]) -> str:
-    """The evidence flag's detail text; :func:`evidence_outcome` reads it back."""
-    if error is None and added:
+def evidence_detail(
+    source: str, *, listed: int, added: int, cited: int, error: Optional[str], pooled: bool = True
+) -> str:
+    """The evidence flag's detail text; :func:`evidence_outcome` reads it back.
+
+    ``pooled``: False when the ``added`` papers were fetched but never joined
+    ACGC's candidate papers.
+    """
+    if error is None and added and pooled:
         return (
             f"{source}: {added} supporting papers fetched, {cited} cited in the final annotation. "
             "ACGC ranked, selected and classified on its own; OncoTagger's class was not adopted."
         )
-    outcome = FETCH_FAILED if error is not None else NO_USABLE_PAPERS if listed else NO_PAPERS_LISTED
+    if error is not None:
+        outcome = FETCH_FAILED
+    elif added:
+        outcome = PAPERS_NOT_USED
+    else:
+        outcome = NO_USABLE_PAPERS if listed else NO_PAPERS_LISTED
     suffix = f" ({error})" if error is not None else ""
     return f"{source}: {_NOT_ADDED_TEXT[outcome]}{suffix}; normal pipeline only."
 
@@ -81,11 +95,16 @@ def evidence_outcome(detail: str) -> Tuple[str, int, int]:
     """(outcome, papers added, papers cited) from :func:`evidence_detail`'s text."""
     match = _ADDED_RE.search(detail)
     if match:
-        return PAPERS_ADDED, int(match.group(1)), int(match.group(2))
+        return PAPERS_ADDED, int(match.group(2)), int(match.group(4))
     for outcome, text in _NOT_ADDED_TEXT.items():
         if text in detail:
             return outcome, 0, 0
     raise ValueError(f"not an OncoTagger evidence detail: {detail!r}")
+
+
+def with_cited(detail: str, cited: int) -> str:
+    """``detail`` with its cited count replaced, for an annotation whose citations changed."""
+    return _ADDED_RE.sub(rf"\g<1>\g<2>\g<3>{cited}", detail)
 
 
 def scores_path(assessment_file: str | Path) -> Path:

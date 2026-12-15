@@ -542,20 +542,31 @@ class GeneAnnotation(BaseModel):
     # identical to the pre-assessment-mode code. Its shape is published in
     # docs/schemas/external-assessment.schema.json.
     external_assessment: SkipJsonSchema[Optional[Dict[str, Any]]] = None
+    # Assessment mode only: a dumped ExternalEvidence (same module), for a gene
+    # an external producer gave papers to while ACGC decided the verdict. Never
+    # set together with external_assessment, whose presence means "verdict
+    # reused". Hidden and omitted the same way; shape published in
+    # docs/schemas/external-evidence.schema.json.
+    external_evidence: SkipJsonSchema[Optional[Dict[str, Any]]] = None
     # In-process only (not in any schema, never serialized or persisted): the
     # tumor type the pipeline actually annotated this gene with, and whether
     # symbol resolution failed because the lookup service was unavailable.
     _analysis_tumor_type: Optional[str] = PrivateAttr(default=None)
     _symbol_lookup_failed: bool = PrivateAttr(default=False)
+    # Whether run_pipeline's extra (external producer) papers joined this
+    # annotation's candidate papers; see ExternalEvidence.papers_in_pool.
+    _extra_records_pooled: bool = PrivateAttr(default=False)
     # The pre-override pipeline annotation when a curator override was applied,
     # so runs are persisted pipeline-pure (see curation.result_payload_for_storage).
     _pipeline_annotation: Optional["GeneAnnotation"] = PrivateAttr(default=None)
 
     @model_serializer(mode="wrap")
-    def _omit_unset_external_assessment(self, handler):
+    def _omit_unset_external_records(self, handler):
         data = handler(self)
-        if isinstance(data, dict) and data.get("external_assessment", ...) is None:
-            del data["external_assessment"]
+        if isinstance(data, dict):
+            for key in ("external_assessment", "external_evidence"):
+                if data.get(key, ...) is None:
+                    del data[key]
         return data
 
     @property
@@ -566,6 +577,15 @@ class GeneAnnotation(BaseModel):
     @analysis_tumor_type.setter
     def analysis_tumor_type(self, value: Optional[str]) -> None:
         self._analysis_tumor_type = value
+
+    @property
+    def extra_records_pooled(self) -> bool:
+        """True when the extra papers run_pipeline supplied joined the candidate papers."""
+        return self._extra_records_pooled
+
+    @extra_records_pooled.setter
+    def extra_records_pooled(self, value: bool) -> None:
+        self._extra_records_pooled = value
 
     @property
     def symbol_lookup_failed(self) -> bool:

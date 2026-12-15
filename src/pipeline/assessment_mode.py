@@ -50,11 +50,13 @@ from src.models.external_assessment import (
     ExternalAssessmentDroppedPMID,
     ExternalAssessmentEvidence,
     ExternalAssessmentLevel,
+    ExternalPaper,
     RationaleStatus,
 )
 from src.models.gene_assessment import GeneAssessment
 from src.models.schema import AnnotationMode, GeneAnnotation, LiteratureRecord, QualityFlag
 from src.pipeline import literature, llm_client
+from src.pipeline.oncotagger_policy import headline
 from src.pipeline.synthesis import (
     ANNOTATE_TOOL,
     CORE_ANNOTATE_TOOL,
@@ -288,6 +290,11 @@ def candidate_pmids(assessment: GeneAssessment) -> List[str]:
     ]
 
 
+def fetch_window(max_papers: int) -> int:
+    """PMIDs requested at once, so a few dropped ones can be replaced."""
+    return max_papers * 2
+
+
 async def fetch_assessment_records(
     pmids: List[str], max_papers: int
 ) -> Tuple[List[LiteratureRecord], List[str], List[ExternalAssessmentDroppedPMID], List[str]]:
@@ -298,7 +305,7 @@ async def fetch_assessment_records(
     order. Raises httpx.HTTPError / literature.NCBIResponseError when NCBI
     fails or answers with a malformed response.
     """
-    window = pmids[: max_papers * 2]
+    window = pmids[: fetch_window(max_papers)]
     fetched = await literature._efetch(
         window, literature._get_ncbi_client(), filter_retracted=False, fail_closed=True
     )
@@ -322,6 +329,10 @@ async def fetch_assessment_records(
     tried_set = set(tried)
     unused = [pmid for pmid in pmids if pmid not in tried_set]
     return records, tried, dropped, unused
+
+
+def external_papers(records: List[LiteratureRecord]) -> List[ExternalPaper]:
+    return [ExternalPaper(pmid=record.pmid, title=record.title) for record in records]
 
 
 def _verdict_block(assessment: GeneAssessment) -> List[str]:
@@ -648,6 +659,7 @@ def _external_assessment(
         literature_cutoff_date=_iso(provenance.literature_cutoff_date),
         bucket=decisions.bucket.value,
         bucket_rule=decisions.bucket.rule,
+        headline_class=headline(assessment),
         cancer_relevant=decisions.cancer_relevant,
         actionable=decisions.actionable.value,
         actionable_rule=decisions.actionable.rule,
@@ -665,6 +677,7 @@ def _external_assessment(
         ],
         supplied_pmids=list(tried),
         fetched_pmids=[record.pmid for record in records],
+        papers=external_papers(records),
         dropped_pmids=list(dropped),
         unused_pmids=list(unused),
         removed_inline_pmids=list(removed_inline),
@@ -1058,6 +1071,11 @@ async def reuse_cached_assessment_annotation(
     annotation.fusions = list(dict.fromkeys(fusions))
     annotation.cache_status = "reused"
     annotation.cache_reason = "cached_external_assessment_annotation"
+    external = annotation.external_assessment
+    if external and not external.get("headline_class"):
+        # Row cached before the field existed. The key holds the assessment_id, so
+        # this is the assessment the row was computed from.
+        annotation.external_assessment = {**external, "headline_class": headline(assessment)}
     annotation.cached_at = updated_at.astimezone(timezone.utc).isoformat()
     return annotation
 

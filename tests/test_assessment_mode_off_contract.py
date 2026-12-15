@@ -2,8 +2,8 @@
 
 - No assessment module is imported (nothing is constructed) unless the flag is on.
 - OpenAPI has no assessment surface at all, with the flag off or on:
-  GeneAnnotation.external_assessment is SkipJsonSchema and is documented in
-  docs/schemas/external-assessment.schema.json instead. (Verified once
+  GeneAnnotation.external_assessment and .external_evidence are SkipJsonSchema
+  and are documented in docs/schemas/external-*.schema.json instead. (Verified once
   byte-for-byte against origin/main 0d84fbf's app.openapi() when this was
   written; these tests guard the properties that made that true.)
 - RunStore startup issues no assessment DDL unless the flag is on.
@@ -95,7 +95,8 @@ def test_openapi_has_no_assessment_surface(monkeypatch, fresh_openapi, enabled):
     assert schema == before  # the exemption never edits the served schema
     components = schema["components"]["schemas"]
     props = components["GeneAnnotation"]["properties"]
-    assert set(props) == set(GeneAnnotation.model_fields) - {"external_assessment"}
+    assert set(props) == set(GeneAnnotation.model_fields) - {"external_assessment", "external_evidence"}
+    assert "external_evidence" not in json.dumps(schema)
     # The serializer that omits the unset field must not split the schema.
     assert not [name for name in components if name.startswith("GeneAnnotation-")]
 
@@ -111,11 +112,13 @@ def test_assessment_scan_still_catches_the_exempt_name_on_another_model(fresh_op
     assert "qualitative_assessment" in _assessment_scan_text(planted)
 
 
-def test_unset_external_assessment_is_omitted_and_set_one_round_trips():
-    assert "external_assessment" not in GeneAnnotation(gene="X").model_dump()
-    assert "external_assessment" not in GeneAnnotation(gene="X").model_dump_json()
-    annotation = GeneAnnotation(gene="X", external_assessment={"assessment_id": "a"})
-    assert GeneAnnotation(**annotation.model_dump()).external_assessment == {"assessment_id": "a"}
+@pytest.mark.parametrize("field", ["external_assessment", "external_evidence"])
+def test_unset_external_record_is_omitted_and_set_one_round_trips(field):
+    assert field not in GeneAnnotation(gene="X").model_dump()
+    assert field not in GeneAnnotation(gene="X").model_dump_json()
+    dumped = GeneAnnotation(gene="X", **{field: {"producer": "p"}}).model_dump()
+    assert {"external_assessment", "external_evidence"} & set(dumped) == {field}
+    assert getattr(GeneAnnotation(**dumped), field) == {"producer": "p"}
 
 
 class _RecordingCursor:

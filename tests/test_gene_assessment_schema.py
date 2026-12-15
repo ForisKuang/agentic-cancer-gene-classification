@@ -175,6 +175,15 @@ def test_committed_external_assessment_schema_matches_model():
     assert json.loads(EXTERNAL_SCHEMA_FILE.read_text()) == external_assessment_json_schema()
 
 
+def test_committed_external_evidence_schema_matches_model():
+    from src.models.external_assessment import external_evidence_json_schema
+
+    path = EXTERNAL_SCHEMA_FILE.with_name("external-evidence.schema.json")
+    schema = external_evidence_json_schema()
+    assert json.loads(path.read_text()) == schema
+    assert not [name for name in schema["properties"] if "class" in name or "bucket" in name]
+
+
 def test_fixture_records_validate_against_published_json_schema():
     validator = _validator()
     for record in _records():

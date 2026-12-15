@@ -604,10 +604,19 @@ def _oncotagger_export(tmp_path, classes=("IIb", "IIIa", "IIIc", "IV", None), sc
     return path
 
 
-def _evidence_flag(record, papers=0, error=None):
+def _evidence_flag(record, papers=0, error=None, pooled=True):
     """The flag as the orchestrator itself writes it, so the two cannot drift apart."""
     added = [LiteratureRecord(pmid=str(91000001 + n), title="T", abstract="A") for n in range(papers)]
-    return orchestrator._oncotagger_evidence_flag(record, added, error, []).model_dump()
+    return orchestrator._oncotagger_evidence_flag(record, added, error, [], pooled=pooled).model_dump()
+
+
+def test_papers_that_never_joined_the_pool_are_not_counted_as_added(tmp_path):
+    records = {r.gene.symbol: r for r in assessments.read_assessments(_oncotagger_export(tmp_path))}
+    annotation = {"quality_flags": [_evidence_flag(records["SYNTHGENE2"], papers=2, pooled=False)]}
+    assert assessment_arms.evidence_result(annotation)["evidence_outcome"] == "papers_not_used"
+    assert assessment_arms.route_taken(annotation) == "evidence_no_papers"
+    failed = assessment_arms.evidence_result({**annotation, "error": "Literature retrieval failed: x"})
+    assert failed["evidence_outcome"] == "annotation_failed"
 
 
 @pytest.fixture

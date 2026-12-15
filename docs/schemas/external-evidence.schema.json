@@ -1,0 +1,100 @@
+{
+  "$defs": {
+    "ExternalAssessmentDroppedPMID": {
+      "properties": {
+        "pmid": {
+          "title": "Pmid",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "not_found_or_no_abstract",
+            "retracted"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pmid",
+        "reason"
+      ],
+      "title": "ExternalAssessmentDroppedPMID",
+      "type": "object"
+    },
+    "ExternalPaper": {
+      "description": "One paper of the producer's that ACGC fetched from PubMed.",
+      "properties": {
+        "pmid": {
+          "title": "Pmid",
+          "type": "string"
+        },
+        "title": {
+          "default": "",
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pmid"
+      ],
+      "title": "ExternalPaper",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Papers an external producer contributed to a gene whose verdict is ACGC's own.\n\nSeparate from ExternalAssessment, whose presence means the verdict was\nreused. Deliberately carries no class: ACGC did not adopt it.",
+  "properties": {
+    "dropped_pmids": {
+      "items": {
+        "$ref": "#/$defs/ExternalAssessmentDroppedPMID"
+      },
+      "title": "Dropped Pmids",
+      "type": "array"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Why the PubMed fetch failed (exception type), or null.",
+      "title": "Error"
+    },
+    "papers": {
+      "description": "The papers obtained from PubMed.",
+      "items": {
+        "$ref": "#/$defs/ExternalPaper"
+      },
+      "title": "Papers",
+      "type": "array"
+    },
+    "papers_in_pool": {
+      "default": false,
+      "description": "True when the papers joined ACGC's candidate papers for this annotation. False when none was obtained, or ACGC finished the gene before that step (e.g. the OncoKB shortcut).",
+      "title": "Papers In Pool",
+      "type": "boolean"
+    },
+    "producer": {
+      "title": "Producer",
+      "type": "string"
+    },
+    "tried_pmids": {
+      "description": "The producer's supporting PMIDs ACGC requested from PubMed, in decision order.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Tried Pmids",
+      "type": "array"
+    }
+  },
+  "required": [
+    "producer"
+  ],
+  "title": "ExternalEvidence",
+  "type": "object"
+}

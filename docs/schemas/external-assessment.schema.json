@@ -76,6 +76,25 @@
       ],
       "title": "ExternalAssessmentLevel",
       "type": "object"
+    },
+    "ExternalPaper": {
+      "description": "One paper of the producer's that ACGC fetched from PubMed.",
+      "properties": {
+        "pmid": {
+          "title": "Pmid",
+          "type": "string"
+        },
+        "title": {
+          "default": "",
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pmid"
+      ],
+      "title": "ExternalPaper",
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -208,6 +227,19 @@
       "title": "Fetched Pmids",
       "type": "array"
     },
+    "headline_class": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Exact OncoTagger class (e.g. Ib), from decisions.bucket.subtypes. null when the record does not carry exactly one; never derived from the bucket.",
+      "title": "Headline Class"
+    },
     "levels": {
       "items": {
         "$ref": "#/$defs/ExternalAssessmentLevel"
@@ -222,6 +254,14 @@
     "model": {
       "title": "Model",
       "type": "string"
+    },
+    "papers": {
+      "description": "The papers of fetched_pmids, with their PubMed titles.",
+      "items": {
+        "$ref": "#/$defs/ExternalPaper"
+      },
+      "title": "Papers",
+      "type": "array"
     },
     "produced_at": {
       "title": "Produced At",
