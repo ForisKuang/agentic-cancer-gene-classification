@@ -1463,3 +1463,77 @@ def test_fusion_rerun_with_another_tumor_type_uses_that_items_override(client, s
     served = {item["tumor_type"]: item for item in client.get("/v1/annotate/run-fe-tt").json()["fusion_evidence"]}
     assert served["NSCLC"]["interpretation"] == "NSCLC curated."
     assert served["LUAD"]["interpretation"] == "LUAD curated."
+
+
+# ---------------------------------------------------------------------------
+# Assessment mode records (SYNTHETIC): served as stored, through every API path
+# ---------------------------------------------------------------------------
+
+_REUSED = {
+    "producer": "oncotagger", "headline_class": "Ib", "cancer_relevant": True,
+    "rationale_status": "complete", "fetched_pmids": ["111"], "acgc_insufficient_evidence": False,
+    "papers": [{"pmid": "111", "title": "Synthetic <b>paper</b>"}],
+    "disagreement": True, "disagreement_reasons": ["acgc_reading_finds_no_cancer_association"],
+}
+_EVIDENCE = {
+    "producer": "oncotagger", "tried_pmids": ["111", "112"],
+    "papers": [{"pmid": "111", "title": "Synthetic paper"}],
+    "dropped_pmids": [{"pmid": "112", "reason": "retracted"}], "error": None, "papers_in_pool": True,
+}
+
+
+def test_external_records_round_trip_through_the_api_and_saved_runs(client, store, monkeypatch):
+    async def fake_run_pipeline(fusions, **_kwargs):
+        return AnnotationResult(
+            run_id="run-ext", timestamp=NOW, fusions_processed=3, genes_annotated=3,
+            annotations=[
+                _pipeline_annotation(external_assessment=_REUSED),
+                _pipeline_annotation(gene="SYNTHGENE2", external_evidence=_EVIDENCE),
+                _pipeline_annotation(gene="SYNTHGENE3"),
+            ],
+        )
+
+    monkeypatch.setattr(main, "run_pipeline", fake_run_pipeline)
+    live = client.post("/v1/annotate", json={"fusions": ["ALK", "SYNTHGENE2", "SYNTHGENE3"]}).json()
+    saved = client.get("/v1/annotate/run-ext").json()
+    for body in (live, saved, store.runs["run-ext"]):
+        reused, evidence, plain = body["annotations"]
+        assert reused["external_assessment"] == _REUSED and "external_evidence" not in reused
+        assert evidence["external_evidence"] == _EVIDENCE and "external_assessment" not in evidence
+        assert "external_evidence" not in plain and "external_assessment" not in plain
+
+    # A curator's call replaces the verdict; the record still says what OncoTagger's was.
+    client.put("/v1/curation/gene/ALK", json={"payload": {"cancer_associated": False}})
+    curated = client.get("/v1/annotate/run-ext").json()["annotations"][0]
+    assert curated["cancer_associated"] is False and curated["curated_fields"] == ["cancer_associated"]
+    assert curated["external_assessment"] == _REUSED
+
+
+def test_enrichment_job_keeps_a_reused_verdict_through_curate_and_revert(client, monkeypatch):
+    from src.models.schema import LiteratureRecord
+    from src.pipeline import enrichment
+
+    async def efetch(pmids, _client, **_kwargs):
+        return [LiteratureRecord(pmid=pmid, title="T", abstract="A.") for pmid in pmids]
+
+    async def synthesize(**_kwargs):
+        return {"cancer_associated": False, "gene_class": "Kinase", "citations": []}
+
+    monkeypatch.setattr(enrichment.literature, "_efetch", efetch)
+    monkeypatch.setattr(enrichment.literature, "_get_ncbi_client", lambda: None)
+    monkeypatch.setattr(enrichment, "synthesize_gene_annotation", synthesize)
+    monkeypatch.setattr(enrichment, "get_msk_genie_prevalence", lambda gene: None)
+
+    client.put("/v1/curation/gene/ALK", json={"payload": {"cancer_associated": False}})
+    on_screen = apply_override(
+        _pipeline_annotation(cancer_associated=True, gene_class=None, external_assessment=_REUSED),
+        _override({"cancer_associated": False}, tumor_type=""),
+    ).model_dump()
+    url = client.post("/v1/annotate/enrichment/jobs", json={"annotations": [on_screen]}).json()["status_url"]
+    enriched = _poll(client, url)["annotations"][0]
+    assert enriched["cancer_associated"] is False and enriched["curated"] is True  # the live override
+    assert enriched["gene_class"] == "Kinase" and enriched["external_assessment"] == _REUSED
+
+    client.delete("/v1/curation/gene/ALK")
+    reverted = client.get(url).json()["annotations"][0]
+    assert reverted["cancer_associated"] is True and reverted["curated"] is False  # OncoTagger's call

@@ -2690,9 +2690,11 @@ async def create_enrichment_job(
     )
     await _store_enrichment_job(job)
 
-    # Enrichment rebuilds each annotation from scratch, so nothing the client
-    # sent about curation survives; the job keeps that pipeline output (with the
-    # gene's tumor context) and polls overlay the live override server-side.
+    # Enrichment rebuilds each annotation from scratch (or, for a reused external
+    # verdict, undoes the curated sections: enrichment._pipeline_version), so
+    # nothing the client sent about curation survives; the job keeps that pipeline
+    # output (with the gene's tumor context) and polls overlay the live override
+    # server-side.
     def with_tumor_context(annotation: GeneAnnotation) -> GeneAnnotation:
         annotation.analysis_tumor_type = request.tumor_types.get(annotation.gene)
         return annotation
