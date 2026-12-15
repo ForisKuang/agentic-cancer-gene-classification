@@ -301,7 +301,7 @@ def _records(
             continue
         if raw[0].lstrip().startswith("#"):
             if leading_comment is not None:
-                leading_comment[:] = [lines.first_line.lstrip().removeprefix("#").lstrip(" ")]
+                leading_comment[:] = [lines.first_line.lstrip().removeprefix("#").lstrip()]
             continue
         if len(raw) > limits.max_columns:
             raise _reject(f"line {start}: more than {limits.max_columns} columns.")
@@ -326,11 +326,9 @@ def _commented_header(
     if record is None:
         return None
     _, names = record
-    if not any(_TPM_HEADER.search(name.lower()) for name in names):
+    if len(names) != width or not any(_is_id_header(name) for name in names):
         return None
-    if len(names) == width - 1:
-        return [""] + names  # R-style header
-    return names if len(names) == width else None
+    return names if any(_TPM_HEADER.search(name.lower()) for name in names) else None
 
 
 def _detect_delimiter(text: str, limits: ParseLimits) -> Optional[str]:
@@ -546,6 +544,8 @@ def _select_layout(
     mapper: GeneMapper,
     gene_index: Optional[int] = None,
     value_index: Optional[int] = None,
+    *,
+    commented_names: Optional[Sequence[str]] = None,
 ) -> Union[_Layout, str]:
     """The gene and value columns (rule A), or why none can be chosen.
     ``names`` are the header labels (None: no header row); explicit indexes
@@ -554,15 +554,16 @@ def _select_layout(
     #    and before any look at the values, so a TPM column with bad values is
     #    still *the* value column (and fails validation). An override only
     #    chooses among columns when no column is labelled TPM.
-    if names is not None:
-        tpm = [i for i, name in enumerate(names) if name and _TPM_HEADER.search(name.lower())]
+    tpm_names = names if names is not None else commented_names
+    if tpm_names is not None:
+        tpm = [i for i, name in enumerate(tpm_names) if name and _TPM_HEADER.search(name.lower())]
         if len(tpm) > 1:
-            labels = ", ".join(repr(names[i]) for i in tpm)
+            labels = ", ".join(repr(tpm_names[i]) for i in tpm)
             return f"Ambiguous value column: several TPM columns ({labels}); upload one."
         if tpm:
             if value_index is not None and value_index != tpm[0]:
-                return (f"Value column override {_label(names, value_index)!r} conflicts with "
-                        f"the TPM-labelled column {names[tpm[0]]!r}: a file with a TPM column "
+                return (f"Value column override {_label(tpm_names, value_index)!r} conflicts with "
+                        f"the TPM-labelled column {tpm_names[tpm[0]]!r}: a file with a TPM column "
                         "must use it (fix its values, or upload only the column you mean).")
             value_index = tpm[0]
     if gene_index is not None and gene_index == value_index:
@@ -717,9 +718,8 @@ def parse_expression_file(
     fields["columns_from"] = "override" if (by_name or any(
         v is not None for v in override.values())) else "detected"
 
-    # Rule B: a commented TPM header is already outside the data records.
-    commented_names = _commented_header(leading_comment, delimiter, limits, width)
-    if commented_names is not None or candidate_names is None:
+    # Rule B: decide whether the first record is a header before consulting comments.
+    if candidate_names is None:
         has_header = False
     else:
         inferred_gene = override["gene"]
@@ -729,6 +729,7 @@ def parse_expression_file(
             )
             inferred_gene = shape_best.column.index if isinstance(shape_best, _Candidate) else None
         has_header = _row1_is_header(first, inferred_gene, r_style, mapper)
+    commented_names = None if has_header else _commented_header(leading_comment, delimiter, limits, width)
     names_for_layout = candidate_names if has_header else commented_names
     fields["has_header"] = names_for_layout is not None
     for key, (spec, what) in by_name.items():
@@ -744,7 +745,10 @@ def parse_expression_file(
         override[key] = index
 
     # Rule A: the columns, under that decision.
-    layout = _select_layout(cols, names_for_layout, mapper, override["gene"], override["value"])
+    layout = _select_layout(
+        cols, candidate_names if has_header else None, mapper, override["gene"], override["value"],
+        commented_names=commented_names,
+    )
     if not isinstance(layout, _Layout):
         raise _reject(layout, **fields)
     names = [
@@ -780,7 +784,7 @@ def parse_expression_file(
         nonlocal n_errors
         n_errors += 1
         if len(errors) < MAX_ERRORS_SHOWN:
-            if line_no == first_line and not has_header:
+            if line_no == first_line and names_for_layout is None:
                 message += (" (line 1 was read as data; if it is a header, name its columns, "
                             "e.g. 'gene' and 'TPM')")
             errors.append(f"line {line_no}: {message}")

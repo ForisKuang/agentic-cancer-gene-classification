@@ -898,16 +898,39 @@ def test_only_last_leading_comment_can_supply_tpm_header():
     assert result.report.has_header is False and result.normalized["GENE0"] == 7
 
 
-@pytest.mark.parametrize("first", [b"GENE0,oops,7\n", b"unknown,oops,other\n"])
+@pytest.mark.parametrize("first", [b"GENE0,oops,7\n", b"?,oops,other\n"])
 def test_commented_tpm_header_validates_first_data_row(first):
     data = b"#gene,TPM,counts\n" + first + table(
         [(s, TPM, 7) for s in symbols()[1:]], sep=","
     )
-    assert "line 2: missing or non-numeric value 'oops'" in rejected(data, "s.csv")
+    errors = rejected(data, "s.csv")
+    assert "line 2: missing or non-numeric value 'oops'" in errors
+    assert "line 1 was read as data" not in errors
 
 
 @pytest.mark.parametrize("spec", ["2", "TPM"])
-@pytest.mark.parametrize("prefix", [b"", b"#"])
+@pytest.mark.parametrize("prefix", [b"", b"#", b"#\t"])
 def test_gene_override_cannot_select_tpm_column(spec, prefix):
     data = prefix + table([(s, TPM) for s in symbols()], header=("gene", "TPM"))
     assert "must be different columns" in rejected(data, gene_column=spec)
+
+
+@pytest.mark.parametrize("comment,sep,header", [
+    (b"# Units: TPM\n", "\t", ("gene", "TPM")),
+    (b"# Normalized to TPM, GRCh38\n", ",", ("gene", "TPM")),
+    (b"# TPM values, RSEM\n", ",", ("gene", "TPM", "counts")),
+    (b"#gene,TPM\n", ",", ("gene", "TPM")),
+    (b"#gene,counts,TPM\n", ",", ("gene", "TPM", "counts")),
+])
+def test_real_header_takes_precedence_over_leading_comment(comment, sep, header):
+    rows = [(s, TPM, 7)[:len(header)] for s in symbols()]
+    result = parse(comment + table(rows, header=header, sep=sep), "sample.txt")
+    assert result.report.has_header is True
+    assert result.report.gene_column == "gene" and result.report.value_column == "TPM"
+    assert result.report.n_rows == N and result.normalized["GENE0"] == TPM
+
+
+@pytest.mark.parametrize("comment", [b"# RSEM, TPM values, hg38\n", b"# gene,TPM\n"])
+def test_ineligible_comment_cannot_resolve_ambiguous_value_columns(comment):
+    data = comment + table([(s, 7, TPM) for s in symbols()], sep=",")
+    assert "Ambiguous value column" in rejected(data, "s.csv")
