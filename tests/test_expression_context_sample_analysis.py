@@ -391,6 +391,18 @@ def test_near_threshold_flags_both_sides_of_the_cutoff(monkeypatch):
     assert flags == [False, True, True, False]
 
 
+@pytest.mark.parametrize("z, status", [(0.9, "typical"), (1.1, "called")])
+def test_near_threshold_includes_its_endpoints(monkeypatch, z, status):
+    """Review round 2: 1.1 - 1.0 is slightly more than 0.1 in floats, and the mean
+    of three 0.9 can be slightly less than 0.9."""
+    _groups(monkeypatch, one=["A", "B", "C"])
+    call = _call(dict.fromkeys("ABC", z))
+    assert call.near_threshold and call.groups[0].near_threshold
+    assert call.status == status  # the flag moves no outcome
+    outside = z + math.copysign(1e-6, z - 1)
+    assert not _call(dict.fromkeys("ABC", outside)).near_threshold
+
+
 @pytest.mark.parametrize("second, credited", [(0.5, True), (0.0, False), (-0.5, False)])
 def test_runner_up_is_reported_whatever_its_score(monkeypatch, second, credited):
     _groups(monkeypatch, one=["A", "B", "C"], two=["D", "E", "F"], three=["G", "H", "I"],
@@ -739,6 +751,40 @@ def test_legitimate_gaps_are_accepted(tmp_path):
     assert result.candidates and result.lineage.status == "typical"
 
 
+def _misdescribe(path, name, array, **spec):
+    """Declare another layout for one array; the bundle_id stays consistent."""
+    files = json.loads((path / "manifest.json").read_text())["files"]
+    files[name]["arrays"][array].update(spec)
+    write_manifest(path, files=files)
+
+
+def _extra_array(**spec):
+    """Review round 2: an additional array, whose name is the bundle's own text."""
+    def damage(path):
+        _resave(path, "panel.npz", **{"SECRET-VALUE": np.zeros(3)})
+        _misdescribe(path, "panel.npz", "SECRET-VALUE", **spec)
+    return damage
+
+
+def _undeclared_array(path):
+    _resave(path, "panel.npz", **{"SECRET-VALUE": np.zeros(3)})
+    files = json.loads((path / "manifest.json").read_text())["files"]
+    del files["panel.npz"]["arrays"]["SECRET-VALUE"]
+    write_manifest(path, files=files)
+
+
+def test_layout_rejection_names_only_expected_arrays(tmp_path):
+    write_bundle(tmp_path / "b")
+    load_bundle(tmp_path / "b")
+    _misdescribe(tmp_path / "b", "panel.npz", "values", shape=[1])
+    with pytest.raises(BundleInvalid, match="panel.npz: shape/dtype of values differs"):
+        load_bundle(tmp_path / "b")
+    write_bundle(tmp_path / "c")
+    _extra_array(shape=[4])(tmp_path / "c")
+    with pytest.raises(BundleInvalid, match="panel.npz: shape/dtype of an additional array differs"):
+        load_bundle(tmp_path / "c")
+
+
 async def test_rejected_bundle_log_does_not_quote_its_contents(tmp_path, caplog):
     for n, damage in enumerate((
         lambda p: write_manifest(p, units="SECRET-VALUE"),
@@ -747,6 +793,12 @@ async def test_rejected_bundle_log_does_not_quote_its_contents(tmp_path, caplog)
         lambda p: (p / "manifest.json").rename(p / "SECRET-VALUE"),
         lambda p: write_manifest(p, files={"SECRET-VALUE": {}}),
         lambda p: _resave(p, "panel.npz", sample_ids=np.asarray(["SECRET-VALUE", 1], dtype=object)),
+        _extra_array(shape=[4]),
+        _extra_array(dtype="SECRET-VALUE"),
+        _undeclared_array,
+        lambda p: _resave(p, "panel.npz", **{"SECRET-VALUE": np.asarray(["x", 1], dtype=object)}),
+        lambda p: _resave(p, "panel.npz", cohorts=np.asarray(["SECRET-VALUE"] * 5)),
+        lambda p: _resave(p, "panel.npz", genes=np.asarray(["SECRET-VALUE"] * 4)),
     )):
         path = tmp_path / f"SECRET-VALUE-{n}"
         write_bundle(path)

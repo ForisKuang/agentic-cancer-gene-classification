@@ -51,7 +51,9 @@ POOL_POINTS = 200
 
 
 class BundleInvalid(ValueError):
-    """The message is logged: it names files and arrays, never their contents."""
+    """The message is logged, so it may only name what this module expects (the
+    files and arrays of ``REQUIRED``), never anything read from the bundle: its
+    other array names are contents too."""
 
 
 def bundle_id(manifest: Dict[str, Any]) -> str:
@@ -77,7 +79,8 @@ def _load_file(path: Path, name: str, entry: Dict[str, Any]) -> Dict[str, np.nda
         for array, spec in layout.items():
             value = arrays[array]
             if list(value.shape) != spec["shape"] or value.dtype.str != spec["dtype"]:
-                raise BundleInvalid(f"{name}:{array} shape/dtype differs from the manifest")
+                label = array if array in REQUIRED[name] else "an additional array"
+                raise BundleInvalid(f"{name}: shape/dtype of {label} differs from the manifest")
             loaded[array] = value
     _CHECKS[name](loaded)
     return {array: loaded[array] for array in _KEEP[name]}

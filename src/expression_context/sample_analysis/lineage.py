@@ -34,6 +34,10 @@ from src.expression_context.sample_analysis.models import (
     SkippedMarker,
 )
 
+# Absorbs float rounding in a score (a mean of z values), so that one exactly
+# ``lineage_near_threshold`` away from the cutoff is flagged.
+_ROUNDING = 1e-9
+
 
 def _skipped(cancer: CancerType, group: LineageGroup) -> List[SkippedMarker]:
     found = [
@@ -125,7 +129,8 @@ def call_lineage(cancer: Optional[CancerType], expression: Callable[[str], GeneE
                            reason="too_few_markers" if groups else "no_groups", **common)
     threshold = config.lineage_min_score
     for group in ranked:
-        group.near_threshold = abs(group.score - threshold) <= config.lineage_near_threshold
+        group.near_threshold = (
+            abs(group.score - threshold) <= config.lineage_near_threshold + _ROUNDING)
     top = ranked[0]
     second = ranked[1] if len(ranked) > 1 else None
     margin = top.score - second.score if second else None
