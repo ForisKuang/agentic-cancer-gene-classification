@@ -23,7 +23,8 @@ Each record's tier comes from its exact final class, the triage.tsv headline:
 central_score is not part of the gene-assessment/1 record. In MySQL it is a
 column; for a file it comes from an optional sidecar, ``<file>.scores.tsv``
 (:func:`scores_path`), written by ``oncotagger_import --write-scores``. It is read
-only when ONCOTAGGER_EVIDENCE_MIN_SCORE is set.
+only when ONCOTAGGER_EVIDENCE_MIN_SCORE is set. A score the sidecar does not supply is
+a NULL score: only that record is ignored, whichever the source.
 """
 
 from __future__ import annotations

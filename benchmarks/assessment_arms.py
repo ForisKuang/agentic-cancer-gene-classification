@@ -153,6 +153,11 @@ def load_export(assessment_file: Path):
             f"assessment file has no usable record (ignored: {index.ignored or 'none'}); the assessment "
             "arms would run the normal pipeline for every gene"
         )
+    if index.scores_warning:
+        # The service runs on with a warning; a paid comparison without its evidence tier should not.
+        raise ArmsPreflightError(
+            f"{index.scores_warning} Write the scores sidecar (oncotagger_import --write-scores) or unset the filter"
+        )
     return index
 
 

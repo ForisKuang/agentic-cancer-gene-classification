@@ -362,7 +362,8 @@ missing.
 It refuses these before running anything:
 
 - an export that does not load and validate, has no usable record (with the arms' blinding and
-  synthetic settings), or lacks usable scores while `ONCOTAGGER_EVIDENCE_MIN_SCORE` is set
+  synthetic settings), or has a malformed scores sidecar or no score for any
+  evidence-class record while `ONCOTAGGER_EVIDENCE_MIN_SCORE` is set
 - an export with no `verdict_reuse` holdout gene: neither model would write anything, so the Haiku and
   Opus arms would be the same run. Coverage is computed the way
   the run matches genes: the holdout fusions go through the pipeline's own resolver, and each

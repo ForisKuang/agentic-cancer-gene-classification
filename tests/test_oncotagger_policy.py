@@ -390,22 +390,18 @@ def test_file_score_filter_reads_the_sidecar_and_notices_changes(
 @pytest.mark.parametrize(
     ("sidecar", "message"),
     [
-        (None, "is not usable"),
         ("gene\tcentral\n", "header must be"),
         ("assessment_id\tcentral_score\n{two}\t1.5\n", "not a score in"),
         ("assessment_id\tcentral_score\n{two}\tnan\n", "not a score in"),
         ("assessment_id\tcentral_score\n{two}\t0.5\n{two}\t0.6\n", "repeats"),
         ("assessment_id\tcentral_score\n{two}\n", "is not assessment_id"),
-        ("assessment_id\tcentral_score\noncotagger:20200101:HGNC:1\t0.5\n", "another export"),
-        ("assessment_id\tcentral_score\n{two}\t\n", "no score for any"),
     ],
 )
-async def test_score_filter_without_usable_scores_fails_loudly(
+async def test_score_filter_with_a_malformed_sidecar_fails_loudly(
     mysql_mode, monkeypatch, tmp_path, classed, sidecar, message
 ):
     path = _use_file(monkeypatch, tmp_path, classed)
-    if sidecar is not None:
-        policy.scores_path(path).write_text(sidecar.format(two=classed[1].assessment_id))
+    policy.scores_path(path).write_text(sidecar.format(two=classed[1].assessment_id))
     # Without the filter the sidecar is never read.
     assert len(assessments.get_assessment_index(str(path))) == 2
     monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)
@@ -415,12 +411,65 @@ async def test_score_filter_without_usable_scores_fails_loudly(
     assert index is None and "ONCOTAGGER_EVIDENCE_MIN_SCORE" in warning
 
 
-def test_score_filter_needs_no_sidecar_without_evidence_class_records(
+@pytest.mark.parametrize(
+    "sidecar",
+    [
+        None,  # no sidecar at all
+        "assessment_id\tcentral_score\n",  # no row for any record
+        "assessment_id\tcentral_score\noncotagger:20200101:HGNC:1\t0.5\n",  # another export's
+        "assessment_id\tcentral_score\n{two}\t\n",  # a row with a blank score
+    ],
+)
+async def test_absent_scores_drop_only_the_evidence_records_as_in_mysql(
+    mysql_mode, monkeypatch, tmp_path, classed, sidecar
+):
+    """IIb reuse and another producer's record survive; the unscored IIIa is ignored, with a warning."""
+    records = [classed[0], classed[1], _as_class(classed[2], "IIIc", producer="other-assessor"), classed[3]]
+    monkeypatch.setattr(
+        mysql_mode, "assessment_mode_allow_unknown_blinding_producers", "oncotagger,other-assessor"
+    )
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)
+    FakeDBStore.records, FakeDBStore.scores = records, {}
+    from_mysql, mysql_warning = await assessments.load_assessment_index_for_run_async()
+    path = _use_file(monkeypatch, tmp_path, records)
+    if sidecar is not None:
+        policy.scores_path(path).write_text(sidecar.format(two=classed[1].assessment_id))
+    from_file, file_warning = await assessments.load_assessment_index_for_run_async()
+    # A MySQL run reads one producer's rows, so the other producer's record is only in the file.
+    assert sorted(from_file.by_symbol) == ["SYNTHOT1", "SYNTHOT3"]
+    mysql_routes, mysql_hgnc, mysql_ignored = _routing(from_mysql)
+    file_routes, file_hgnc, file_ignored = _routing(from_file)
+    assert file_routes.pop("SYNTHOT3") == (records[2].assessment_id, "reuse")
+    assert file_hgnc - {records[2].gene.hgnc_id} == mysql_hgnc
+    assert (file_routes, file_ignored) == (mysql_routes, mysql_ignored)
+    assert from_file.ignored == {"oncotagger_ignored:IIIa:score": 1, "oncotagger_ignored:IV": 1}
+    assert file_warning == mysql_warning and "ONCOTAGGER_EVIDENCE_MIN_SCORE is set" in file_warning
+    # The warning comes with the cached index too, and reaches the run's own warnings on fallback.
+    assert (await assessments.load_assessment_index_for_run_async())[1] == file_warning
+    monkeypatch.setattr(mysql_mode, "assessment_mode_source", "mysql")
+    FakeDBStore.records = []
+    index, warning = await assessments.load_assessment_index_for_run_async()
+    assert len(index) == 2 and "file was used instead" in warning and file_warning in warning
+
+
+async def test_partly_absent_scores_are_logged_but_not_a_run_warning(
+    mysql_mode, monkeypatch, tmp_path, oncotagger_records, caplog
+):
+    records = [_as_class(r, c) for r, c in zip(oncotagger_records, ("IIb", "IIIa", "IIIb", "IV"))]
+    monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)
+    _use_file(monkeypatch, tmp_path, records, {records[1].assessment_id: 0.9})
+    index, warning = await assessments.load_assessment_index_for_run_async()
+    assert warning is None and sorted(index.by_symbol) == ["SYNTHOT1", "SYNTHOT2"]
+    assert "1 of 2 evidence-class OncoTagger record(s) have no central score" in caplog.text
+
+
+async def test_score_filter_needs_no_sidecar_without_evidence_class_records(
     mysql_mode, monkeypatch, tmp_path, classed
 ):
     monkeypatch.setattr(mysql_mode, "oncotagger_evidence_min_score", 0.5)
     path = _use_file(monkeypatch, tmp_path, [classed[0], classed[3]])  # IIb, IV
     assert sorted(assessments.get_assessment_index(str(path)).by_symbol) == ["SYNTHOT1"]
+    assert (await assessments.load_assessment_index_for_run_async())[1] is None
 
 
 def test_other_producers_in_a_file_are_reused_whatever_their_class(

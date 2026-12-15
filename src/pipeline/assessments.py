@@ -33,7 +33,10 @@ class AssessmentFileError(RuntimeError):
 
 
 class AssessmentScoresError(AssessmentFileError):
-    """ONCOTAGGER_EVIDENCE_MIN_SCORE is set but the file's central scores are not usable."""
+    """ONCOTAGGER_EVIDENCE_MIN_SCORE is set but the file's scores sidecar is malformed or unreadable.
+
+    Absent scores (no sidecar, no row, a blank value) are not an error: they are
+    NULL scores, as in MySQL (:func:`apply_oncotagger_policy`)."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,8 @@ class AssessmentIndex:
     # assessment_id -> oncotagger_policy tier, only for records the OncoTagger
     # class policy applies to; everything else is REUSE (assessment mode as before).
     tiers: Dict[str, str] = field(default_factory=dict)
+    # run warning: the score filter is on but no evidence-class record has a score
+    scores_warning: Optional[str] = None
 
     def __len__(self) -> int:
         return len(self.by_symbol)
@@ -231,7 +236,8 @@ def load_assessment_index_for_run() -> Tuple[Optional[AssessmentIndex], Optional
     """(index, run warning). (None, None) when assessment mode is off.
 
     A configured-but-unusable file degrades to the normal pipeline for every
-    gene, with a run-level warning, instead of failing the whole run.
+    gene, with a run-level warning, instead of failing the whole run. An index
+    can also come with a warning (``scores_warning``).
     """
     if not settings.assessment_mode_enabled:
         return None, None
@@ -240,7 +246,8 @@ def load_assessment_index_for_run() -> Tuple[Optional[AssessmentIndex], Optional
         logger.error("ASSESSMENT_MODE_ENABLED is set but ASSESSMENT_MODE_FILE is empty")
         return None, "Assessment mode is enabled but no assessment file is configured; normal pipeline used."
     try:
-        return get_assessment_index(path), None
+        index = get_assessment_index(path)
+        return index, index.scores_warning
     except AssessmentScoresError as exc:
         logger.error("Assessment scores unusable, falling back to the normal pipeline: %s", exc)
         return None, (
@@ -274,12 +281,17 @@ def apply_oncotagger_policy(
     producers are left exactly as they are. Metadata contains the class, export
     ID and central score, keyed by assessment ID: the stored columns for MySQL,
     :func:`_file_metadata` for a file. This is the only place the policy is applied.
+
+    Under a score filter a record without a score is ignored on its own; every
+    other record keeps its route. If that is every evidence-class record, the
+    filter has silently switched the evidence tier off, so ``scores_warning`` says so.
     """
     from src.pipeline import oncotagger_policy as policy
 
     reuse_min, evidence_min, min_score = _policy_settings()
     by_hgnc, by_symbol = dict(index.by_hgnc), dict(index.by_symbol)
     ignored, tiers = dict(index.ignored), {}
+    evidence_class = unscored_evidence = 0
     for record in list(index.by_symbol.values()):
         if record.provenance.producer != policy.PRODUCER:
             continue
@@ -295,16 +307,19 @@ def apply_oncotagger_policy(
             evidence_min_class=evidence_min,
             evidence_min_score=min_score,
         )
+        unfiltered = policy.tier(
+            final_class,
+            None,
+            reuse_min_class=reuse_min,
+            evidence_min_class=evidence_min,
+            evidence_min_score=None,
+        )
+        if unfiltered == policy.EVIDENCE:
+            evidence_class += 1
+            unscored_evidence += score is None
         if tier == policy.IGNORE:
-            unscored = policy.tier(
-                final_class,
-                None,
-                reuse_min_class=reuse_min,
-                evidence_min_class=evidence_min,
-                evidence_min_score=None,
-            )
             reason = f"oncotagger_ignored:{final_class or 'unknown_class'}"
-            if unscored != policy.IGNORE:
+            if unfiltered != policy.IGNORE:
                 reason += ":score"
             ignored[reason] = ignored.get(reason, 0) + 1
             by_symbol.pop(record.gene.symbol.upper(), None)
@@ -312,8 +327,19 @@ def apply_oncotagger_policy(
                 by_hgnc.pop(record.gene.hgnc_id, None)
         elif tier == policy.EVIDENCE:
             tiers[record.assessment_id] = tier
+    scores_warning = None
+    if min_score is not None and unscored_evidence:
+        logger.warning("%s: ONCOTAGGER_EVIDENCE_MIN_SCORE is set but %d of %d evidence-class OncoTagger "
+                       "record(s) have no central score; those are ignored",
+                       index.path, unscored_evidence, evidence_class)
+        if unscored_evidence == evidence_class:
+            scores_warning = (
+                "ONCOTAGGER_EVIDENCE_MIN_SCORE is set but no evidence-class OncoTagger record has a central "
+                "score, so none was used as evidence; those genes got the normal pipeline."
+            )
     return AssessmentIndex(
-        path=index.path, by_hgnc=by_hgnc, by_symbol=by_symbol, ignored=ignored, tiers=tiers
+        path=index.path, by_hgnc=by_hgnc, by_symbol=by_symbol, ignored=ignored, tiers=tiers,
+        scores_warning=scores_warning,
     )
 
 
@@ -336,9 +362,10 @@ def _file_metadata(index: AssessmentIndex, path: str) -> Dict[str, tuple[Optiona
     The class is the record's own headline (None unless it is exactly one known
     class; never derived from the bucket). Scores come from the sidecar, and only
     when the score filter is set and a record is in the evidence class range. A
-    missing or malformed sidecar, one without a row for such a record, or one
-    with no score for any of them raises AssessmentScoresError: the filter
-    would otherwise silently drop every evidence record.
+    score the file does not supply (no sidecar, no row for the record, a blank
+    value) is None, like a NULL in MySQL, and apply_oncotagger_policy ignores
+    that record only. A sidecar that exists but is malformed or unreadable
+    raises AssessmentScoresError: its values cannot be trusted.
     """
     from src.pipeline import oncotagger_policy as policy
 
@@ -355,21 +382,18 @@ def _file_metadata(index: AssessmentIndex, path: str) -> Dict[str, tuple[Optiona
         sidecar = policy.scores_path(path)
         try:
             scores = policy.read_scores(sidecar)
+        except FileNotFoundError:
+            logger.warning("No scores sidecar %s; write it with oncotagger_import --write-scores", sidecar)
         except (OSError, ValueError) as exc:
             raise AssessmentScoresError(
                 f"ONCOTAGGER_EVIDENCE_MIN_SCORE is set but {sidecar} is not usable ({exc}); write it with "
                 "oncotagger_import --write-scores, or unset the score filter"
             ) from exc
-        missing = [assessment_id for assessment_id in needed if assessment_id not in scores]
-        if missing:
-            raise AssessmentScoresError(
-                f"{sidecar} has no row for {len(missing)} record(s) of {path}, first {missing[0]}; "
-                "it belongs to another export"
-            )
-        if all(scores[assessment_id] is None for assessment_id in needed):
-            raise AssessmentScoresError(
-                f"ONCOTAGGER_EVIDENCE_MIN_SCORE is set but {sidecar} has no score for any evidence-class record"
-            )
+        else:
+            missing = [assessment_id for assessment_id in needed if assessment_id not in scores]
+            if missing:
+                logger.warning("%s has no row for %d evidence-class record(s) of %s, first %s; it may belong "
+                               "to another export", sidecar, len(missing), path, missing[0])
     return {
         r.assessment_id: (classes[r.assessment_id], r.provenance.run_id.split(":")[0], scores.get(r.assessment_id))
         for r in records
@@ -446,7 +470,8 @@ async def load_assessment_index_for_run_async() -> Tuple[Optional[AssessmentInde
     if settings.assessment_mode_source != "mysql":
         return load_assessment_index_for_run()
     try:
-        return await get_db_assessment_index(settings.assessment_mode_db_producer), None
+        index = await get_db_assessment_index(settings.assessment_mode_db_producer)
+        return index, index.scores_warning
     except AssessmentFileError as exc:
         logger.error("Assessment table unusable: %s", exc)
     if not settings.assessment_mode_file.strip():
@@ -454,4 +479,5 @@ async def load_assessment_index_for_run_async() -> Tuple[Optional[AssessmentInde
     index, warning = load_assessment_index_for_run()
     if index is None:
         return None, warning
-    return index, "Assessment table could not be loaded; the assessment file was used instead."
+    fallback = "Assessment table could not be loaded; the assessment file was used instead."
+    return index, f"{fallback} {warning}" if warning else fallback

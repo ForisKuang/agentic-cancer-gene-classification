@@ -1204,7 +1204,7 @@ record (the default 64 MiB does).
 | `ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS` | `""` | Comma-separated producers whose `blinding_mode: "unknown"` records pass the full-blinding gate (see below). |
 | `ONCOTAGGER_REUSE_MIN_CLASS` | `IIb` | Lowest OncoTagger class whose verdict is reused. |
 | `ONCOTAGGER_EVIDENCE_MIN_CLASS` | `IIIb` | Lowest class whose papers are used as evidence. Must be at or below the reuse floor. |
-| `ONCOTAGGER_EVIDENCE_MIN_SCORE` | unset | Optional `central_score` minimum for the evidence tier (0-1). Unset: no score filter. With an assessment file it needs the `<file>.scores.tsv` sidecar. |
+| `ONCOTAGGER_EVIDENCE_MIN_SCORE` | unset | Optional `central_score` minimum for the evidence tier (0-1). Unset: no score filter. Records without a score are then ignored; with an assessment file, scores come from the `<file>.scores.tsv` sidecar. |
 
 These are annotation-service settings (they act when genes are annotated), not
 sync-job settings. An unknown class, an evidence floor above the reuse floor, or
@@ -1247,11 +1247,12 @@ With a file, `central_score` comes from `<file>.scores.tsv` (columns
 `assessment_id`, `central_score`; blank means no score), which
 `oncotagger_import --out <file> --write-scores` writes. It is read only when
 `ONCOTAGGER_EVIDENCE_MIN_SCORE` is set and the file has evidence-class records.
-If it is then missing, malformed, lacks a row for one of those records, or has
-no score for any of them, the file is refused: the error is logged and every
-gene gets the normal pipeline with a run warning naming the setting (the
-benchmark stops instead). A record whose own score is blank is ignored, as in
-MySQL.
+A record without a score (no sidecar, no row, or a blank value) is ignored on its
+own, exactly as a NULL `central_score` in MySQL; reuse records and other
+producers' records keep their routes. If no evidence-class record has a score,
+from either source, the run carries a warning naming the setting (the benchmark
+stops instead). Only a sidecar that exists but is malformed or unreadable makes
+the file unusable: every gene then gets the normal pipeline, with a run warning.
 
 **Scores.** Within one export each class occupies its own `central_score` band.
 In the Dec-3 export: I 0.8–1.0, II 0.6–0.8, IIIa/IIIb 0.4–0.6, IIIc 0.2–0.4,
