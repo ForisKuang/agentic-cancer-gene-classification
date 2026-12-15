@@ -199,6 +199,7 @@ def gene_routes(assessment_file: Path, index, gene_map) -> List[Dict[str, Any]]:
     arms' settings.
     """
     from src.pipeline import oncotagger_policy as policy
+    from src.pipeline.assessment_mode import candidate_pmids
     from src.pipeline.assessments import _index_settings, build_index, read_assessments
 
     records = read_assessments(assessment_file)
@@ -216,6 +217,8 @@ def gene_routes(assessment_file: Path, index, gene_map) -> List[Dict[str, Any]]:
         else:
             unresolved = not resolved.resolved or resolved.unresolvable
             route, reason = NOT_IN_EXPORT, "gene_not_resolved" if unresolved else "no_record"
+        # Papers the pipeline will try to fetch for this route (PubMed may return fewer).
+        papers = {VERDICT_REUSE: candidate_pmids, EVIDENCE_ONLY: lambda r: r.supporting_pmids()}.get(route)
         is_oncotagger = record is not None and record.provenance.producer == policy.PRODUCER
         routes.append({
             "gene": canonical,
@@ -226,6 +229,7 @@ def gene_routes(assessment_file: Path, index, gene_map) -> List[Dict[str, Any]]:
             "oncotagger_class": policy.headline(record) if is_oncotagger else None,
             "route": route,
             "reason": reason,
+            "candidate_papers": len(papers(record)) if papers else None,
         })
     return routes
 
@@ -241,6 +245,7 @@ def holdout_routes(
         route = by_gene.get(resolved.upper()) or {
             "hgnc_id": None, "assessment_id": None, "producer": None, "blinding_mode": None,
             "oncotagger_class": None, "route": NOT_IN_EXPORT, "reason": "gene_not_resolved",
+            "candidate_papers": None,
         }
         rows.append({**route, "gene": gene, "resolved_gene": resolved})
     return rows
@@ -252,26 +257,51 @@ def route_counts(rows: Iterable[Dict[str, Any]]) -> Dict[str, int]:
 
 
 def planned_llm_calls(
-    arms: Iterable[str], routes: List[Dict[str, Any]], gene_map, n_scored: int, no_judge: bool
-) -> Dict[str, Dict[str, int]]:
-    """Planned paid calls per arm: one per annotated gene, plus the judge's.
+    arms: Iterable[str], routes: List[Dict[str, Any]], gene_map, holdout: List[Dict], no_judge: bool
+) -> Dict[str, Any]:
+    """Planned paid calls per arm: the first call of each step, for every gene that can reach it.
 
-    A baseline, not a cap; see PLANNED_CALLS_NOTE for what can add to it.
+    Calls known to be skipped are left out and named in ``skipped``: the rationale
+    of a reused verdict whose record names no paper (assessment_mode returns
+    before the model call), and the judge without a reference summary
+    (judge._judge_one scores it itself). ``upper_bounds`` says which of the rest
+    still depend on the run; PLANNED_CALLS_NOTE says what can add calls.
     """
     unresolvable = {canonical for canonical, (resolved, _inputs) in gene_map.items() if resolved.unresolvable}
-    reused = sum(1 for route in routes if route["route"] == VERDICT_REUSE)
+    reused = [route for route in routes if route["route"] == VERDICT_REUSE]
+    without_papers = [route["gene"] for route in reused if not route["candidate_papers"]]
+    without_reference = [row["gene"] for row in holdout if not row.get("gene_summary")]
+    judged = 0 if no_judge else len(holdout) - len(without_reference)
     annotated = len(routes) - len(unresolvable)  # unresolvable genes never reach a model
     plan = {}
     for arm in arms:
-        rationale = 0 if arm == "normal" else reused
-        calls = {"rationale": rationale, "synthesis": annotated - rationale, "judge": 0 if no_judge else n_scored}
+        assessed = arm != "normal"
+        calls = {
+            "rationale": len(reused) - len(without_papers) if assessed else 0,
+            "synthesis": annotated - (len(reused) if assessed else 0),
+            "judge": judged,
+        }
         plan[arm] = {**calls, "total": sum(calls.values())}
-    return plan
+    return {
+        "per_arm": plan,
+        "upper_bounds": dict(CALL_UPPER_BOUNDS),
+        "skipped": {
+            "rationale_without_candidate_papers": without_papers,
+            "judge_without_reference_summary": [] if no_judge else without_reference,
+        },
+        "note": PLANNED_CALLS_NOTE,
+    }
 
 
+# Counts of first calls that the run can only lower, and why.
+CALL_UPPER_BOUNDS = {
+    "rationale": "no call if PubMed returns none of the record's papers, or the fetch fails",
+    "synthesis": "no call if PubMed retrieval fails",
+    "judge": "no call if the arm wrote no summary for the gene",
+}
 PLANNED_CALLS_NOTE = (
-    "One call per gene. Not a cap: a synthesis gene can add paper selection, an agentic PubMed search and an "
-    "Opus escalation; a rationale can add one retry"
+    "At most one first call per gene and step. The total is not a spending cap: a synthesis gene can add paper "
+    "selection, an agentic PubMed search and an Opus escalation; a rationale can add one retry"
 )
 
 
@@ -648,10 +678,7 @@ async def build_plan(
             route_counts=route_counts(rows),
             problem=coverage_problem(coverage, rows, len(gene_map)),
         )
-    plan["planned_llm_calls"] = {
-        "per_arm": planned_llm_calls(arms, routes, gene_map, len(holdout), no_judge),
-        "note": PLANNED_CALLS_NOTE,
-    }
+    plan["planned_llm_calls"] = planned_llm_calls(arms, routes, gene_map, holdout, no_judge)
     return plan
 
 
@@ -793,14 +820,20 @@ def print_preflight(plan: Dict[str, Any]) -> None:
         in_export = sum(1 for row in plan["gene_routes"] if row["route"] != NOT_IN_EXPORT)
         print(f"\n  Holdout coverage: {in_export} of {len(plan['gene_routes'])} genes have a record in the export")
         print("  Routes: " + ", ".join(f"{route} {count}" for route, count in plan["route_counts"].items()))
-    print("\n  Planned paid LLM calls (unscored fusion partners included):")
-    for arm, calls in plan["planned_llm_calls"]["per_arm"].items():
+    planned = plan["planned_llm_calls"]
+    print("\n  Planned paid LLM calls, upper bounds on first calls (unscored fusion partners included):")
+    for arm, calls in planned["per_arm"].items():
         model = plan["effective_rationale_models"][arm]
         print(
-            f"    {arm:<18}{calls['total']:>4}  (rationale {calls['rationale']}, synthesis {calls['synthesis']}, "
-            f"judge {calls['judge']})" + (f"  rationale model {model}" if model else "")
+            f"    {arm:<18}<= {calls['total']:<4} (rationale <= {calls['rationale']}, "
+            f"synthesis <= {calls['synthesis']}, judge <= {calls['judge']})" + (f"  rationale model {model}" if model else "")
         )
-    print(f"    {plan['planned_llm_calls']['note']}.\n")
+    for step, why in planned["upper_bounds"].items():
+        print(f"    {step}: {why}")
+    for step, genes in planned["skipped"].items():
+        if genes:
+            print(f"    not counted, {step.replace('_', ' ')}: {', '.join(genes)}")
+    print(f"    {planned['note']}.\n")
 
 
 def _print_by_route(report: Dict[str, Any], names: List[str], width: int) -> None:

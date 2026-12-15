@@ -351,6 +351,13 @@ a pair, kappa when their gold labels are all one class. The overall metrics keep
 differ between Haiku and Opus by design. `route_mismatches` lists genes that did not follow their
 planned route, and `evidence_fetch_failed` lists evidence genes whose papers could not be fetched.
 
+The preflight's `planned_llm_calls` counts, per arm, the first call of each step (rationale, synthesis,
+judge) for every gene that can reach it. Calls known to be skipped are left out and listed under
+`skipped`: the rationale of a reused verdict whose record names no paper, and the judge for a holdout
+gene without a reference summary. The counts are upper bounds on first calls (`upper_bounds` says why
+each can be lower, e.g. PubMed returning none of the papers), not a spending cap: escalations and
+retries can add calls.
+
 Results are labelled **exploratory**: OncoTagger's export does not record its blinding mode. The
 assessment arms set `ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS` to include `oncotagger` for
 their own run only (a context-local override, so a pipeline run overlapping it in the same process

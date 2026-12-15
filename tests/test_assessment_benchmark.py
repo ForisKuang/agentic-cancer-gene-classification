@@ -896,7 +896,7 @@ def test_preflight_prints_coverage_routes_and_planned_calls_without_paid_calls(
 ):
     _no_paid_calls(monkeypatch)
     output = tmp_path / "plan.json"
-    _preflight(monkeypatch, _oncotagger_export(tmp_path), _holdout(tmp_path, *ROUTED_GENES),
+    _preflight(monkeypatch, _oncotagger_export(tmp_path), _summaries(_holdout(tmp_path, *ROUTED_GENES)),
                "--output", str(output))
     printed = capsys.readouterr().out
     assert "Holdout coverage: 5 of 6 genes have a record in the export" in printed
@@ -910,6 +910,80 @@ def test_preflight_prints_coverage_routes_and_planned_calls_without_paid_calls(
         "assessment-haiku": {"rationale": 1, "synthesis": 5, "judge": 6, "total": 12},
         "assessment-opus": {"rationale": 1, "synthesis": 5, "judge": 6, "total": 12},
     }
+
+
+def _summaries(holdout, without=()):
+    """Add a reference gene_summary (what the judge needs) to every row except ``without``."""
+    rows = [json.loads(line) for line in holdout.read_text().splitlines()]
+    for row in rows:
+        row["gene_summary"] = None if row["gene"] in without else "SYNTHETIC reference."
+    holdout.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return holdout
+
+
+def _without_papers(export, *genes):
+    """Strip every PMID from the records of ``genes`` (trial IDs stay, so decisions keep support)."""
+    records = [json.loads(line) for line in export.read_text().splitlines()]
+
+    def strip(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "supporting_ids":
+                    node[key] = [{"type": "nct", "id": "NCT90000001"}]
+                else:
+                    strip(value)
+        elif isinstance(node, list):
+            for value in node:
+                strip(value)
+
+    for record in records:
+        if record["gene"]["symbol"] in genes:
+            strip(record["decisions"])
+            record["provenance"]["pmids_considered"] = []
+    export.write_text("".join(json.dumps(record) + "\n" for record in records))
+    return export
+
+
+def test_preflight_leaves_out_calls_known_to_be_skipped(monkeypatch, capsys, tmp_path, routed):
+    _no_paid_calls(monkeypatch)
+    export = _without_papers(
+        _oncotagger_export(tmp_path, classes=("IIb", "IIa", "IIIa", "IV", None)), "SYNTHGENE2"
+    )
+    output = tmp_path / "plan.json"
+    _preflight(monkeypatch, export, _summaries(_holdout(tmp_path, *ROUTED_GENES), without=("SYNTHGENE4",)),
+               "--output", str(output))
+    planned = json.loads(output.read_text())["planned_llm_calls"]
+    # SYNTHGENE1 and 2 are reused, but 2 names no paper: no rationale call, and no synthesis either.
+    assert planned["per_arm"] == {
+        "normal": {"rationale": 0, "synthesis": 6, "judge": 5, "total": 11},
+        "assessment-haiku": {"rationale": 1, "synthesis": 4, "judge": 5, "total": 10},
+        "assessment-opus": {"rationale": 1, "synthesis": 4, "judge": 5, "total": 10},
+    }
+    assert planned["skipped"] == {
+        "rationale_without_candidate_papers": ["SYNTHGENE2"],
+        "judge_without_reference_summary": ["SYNTHGENE4"],
+    }
+    assert set(planned["upper_bounds"]) == {"rationale", "synthesis", "judge"}
+    printed = capsys.readouterr().out
+    assert "upper bounds" in printed and "rationale <= 1, synthesis <= 4, judge <= 5" in printed
+    assert "not counted, rationale without candidate papers: SYNTHGENE2" in printed
+
+
+async def test_the_skipped_calls_really_are_skipped(monkeypatch, tmp_path, routed):
+    """What the preflight leaves out matches the code that would have made the call."""
+    from benchmarks import judge
+    from src.pipeline import assessment_mode
+
+    _no_paid_calls(monkeypatch)
+    assert judge._judge_one("G", "a summary", None)["score"] == 2
+    export = _without_papers(_oncotagger_export(tmp_path), "SYNTHGENE1")
+    record = next(r for r in assessments.read_assessments(export) if r.gene.symbol == "SYNTHGENE1")
+    assert assessment_mode.candidate_pmids(record) == []
+    annotation = await assessment_mode.annotate_gene_from_assessment(
+        gene="SYNTHGENE1", fusions=[], assessment=record, in_oncokb=False,
+        cancer_type_prevalence=None, gene_identity=None,
+    )
+    assert annotation.external_assessment["rationale_status"] == "no_fetchable_pmids"
 
 
 def test_preflight_counts_unscored_fusion_partners(monkeypatch, tmp_path, routed):
