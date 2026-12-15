@@ -1,5 +1,6 @@
 """Normalize only unambiguous retired HGNC symbols from the pinned RNA map."""
 
+import re
 from functools import cache
 from pathlib import Path
 
@@ -25,3 +26,21 @@ def canonical(symbol: str) -> str:
     if symbol in GENES:
         return symbol
     return _previous().get(symbol, symbol)
+
+
+P14 = {"CDKN2AP14ARF", "P14ARF"}
+P16 = {"CDKN2AP16INK4A", "P16INK4A"}
+
+
+def resolve(symbol: str, *, mutation: bool = False, mapped: str | None = None) -> str:
+    """Keep non-symbol text local even if the row also contains an Entrez ID."""
+    key = symbol.upper()
+    if key in P14:
+        return symbol if mutation else "CDKN2A"
+    if key in P16:
+        return "CDKN2A"
+    if key in GENES:
+        return key
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9.-]{0,63}", symbol):
+        return symbol
+    return canonical(mapped or symbol)

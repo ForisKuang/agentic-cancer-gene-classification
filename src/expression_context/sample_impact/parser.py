@@ -9,8 +9,8 @@ from pydantic import ValidationError
 from ..sample_runs.models import SAMPLE_ID_PATTERN, SampleRunRecord
 from ..sample_runs.multipart import FormPart
 from ..sample_runs.parser import ParseLimits, _records, decompress
-from .models import CALLS, CNA, SV, ImpactRecord, Mutation
-from .symbols import GENES, canonical
+from .models import CALLS, CNA, SV, ImpactRecord, Mutation, merge_gene
+from .symbols import GENES, canonical, resolve
 
 LIMITS = ParseLimits(max_columns=50000)
 PREFIX = re.compile(r"^(P-?[0-9]+|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4})(?:[-_.]|$)", re.I)
@@ -28,21 +28,23 @@ def _integer(raw):
     return int(raw)
 
 
-def _symbol(row, entrez, line, prefix=""):
-    symbol = row.get(prefix + "Hugo_Symbol", "").upper()
-    if symbol in GENES:
-        return symbol
+def _symbol(row, entrez, line, prefix="", *, mutation=False):
+    raw = row.get(prefix + "Hugo_Symbol", "")
     number = row.get(prefix + "Entrez_Gene_Id")
-    if number and number not in ("NA", "0") and number in entrez:
-        return canonical(entrez[number])
-    if symbol and symbol not in ("NA", "UNKNOWN"):
-        return canonical(symbol)
+    mapped = entrez.get(number) if number and number not in ("NA", "0") else None
+    if raw and raw.upper() not in ("NA", "UNKNOWN"):
+        gene = resolve(raw, mutation=mutation, mapped=mapped)
+        mismatch = bool(raw.upper() in GENES and mapped and canonical(mapped) != gene)
+        return gene, raw if gene != raw else None, mismatch
+    if mapped:
+        return canonical(mapped), None, False
     if number and number not in ("NA", "0"):
         raise InvalidImpact(f"line {line}: Entrez ID cannot be resolved in the active bundle.")
-    return None
+    return None, None, False
 
 
-def _mutation(row, gene, status):
+def _mutation(row, resolved, status):
+    gene, source, mismatch = resolved
     alt, ref, depth = (_integer(row.get(k)) for k in ("t_alt_count", "t_ref_count", "t_depth"))
     vaf = row.get("VAF") or row.get("vaf")
     if vaf in ("NA", ""):
@@ -59,6 +61,8 @@ def _mutation(row, gene, status):
         change = "Promoter"
     return Mutation(
         gene=gene,
+        source_gene=source,
+        gene_id_mismatch=mismatch,
         origin=status if status in {"somatic", "germline"} else "unknown",
         genome_build=row.get("NCBI_Build") or None,
         protein_change=change or None,
@@ -73,9 +77,14 @@ def _mutation(row, gene, status):
 def _sv(row, first, second):
     kind = row.get("Class", "").upper()
 
+    if not first[0]:
+        first, second = second, first
     return SV(
-        gene1=first or second,
-        gene2=second if first else None,
+        gene1=first[0],
+        source_gene1=first[1],
+        gene2=second[0],
+        source_gene2=second[1],
+        gene_id_mismatch=first[2] or second[2],
         description=row.get("Event_Info") or None,
         origin=row["SV_Status"].upper(),
         sv_type=kind
@@ -109,6 +118,10 @@ def _table(kind, text, sample, entrez):
     excluded = 0
     findings = []
     covered = set()
+    # Keep zero rows compact even in genome-wide matrices. Materialize
+    # neutral calls only where they must be reconciled with an alteration.
+    zeros = {}
+    altered = {}
     seen = set()
     matched = False
     for n, (line, cells) in enumerate(rows, 1):
@@ -124,7 +137,7 @@ def _table(kind, text, sample, entrez):
                 if status in {"wildtype", "loh", "none"}:
                     excluded += 1
                     continue
-                findings.append(_mutation(row, _symbol(row, entrez, line), status))
+                findings.append(_mutation(row, _symbol(row, entrez, line, mutation=True), status))
             elif kind == "sv":
                 findings.append(
                     _sv(
@@ -134,18 +147,30 @@ def _table(kind, text, sample, entrez):
                     )
                 )
             else:
-                gene = (_symbol(row, entrez, line) or "").upper()
-                if not re.fullmatch("[A-Z][A-Z0-9._-]{0,63}", gene) or gene in seen:
+                gene, source, mismatch = _symbol(row, entrez, line)
+                literal = source or gene
+                if not gene or len(literal) > 256 or literal in seen:
                     raise ValueError
-                seen.add(gene)
+                seen.add(literal)
                 value = row[sample if matrix else "Value"]
                 if value == "NA":
                     continue
                 covered.add(gene)
-                if value != "0":
+                if value == "0":
+                    zeros.setdefault(gene, []).append((source, mismatch))
+                else:
                     if value not in ("-2", "-1.5", "-1", "1", "2"):
                         raise ValueError
-                    findings.append(CNA(gene=gene, change=CALLS[float(value)], value=float(value)))
+                    call = CNA(
+                        gene=gene,
+                        source_gene=source,
+                        gene_id_mismatch=mismatch,
+                        change=CALLS[float(value)],
+                        value=float(value),
+                    )
+                    altered.setdefault(gene, []).append(call)
+                    if len(altered) > 10000:
+                        raise ValueError
             if len(findings) > 10000:
                 raise ValueError
         except InvalidImpact:
@@ -160,8 +185,24 @@ def _table(kind, text, sample, entrez):
     if kind == "maf":
         section["excluded_count"] = excluded
     if kind == "cna":
+        for gene, calls in altered.items():
+            for source, mismatch in zeros.pop(gene, []):
+                calls.append(
+                    CNA(
+                        gene=gene,
+                        source_gene=source,
+                        gene_id_mismatch=mismatch,
+                        change="neutral",
+                        value=0,
+                    )
+                )
+            findings.append(merge_gene(gene, calls))
         section.update(
-            covered_genes=sorted(covered), status="assessed" if covered else "not_assessed"
+            coverage_sources={
+                source: gene for gene, rows in zeros.items() for source, _ in rows if source
+            },
+            covered_genes=sorted(covered),
+            status="assessed" if covered else "not_assessed",
         )
     return section
 

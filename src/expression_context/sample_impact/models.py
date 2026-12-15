@@ -3,7 +3,6 @@ from datetime import datetime
 from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import (
-    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -12,11 +11,9 @@ from pydantic import (
     model_validator,
 )
 
-from .symbols import canonical
+from .symbols import P14, P16, resolve
 
-Gene = Annotated[
-    str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9._-]{0,63}$"), AfterValidator(canonical)
-]
+Gene = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 Text = Annotated[str, StringConstraints(min_length=1, max_length=2048)]
 Fraction = Annotated[float, Field(ge=0, le=1)]
 Positive = Annotated[float, Field(ge=0)]
@@ -33,6 +30,8 @@ class Annotation(Model):
     status: Literal["annotated", "not_annotated", "failed"] = "not_annotated"
     reason: Text | None = None
     caution: Literal["out_of_frame", "antisense", "mid_exon"] | None = None
+    queried_as_deletion: bool = False
+    retryable: bool = False
     data_version: Text | None = None
     highest_sensitive_level: Text | None = None
     highest_resistance_level: Text | None = None
@@ -41,10 +40,26 @@ class Annotation(Model):
 
 class Alteration(Model):
     oncokb: Annotation = Field(default_factory=Annotation)
+    gene_id_mismatch: bool = False
 
 
-class Mutation(Alteration):
+class SingleGene(Alteration):
     gene: Gene
+    source_gene: Gene | None = None
+
+    @model_validator(mode="after")
+    def normalize_gene(self):
+        original = self.source_gene or self.gene
+        if isinstance(self, Mutation) and original.upper() in P14:
+            self.gene = original
+            return self
+        self.gene = resolve(self.gene, mutation=isinstance(self, Mutation))
+        if original != self.gene:
+            self.source_gene = original
+        return self
+
+
+class Mutation(SingleGene):
     protein_change: Annotated[str, StringConstraints(min_length=1, max_length=16384)] | None = None
     origin: Literal["somatic", "germline", "unknown"] = "unknown"
     genome_build: Text | None = None
@@ -65,9 +80,7 @@ class Mutation(Alteration):
         )
 
     vaf: Fraction | None = None
-    chromosome: (
-        Annotated[str, StringConstraints(pattern=r"^(chr)?([1-9]|1[0-9]|2[0-2]|X|Y|MT?)$")] | None
-    ) = None
+    chromosome: Text | None = None
     start: Annotated[int, Field(gt=0)] | None = None
     end: Annotated[int, Field(gt=0)] | None = None
 
@@ -78,12 +91,33 @@ class Mutation(Alteration):
         return self
 
 
-CALLS = {-2: "deletion", -1.5: "deletion", -1: "shallow_deletion", 1: "gain", 2: "amplification"}
+CALLS = {
+    0: "neutral",
+    -2: "deletion",
+    -1.5: "deletion",
+    -1: "shallow_deletion",
+    1: "gain",
+    2: "amplification",
+}
 
 
-class CNA(Alteration):
+class CNASource(Model):
     gene: Gene
-    change: Literal["amplification", "deletion", "gain", "shallow_deletion"]
+    change: Literal["amplification", "deletion", "gain", "shallow_deletion", "neutral"]
+    value: float | None = None
+
+
+class CNA(SingleGene):
+    change: Literal[
+        "amplification",
+        "deletion",
+        "gain",
+        "shallow_deletion",
+        "neutral",
+        "not_assessed",
+        "conflicting",
+    ]
+    sources: list[CNASource] = Field(default_factory=list)
     value: float | None = None
 
     @model_validator(mode="after")
@@ -95,8 +129,9 @@ class CNA(Alteration):
 
 # An unlabelled eight-digit number may be a breakpoint.
 BARCODE = re.compile(
-    r"\bP(?:-\d+|\d{7,})(?:-[A-Z0-9]+)*|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}(?:-[A-Z0-9]+)*|S_[A-Z]_\d+(?:_[A-Z0-9]+)+"
-    r"|\b(?:MRN|medical record (?:number|no\.?)|patient (?:id|number))\s*[:#=-]?\s*\d{8}\b",
+    r"(?:DMP-\d+|P[-_]?\d{7,}|\bP-\d+)(?:[-_][A-Z0-9]+)*"
+    r"|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}(?:-[A-Z0-9]+)*|S_[A-Z]_\d+(?:_[A-Z0-9]+)+"
+    r"|\b(?:MRNs?|medical record (?:number|no\.?)|patient (?:id|number))\s*(?:is\s+)?[:#=-]?\s*\d{8}\b",
     re.I,
 )
 FRAME_PRIORITY = ("unknown", "in_frame", "mid_exon", "out_of_frame", "antisense")
@@ -105,6 +140,8 @@ FRAME_PRIORITY = ("unknown", "in_frame", "mid_exon", "out_of_frame", "antisense"
 class SV(Alteration):
     gene1: Gene
     gene2: Gene | None = None
+    source_gene1: Gene | None = None
+    source_gene2: Gene | None = None
     description: Text | None = None
     frame: Literal["in_frame", "out_of_frame", "antisense", "mid_exon", "unknown"] = "unknown"
     frame_conflict: bool = False
@@ -116,11 +153,21 @@ class SV(Alteration):
 
     @model_validator(mode="after")
     def derive_fusion(self):
+        first, second = resolve(self.gene1), resolve(self.gene2) if self.gene2 else None
+        if self.gene1 != first:
+            self.source_gene1 = self.source_gene1 or self.gene1
+        if self.gene2 != second:
+            self.source_gene2 = self.source_gene2 or self.gene2
+        self.gene1, self.gene2 = first, second
         self.fusion = self.gene2 is not None and self.gene1 != self.gene2
         if self.description:
             self.description = BARCODE.sub("[redacted]", self.description)
         text = re.sub(r"[-_ ]+", " ", (self.description or "").lower())
-        text = re.sub(r"\bnot in frame\b", "out of frame", text)
+        text = re.sub(
+            r"\b(?:(?:not|non) (?:predicted to be )?(?:an? )?in frame|out of (?:reading )?frame|frame ?shift)\b",
+            "out of frame",
+            text,
+        )
         evidence = {self.frame}
         for term in FRAME_PRIORITY[1:]:
             if re.search(r"\b" + term.replace("_", " ") + r"\b", text):
@@ -149,20 +196,82 @@ class Mutations(Section[Mutation]):
     excluded_count: Annotated[int, Field(ge=0)] = 0
 
 
+def merge_gene(gene: str, calls: list[CNA]) -> CNA:
+    """Merge independent source rows without choosing an arbitrary winner."""
+    if len(calls) == 1:
+        return calls[0]
+    sources = []
+    for call in calls:
+        if call.sources:
+            sources.extend(call.sources)
+        elif call.change != "conflicting" and call.change != "not_assessed":
+            sources.append(
+                CNASource(gene=call.source_gene or call.gene, change=call.change, value=call.value)
+            )
+        else:
+            raise ValueError("Missing source calls")
+    sources.sort(key=lambda source: source.gene)
+    if len({s.gene for s in sources}) != len(sources):
+        raise ValueError("Duplicate CNA source")
+    changes = {s.change for s in sources}
+    transcript = any(s.gene.upper() in P14 | P16 for s in sources)
+    if not transcript and len(changes) > 1:
+        changes.discard("neutral")
+    change = next(iter(changes)) if len(changes) == 1 else "conflicting"
+    values = {s.value for s in sources if s.change == change and s.value is not None}
+    return CNA(
+        gene=gene,
+        change=change,
+        value=next(iter(values)) if len(values) == 1 else None,
+        sources=sources,
+        gene_id_mismatch=any(c.gene_id_mismatch for c in calls),
+    )
+
+
 class CopyNumbers(Section[CNA]):
     covered_genes: list[Gene] = Field(default_factory=list)
+    coverage_sources: dict[Gene, Gene] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def check_calls(self):
-        if len({c.gene for c in self.findings}) != len(self.findings):
-            raise ValueError("Duplicate CNA")
+    def check_calls(self) -> "CopyNumbers":
+        grouped: dict[str, list[CNA]] = {}
+        seen = set()
+        covered = set()
+        for symbol in self.covered_genes:
+            gene = resolve(symbol)
+            covered.add(gene)
+            if symbol != gene:
+                self.coverage_sources[symbol] = gene
+        for call in self.findings:
+            source = call.source_gene or call.gene
+            if source in seen:
+                raise ValueError("Duplicate CNA source")
+            seen.add(source)
+            if call.change != "not_assessed":
+                grouped.setdefault(call.gene, []).append(call)
+        if self.findings and not grouped and not covered:
+            self.status = "not_assessed"
+        merged = []
+        for gene, calls in sorted(grouped.items()):
+            result = merge_gene(gene, calls)
+            if result.change == "neutral":
+                covered.add(gene)
+                for call in calls:
+                    if call.source_gene:
+                        self.coverage_sources[call.source_gene] = gene
+            else:
+                merged.append(result)
+        self.covered_genes = sorted(covered)
+        self.findings = merged
         return self
 
     def states(self):
         calls = {c.gene: c.change for c in self.findings}
         covered = set(self.covered_genes) | calls.keys()
         return {
-            gene: "amplified"
+            gene: "conflicting"
+            if calls.get(gene) == "conflicting"
+            else "amplified"
             if calls.get(gene) == "amplification"
             else "not_amplified"
             if self.status == "assessed" and gene in covered
@@ -200,9 +309,9 @@ class ImpactRecord(Model):
     tmb: Metric[Positive] = Field(default_factory=Metric[Positive])
     tumour_purity: Metric[Fraction] = Field(default_factory=Metric[Fraction])
     coverage_qc: Metric[Text] = Field(default_factory=Metric[Text])
-    amplification: dict[str, Literal["amplified", "not_amplified", "not_assessed"]] = Field(
-        default_factory=dict
-    )
+    amplification: dict[
+        str, Literal["amplified", "not_amplified", "not_assessed", "conflicting"]
+    ] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def derive_states(self):
