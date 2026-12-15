@@ -536,3 +536,25 @@ def test_settings(tmp_path):
     assert make_settings(samples_reference_dir="  ").samples_reference_dir is None
     assert make_settings(samples_reference_dir=str(tmp_path)).samples_reference_dir == str(tmp_path)
     assert make_settings().samples_analysis_concurrency == 1
+
+
+async def test_default_wiring(tmp_path, monkeypatch):
+    """What production builds: uploads feed the runner, on the module's pool."""
+    from types import SimpleNamespace
+
+    from src.expression_context import _default_samples_factory
+
+    async def no_schema(self):
+        return None
+
+    monkeypatch.setattr(MySQLSampleRunStore, "ensure_schema", no_schema)
+    settings = make_settings(samples_enabled=True, samples_dir=str(tmp_path),
+                             samples_reference_dir=str(tmp_path), samples_analysis_concurrency=3)
+    pool = object()
+    service = await _default_samples_factory(
+        None, settings, SimpleNamespace(store=SimpleNamespace(pool=pool), catalog=None))
+    runner = service.analysis
+    assert service.analysis_hook == runner.enqueue
+    assert runner.runs is service.store and runner.storage is service.storage
+    assert isinstance(runner.store, MySQLAnalysisStore) and runner.store._pool is pool
+    assert runner.concurrency == 3 and runner.reference._directory == str(tmp_path)
