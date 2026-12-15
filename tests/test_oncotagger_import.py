@@ -327,6 +327,32 @@ def test_alias_noise_is_surfaced_as_flagged_call_not_filtered(tarball):
     assert "91000013" in two.provenance.pmids_considered  # no invented filtering
 
 
+@pytest.mark.parametrize("note", [
+    "SYNTHETIC: SOT1 names something else here; the alias match is wrong.",
+    "SYNTHETIC: SOT1 is an alias of SYNTHOT1, so the match is right.",
+])  # fmt: skip
+def test_alias_note_is_only_an_annotation(tmp_path, note):
+    """The real export's shape: free text in review.note, no structured marker. Noting an alias on
+    a paper that supports the class and levels changes nothing but flagged_calls."""
+    def review(text):
+        def change(record):
+            record["reviewed"] = [{
+                "source": "abstract", "id": "PMID:91000001", "title": "SYNTHETIC", "weight": 1.0,
+                "quality": "high",
+                "review": {"directness": "incidental", "design_fit": "insufficient",
+                           "independence": "independent", "overstatement": "none", "note": text},
+            }]
+        return _mutate_record("SYNTHOT1", change)
+
+    plain = _convert(build_tarball(tmp_path / "plain", mutate=review("No remarks.")))["SYNTHOT1"]
+    noted = _convert(build_tarball(tmp_path / "noted", mutate=review(note)))["SYNTHOT1"]
+    (call,) = [c for c in noted.flagged_calls if c.name == "review:alias_noise"]
+    assert call.value == [{"source": "abstract", "id": "PMID:91000001", "note": note}]
+    assert not [c for c in plain.flagged_calls if c.name == "review:alias_noise"]
+    assert "91000001" in noted.supporting_pmids()
+    assert noted.model_dump(exclude={"flagged_calls"}) == plain.model_dump(exclude={"flagged_calls"})
+
+
 def test_provenance_unknowns_are_explicit_and_ids_follow_export(tarball):
     records = _convert(tarball)
     one = records["SYNTHOT1"]

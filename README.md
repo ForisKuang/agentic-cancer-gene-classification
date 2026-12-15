@@ -1110,9 +1110,11 @@ Pieces:
   inside a nested evidence object. In the Dec-10 export the only marker is the
   title: one starting with `Retracted:`, `[Retracted`, or the label
   `Retracted Article` / `Retracted Note`. A retraction notice
-  (`Retraction: ...`) is not itself treated as a retracted paper. `tags/` and `site/` are never read. Alias-noise reviews and
-  the triage `driver` column are kept only as `flagged_calls`, which consumers
-  never use. Provenance the export does not record (code, prompt and config
+  (`Retraction: ...`) is not itself treated as a retracted paper. `tags/` and `site/` are never read. Reviews whose note
+  mentions an alias (`review:alias_noise`) and the triage `driver` column are
+  kept only as `flagged_calls`, which consumers never use. The Dec-10 export has
+  no structured alias-noise marker, only that free text, which may confirm an
+  alias as well as dispute it, so it never drops evidence or changes a verdict. Provenance the export does not record (code, prompt and config
   versions, blinding mode, literature cutoff, produced-at) is written as
   `"unknown"`, never guessed.
 - `src/pipeline/assessment_store.py`: MySQL tables `gene_assessments` and

@@ -81,7 +81,7 @@ member is accepted only if byte-identical.
   supporting-ID list, from ``basis_detail`` (an entry that cites a retracted ID
   is dropped whole, so none of its text is rendered) and from the alias-noise
   flagged call (:func:`is_retracted_item`).
-- ``reviewed`` entries the producer flagged as alias noise and the triage
+- ``reviewed`` entries whose free-text note mentions an alias and the triage
   ``driver`` column are kept only as ``flagged_calls`` (never consumed).
 
 CLI::
@@ -611,13 +611,15 @@ def _strings(value: Any) -> List[str]:
 def alias_noise_reviews(
     record: Dict[str, Any], retracted: frozenset = frozenset()
 ) -> List[Dict[str, Any]]:
-    """``reviewed`` entries the producer's review flagged as alias noise.
+    """``reviewed`` entries whose review mentions an alias, as annotations only.
 
-    No filtering rule is invented here: these items stay where the producer put
-    them. Only the producer's own flag is surfaced. TODO(oncotagger-export):
-    confirm the marker; this accepts an explicit ``alias_noise`` /
-    ``alias_mismatch`` boolean on the entry or its ``review``, or "alias" in the
-    review note.
+    The Dec-10 export has no structured alias-noise marker: a review holds only
+    directness, design_fit, independence, overstatement and a free-text
+    ``note``. A note with the word "alias" may report a wrong match or
+    confirm a right one, so it can never justify dropping anything. The result goes only
+    into ``flagged_calls``; no evidence ID, level or class depends on it. An
+    explicit ``alias_noise`` / ``alias_mismatch`` boolean is also accepted, for
+    an export that adds one, with the same effect.
     """
     flagged = []
     for entry in record.get("reviewed") or []:
