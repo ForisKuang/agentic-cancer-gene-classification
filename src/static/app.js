@@ -521,6 +521,7 @@ function clearQueue() {
 
 function clearResults() {
   invalidateFusionEvidenceJobs();
+  invalidateEnrichments();
   invalidateAnnotationRetryJobs();
   resetFusionEvidenceSections();
   resetGeneIndexFilters();
@@ -1053,6 +1054,7 @@ async function runAnnotation() {
   }
 
   invalidateFusionEvidenceJobs();
+  invalidateEnrichments();
   invalidateAnnotationRetryJobs();
   resetFusionEvidenceSections();
   resetGeneIndexFilters();
@@ -1114,6 +1116,7 @@ async function runAnnotation() {
 }
 
 async function pollAnnotationJob(statusUrl) {
+  let firstStatus = true;
   while (true) {
     const response = await fetch(statusUrl);
     if (!response.ok) {
@@ -1140,6 +1143,9 @@ async function pollAnnotationJob(statusUrl) {
       fusion_evidence: state.currentResult?.fusion_evidence || [],
       timings_ms: status.timings_ms || {},
     });
+    // Until now the previous run was still on screen and could be expanded.
+    if (firstStatus) invalidateEnrichments();
+    firstStatus = false;
     state.currentResult = partial;
     renderAnnotationResult(partial);
     updateExportState({ annotationExportDisabled: status.status !== "complete" });
@@ -1690,6 +1696,11 @@ async function retryFailedAnnotations(kind) {
       }
     });
     state.annotationRetryNotes = notes;
+    // A retried gene's pending enrichment is about the row it just replaced.
+    const unchanged = new Set(merged);
+    (state.currentResult.annotations || []).forEach((annotation) => {
+      if (!unchanged.has(annotation)) state.enrichmentByGene.delete(annotation.gene);
+    });
     state.currentResult = {
       ...state.currentResult,
       annotations: merged,
@@ -1829,66 +1840,113 @@ async function pollFusionEvidenceJob(
   }
 }
 
+// Enrichment adds to genes already shown; it never adds a gene.
 function mergeAnnotations(existing, enriched) {
   const byGene = new Map((existing || []).map((annotation) => [annotation.gene, annotation]));
   (enriched || []).forEach((annotation) => {
     const previous = byGene.get(annotation.gene);
-    const merged = keepExternalRecords(previous, { ...(previous || {}), ...annotation }, annotation);
+    if (!previous) return;
+    if (previous.external_assessment) {
+      byGene.set(annotation.gene, fillReusedVerdict(previous, annotation));
+      return;
+    }
+    const merged = keepExternalEvidence(previous, { ...previous, ...annotation }, annotation);
     // A response computed before a curator save here must not undo it.
     byGene.set(annotation.gene, reconcileCuratedRecord(geneCurationSubject(annotation), previous, merged));
   });
   return Array.from(byGene.values()).sort((a, b) => a.gene.localeCompare(b.gene));
 }
 
-// The server keeps a reused OncoTagger verdict through enrichment. If a response
-// comes without the record (an older server re-ran its own pipeline), take only
-// the lazy fields still missing here: its verdict is not the one on screen.
-function keepExternalRecords(previous, merged, incoming) {
-  if (previous?.external_assessment && !incoming.external_assessment) {
-    const kept = { ...previous };
-    ["supporting_quotes", "evidence_cards", ...lazyAnnotationFields].forEach((field) => {
-      const value = previous[field];
-      if (Array.isArray(value) ? !value.length : !hasFieldValue(previous, field)) kept[field] = merged[field];
-    });
-    return kept;
-  }
-  if (previous?.external_evidence && !incoming.external_evidence) {
-    const flags = (previous.quality_flags || []).filter((flag) => flag.code === EXTERNAL_EVIDENCE_FLAG);
-    return { ...merged, quality_flags: [...(merged.quality_flags || []), ...flags] };
-  }
-  return merged;
+// A reused OncoTagger verdict only gains the lazy fields still missing here;
+// nothing shown is replaced. The exception is a paper the server found retracted.
+function fillReusedVerdict(previous, incoming) {
+  const known = new Set(retractedPmids(previous.external_assessment));
+  const retracted = retractedPmids(incoming.external_assessment).filter((pmid) => !known.has(pmid));
+  const filled = retracted.length ? withoutRetractedPapers(previous, incoming, new Set(retracted)) : { ...previous };
+  const curated = new Set([...(previous.curated_fields || []), ...(incoming.curated_fields || [])]);
+  ["supporting_quotes", "evidence_cards", ...lazyAnnotationFields].forEach((field) => {
+    if (curated.has(field)) return;
+    const missing = Array.isArray(filled[field]) ? !filled[field].length : !hasFieldValue(filled, field);
+    if (missing && incoming[field] !== undefined) filled[field] = incoming[field];
+  });
+  return filled;
+}
+
+function retractedPmids(record) {
+  return (record?.dropped_pmids || []).filter((item) => item.reason === "retracted").map((item) => item.pmid);
+}
+
+function withoutRetractedPapers(annotation, incoming, retracted) {
+  const next = { ...annotation, external_assessment: incoming.external_assessment };
+  ["citations", "retrieved_pmids"].forEach((field) => {
+    next[field] = (annotation[field] || []).filter((pmid) => !retracted.has(pmid));
+  });
+  ["supporting_quotes", "evidence_cards", "retrieval_ranking"].forEach((field) => {
+    next[field] = (annotation[field] || []).filter((item) => !retracted.has(item.pmid));
+  });
+  const codes = new Set((annotation.quality_flags || []).map((flag) => flag.code));
+  next.quality_flags = [
+    ...(annotation.quality_flags || []),
+    ...(incoming.quality_flags || []).filter((flag) =>
+      ["retracted_citations_removed", "no_verified_citations"].includes(flag.code) && !codes.has(flag.code)),
+  ];
+  if (!next.citations.length && incoming.insufficient_evidence) next.insufficient_evidence = true;
+  return next;
+}
+
+// An evidence-only gene's record and flag survive a response without them.
+function keepExternalEvidence(previous, merged, incoming) {
+  if (!previous.external_evidence || incoming.external_evidence) return merged;
+  const flags = (previous.quality_flags || []).filter((flag) => flag.code === EXTERNAL_EVIDENCE_FLAG);
+  return { ...merged, quality_flags: [...(merged.quality_flags || []), ...flags] };
 }
 
 function canEnrichAnnotation(annotation) {
   return annotation && !annotation.insufficient_evidence && annotation.gene;
 }
 
-async function enrichAnnotationOnDemand(annotation, label = "details") {
-  if (!canEnrichAnnotation(annotation)) return null;
-  if (state.enrichmentByGene.has(annotation.gene)) {
-    return state.enrichmentByGene.get(annotation.gene);
-  }
-
-  const promise = submitAnnotationEnrichment(annotation, label).finally(() => {
-    state.enrichmentByGene.delete(annotation.gene);
-  });
-  state.enrichmentByGene.set(annotation.gene, promise);
-  return promise;
+// Opening another run, or retrying this gene, forgets the pending request: its
+// response is about an annotation that is no longer shown, so it is dropped.
+function invalidateEnrichments() {
+  state.enrichmentByGene = new Map();
 }
 
-async function submitAnnotationEnrichment(annotation, label) {
+async function enrichAnnotationOnDemand(annotation, label = "details") {
+  if (!canEnrichAnnotation(annotation)) return null;
+  const { gene } = annotation;
+  if (state.enrichmentByGene.has(gene)) return state.enrichmentByGene.get(gene).promise;
+
+  const request = {};
+  const stale = () => state.enrichmentByGene.get(gene) !== request;
+  state.enrichmentByGene.set(gene, request);
+  request.promise = submitAnnotationEnrichment(annotation, label, stale)
+    .catch((error) => {
+      if (stale()) return null;
+      throw error;
+    })
+    .finally(() => {
+      if (!stale()) state.enrichmentByGene.delete(gene);
+    });
+  return request.promise;
+}
+
+// Resolves to null, changing nothing, once `stale()`.
+async function submitAnnotationEnrichment(annotation, label, stale = () => false) {
   const localBackend = elements.annotateLocalBackend.value || undefined;
   const body = { annotations: [annotation] };
   if (localBackend) body.local_backend = localBackend;
   // Lets the server apply this gene's tumor-scoped curator override to the result.
   const tumorTypes = state.currentResult?.annotation_tumor_types || {};
   if (tumorTypes[annotation.gene]) body.tumor_types = { [annotation.gene]: tumorTypes[annotation.gene] };
+  // Lets the server find a curated OncoTagger verdict's pipeline version.
+  if (annotation.external_assessment && state.currentResult?.run_id) body.run_id = state.currentResult.run_id;
 
   const response = await fetch("/v1/annotate/enrichment/jobs", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  if (stale()) return null;
   if (!response.ok) {
     let detail = response.statusText;
     const text = await response.text();
@@ -1902,18 +1960,22 @@ async function submitAnnotationEnrichment(annotation, label) {
   }
 
   const job = await response.json();
-  const enriched = await pollAnnotationEnrichmentJob(job.status_url, annotation.gene);
+  const enriched = await pollAnnotationEnrichmentJob(job.status_url, annotation.gene, stale);
+  if (stale()) return null;
   setMessage(`${annotation.gene} ${label} enriched.`, "info");
   return enriched;
 }
 
-async function pollAnnotationEnrichmentJob(statusUrl, gene) {
+async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false) {
   while (true) {
+    if (stale()) return null;
     const response = await fetch(statusUrl);
+    if (stale()) return null;
     if (!response.ok) {
       throw new Error(response.statusText || "Unable to load enrichment job status");
     }
     const status = await response.json();
+    if (stale()) return null;
     if (status.status === "failed") {
       throw new Error(status.error || "Enrichment job failed");
     }
@@ -2013,6 +2075,7 @@ async function loadSharedRun() {
       state.fusionEvidenceStatus = "complete";
     }
     invalidateFusionEvidenceJobs();
+    invalidateEnrichments();
     invalidateAnnotationRetryJobs();
     resetFusionEvidenceSections();
     resetGeneIndexFilters();
@@ -2089,6 +2152,7 @@ async function rerunSavedRun(runId, forceRefresh = false) {
     const job = await response.json();
     started = true;
     invalidateFusionEvidenceJobs();
+    invalidateEnrichments();
     invalidateAnnotationRetryJobs();
     resetFusionEvidenceSections();
     resetGeneIndexFilters();
@@ -3621,9 +3685,8 @@ function renderExternalPapers(annotation) {
 }
 
 // The stored text of an unchecked verdict quotes the assessor's internal rule.
-function rationaleForDisplay(annotation) {
-  const text = annotation.cancer_association_rationale;
-  const rule = annotation.external_assessment?.bucket_rule;
+function rationaleForDisplay(annotation, text = annotation?.cancer_association_rationale) {
+  const rule = annotation?.external_assessment?.bucket_rule;
   return rule && typeof text === "string" ? text.replaceAll(` (${rule})`, "") : text;
 }
 

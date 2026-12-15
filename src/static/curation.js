@@ -820,6 +820,14 @@ function curationOrderCards(cards, pmids) {
   return pmids.map((pmid) => byPmid.get(pmid) || curationDraftCard({ pmid }));
 }
 
+// The editor shows the rationale as the card does, without OncoTagger's internal
+// rule. Left untouched, the stored text is what gets saved.
+function curationRationaleDraft(session, stored) {
+  const text = stored || "";
+  const shown = rationaleForDisplay(findCurationRecord(session.subject), text);
+  return { rationale: shown, rationaleShown: shown, rationaleStored: text };
+}
+
 function curationDraftFromJob(session, snapshot, draft) {
   const isGene = session.subject.type === "gene";
   const cards = curationOrderCards((draft.evidence_cards || []).map(curationDraftCard), snapshot.lists.evidence);
@@ -832,7 +840,9 @@ function curationDraftFromJob(session, snapshot, draft) {
   precedent.items.forEach((item) => session.info.set(item.pmid, { title: item.title, abstract: item.abstract }));
   const suggestedCall = typeof draft.cancer_associated === "boolean" ? draft.cancer_associated : null;
   return {
-    rationale: isGene ? draft.cancer_association_rationale || "" : draft.interpretation || "",
+    ...(isGene
+      ? curationRationaleDraft(session, draft.cancer_association_rationale)
+      : { rationale: draft.interpretation || "" }),
     wellSupported: curationDraftSupported(session.subject, draft),
     // Starts at the current call and is saved only if the curator changes it;
     // the re-evaluation's suggested call is offered one click away.
@@ -848,7 +858,9 @@ function curationDraftFromRecord(session) {
   const record = findCurationRecord(session.subject) || {};
   const isGene = session.subject.type === "gene";
   return {
-    rationale: isGene ? record.cancer_association_rationale || "" : record.interpretation || "",
+    ...(isGene
+      ? curationRationaleDraft(session, record.cancer_association_rationale)
+      : { rationale: record.interpretation || "" }),
     wellSupported: curationDraftSupported(session.subject, record),
     ...curationCallDraft(record),
     suggestedCall: null,
@@ -911,7 +923,8 @@ function curationEditedSections(session) {
   }
   const payload = {};
   if (include.evidence) {
-    payload.cancer_association_rationale = draft.rationale.trim();
+    payload.cancer_association_rationale =
+      (draft.rationale === draft.rationaleShown ? draft.rationaleStored : draft.rationale).trim();
     payload.citations = pmids;
     payload.evidence_cards = cards;
     payload.supporting_quotes = draft.quotes
@@ -1967,7 +1980,7 @@ function renderCurationStatus(session, node) {
     }
     if (session.message.preview) {
       const { version, override } = session.message.preview;
-      parts.push(renderCurationOverridePreview(override, version));
+      parts.push(renderCurationOverridePreview(override, version, findCurationRecord(session.subject)));
       parts.push(curationButton(`I've reviewed v${version} — keep my draft`, () => {
         session.baseVersion = version;
         session.message = {
@@ -1988,7 +2001,7 @@ function renderCurationStatus(session, node) {
 }
 
 // Text-only rendering of another curator's override payload (no HTML).
-function renderCurationOverridePreview(override, version) {
+function renderCurationOverridePreview(override, version, record) {
   const payload = override.payload || {};
   const list = curationEl("dl", { className: "curation-override-preview" });
   const add = (label, value) => {
@@ -1999,7 +2012,7 @@ function renderCurationOverridePreview(override, version) {
   const cardLine = (card) =>
     [`PMID ${card.pmid}`, card.evidence_type, card.selected_reason, card.quote ? `“${card.quote}”` : ""]
       .filter(Boolean).join(" — ");
-  add("Rationale", payload.cancer_association_rationale);
+  add("Rationale", rationaleForDisplay(record, payload.cancer_association_rationale));
   add("Interpretation", payload.interpretation);
   if (payload.well_supported !== undefined) add("Well supported", payload.well_supported ? "Yes" : "No");
   if (payload.citations) add("Cited PMIDs", payload.citations.join(", ") || "none");

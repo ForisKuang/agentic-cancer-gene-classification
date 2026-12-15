@@ -4,7 +4,7 @@
 "use strict";
 
 const assert = require("assert");
-const { loadCurationApp, runTests } = require("./curation_harness");
+const { loadCurationApp, oneByData, waitFor, runTests } = require("./curation_harness");
 const { STATES, RULE, XSS, reused } = require("./fixtures/oncotagger_states");
 
 const DISAGREES = "ACGC's reading disagrees";
@@ -217,9 +217,183 @@ function test_enrichment_merge_keeps_a_reused_verdict() {
   assert.deepStrictEqual(
     Object.fromEntries(Object.entries(kept).filter(([, value]) => value !== undefined)), { ...expected });
 
-  // A response that carries the record is the server's merged version: taken as is.
-  const [served] = app.mergeAnnotations([before], [{ ...before, signaling_pathways: "WNT" }]);
-  assert.strictEqual(served.signaling_pathways, "WNT");
+  // The same when the response carries a record, even another one.
+  const [again] = app.mergeAnnotations([before], [{ ...rerun, external_assessment: { bucket: "IV" } }]);
+  assert.deepStrictEqual(again.external_assessment, before.external_assessment);
+  assert.strictEqual(again.cancer_associated, true);
+  assert.strictEqual(again.gene_class, "Kinase");
+  assert.strictEqual(app.mergeAnnotations([before], [{ ...rerun, gene: "SYNOTHER" }]).length, 1);
+}
+
+function test_enrichment_merge_removes_a_paper_the_server_found_retracted() {
+  const app = loadCurationApp({ auth: { can_curate: false } });
+  const before = { ...STATES.reuse, evidence_cards: [{ pmid: "90000001" }, { pmid: "90000002" }] };
+  const record = {
+    ...before.external_assessment, papers: [before.external_assessment.papers[1]], fetched_pmids: ["90000002"],
+    dropped_pmids: [{ pmid: "90000001", reason: "retracted" }],
+  };
+  const [merged] = app.mergeAnnotations([before], [{
+    ...before, external_assessment: record, cancer_association_rationale: "Other.", citations: [],
+    insufficient_evidence: true, quality_flags: [{ code: "retracted_citations_removed", label: "Retracted" }],
+  }]);
+  assert.deepStrictEqual(merged.external_assessment, record);
+  assert.strictEqual(merged.citations.length, 0);
+  assert.deepStrictEqual(Array.from(merged.evidence_cards, (c) => c.pmid), ["90000002"]);
+  assert.deepStrictEqual(Array.from(merged.quality_flags, (f) => f.code),
+    ["external_assessment_used", "retracted_citations_removed"]);
+  assert.strictEqual(merged.cancer_association_rationale, before.cancer_association_rationale);
+  assert.ok(merged.cancer_associated && merged.insufficient_evidence);
+}
+
+// Enrichment whose final poll waits for finish(); each request gets its own job.
+function enrichmentApp() {
+  const jobs = [];
+  const app = loadCurationApp({
+    auth: { can_curate: false },
+    routes: async (method, url, body) => {
+      if (method === "POST" && url === "/v1/annotate/enrichment/jobs") {
+        const job = { body };
+        job.done = new Promise((resolve) => { job.finish = resolve; });
+        jobs.push(job);
+        return [200, { job_id: "e", status_url: `/enrich/${jobs.length - 1}` }];
+      }
+      if (url.startsWith("/enrich/")) return [200, await jobs[Number(url.split("/")[2])].done];
+      return undefined;
+    },
+  });
+  app.show = (run_id, annotation) => {
+    app.state.currentResult = { run_id, annotations: [annotation], fusion_evidence: [], genes_annotated: 1 };
+    app.renderAnnotationResult(app.state.currentResult);
+  };
+  app.jobs = jobs;
+  return app;
+}
+
+const complete = (annotation) => ({ status: "complete", annotations: [annotation] });
+
+async function test_a_response_for_another_run_is_dropped() {
+  const app = enrichmentApp();
+  const shared = { ...STATES.evidence, gene: "SYNSHARED" };
+  app.location.search = "?run=run-b";
+  const realFetch = app.fetch;
+  app.fetch = (url, options) => (url === "/v1/annotate/run-b"
+    ? Promise.resolve({
+      ok: true, status: 200,
+      json: async () => ({ run_id: "run-b", annotations: [shared], fusion_evidence: [], genes_annotated: 1 }),
+    })
+    : realFetch(url, options));
+
+  app.show("run-a", { ...STATES.reuse, gene: "SYNSHARED" });
+  const late = app.enrichAnnotationOnDemand(app.state.currentResult.annotations[0]);
+  await waitFor(() => app.jobs.length === 1, "first request");
+  assert.strictEqual(app.jobs[0].body.run_id, "run-a");
+  await app.loadSharedRun();
+  assert.strictEqual(app.state.currentResult.run_id, "run-b");
+
+  // The new run's gene gets its own request, not the old run's.
+  const own = app.enrichAnnotationOnDemand(app.state.currentResult.annotations[0]);
+  await waitFor(() => app.jobs.length === 2, "second request");
+  assert.ok(!("run_id" in app.jobs[1].body), "only a reused verdict needs its run");
+  app.jobs[0].finish(complete({ ...STATES.reuse, gene: "SYNSHARED", gene_class: "Late" }));
+  assert.strictEqual(await late, null);
+  assert.deepStrictEqual({ ...app.state.currentResult.annotations[0] }, { ...shared });
+
+  app.jobs[1].finish(complete({ ...shared, gene_class: "Kinase" }));
+  await own;
+  const [shown] = app.state.currentResult.annotations;
+  assert.strictEqual(shown.gene_class, "Kinase");
+  assert.ok(shown.external_evidence && !shown.external_assessment);
+}
+
+async function test_a_failure_of_another_run_is_silent_and_one_of_this_run_can_be_retried() {
+  const app = enrichmentApp();
+  app.show("run-a", STATES.reuse);
+  const late = app.enrichAnnotationOnDemand(STATES.reuse);
+  await waitFor(() => app.jobs.length === 1);
+  app.clearResults();
+  app.jobs[0].finish({ status: "failed", error: "Late failure" });
+  assert.strictEqual(await late, null);
+  assert.strictEqual(app.state.currentResult, null);
+
+  app.show("run-b", STATES.reuse);
+  const first = app.enrichAnnotationOnDemand(STATES.reuse);
+  await waitFor(() => app.jobs.length === 2);
+  app.jobs[1].finish({ status: "failed", error: "PubMed returned 1 of 2 papers." });
+  await assert.rejects(() => first, /1 of 2 papers/);
+  assert.strictEqual(app.state.currentResult.annotations[0], STATES.reuse, "nothing changed");
+  const second = app.enrichAnnotationOnDemand(STATES.reuse);
+  await waitFor(() => app.jobs.length === 3);
+  app.jobs[2].finish(complete({ ...STATES.reuse, gene_class: "Kinase" }));
+  await second;
+  assert.strictEqual(app.state.currentResult.annotations[0].gene_class, "Kinase");
+}
+
+async function test_a_request_made_while_the_next_run_starts_is_dropped() {
+  const app = enrichmentApp();
+  app.show("run-a", STATES.reuse);
+  const late = app.enrichAnnotationOnDemand(STATES.reuse);
+  await waitFor(() => app.jobs.length === 1);
+  const realFetch = app.fetch;
+  const result = { run_id: "run-b", annotations: [{ ...STATES.evidence, gene: "SYNREUSE" }], fusion_evidence: [] };
+  app.fetch = (url, options) => (url === "/job-b"
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ status: "complete", job_id: "j", result }) })
+    : realFetch(url, options));
+  await app.pollAnnotationJob("/job-b");
+  app.jobs[0].finish(complete(STATES.reuse));
+  assert.strictEqual(await late, null);
+  assert.ok(!app.state.currentResult.annotations[0].external_assessment);
+}
+
+async function test_a_response_for_a_gene_retried_meanwhile_is_dropped() {
+  const app = enrichmentApp();
+  app.show("run-a", { ...STATES.reuse, error: "Literature retrieval failed: synthetic timeout" });
+  app.state.canModifyRun = true;
+  app.state.currentRunInputs = [{ fusion: "SYNREUSE" }];
+  const late = app.enrichAnnotationOnDemand(app.state.currentResult.annotations[0]);
+  await waitFor(() => app.jobs.length === 1);
+  const retried = { ...STATES.evidence, gene: "SYNREUSE" };
+  const realFetch = app.fetch;
+  const reply = (body) => Promise.resolve({ ok: true, status: 200, json: async () => body, text: async () => "" });
+  app.fetch = (url, options) => {
+    if (url === "/v1/runs/run-a/retry") return reply({ status_url: "/retry" });
+    if (url === "/retry") return reply({ status: "complete", result: { annotations: [retried] } });
+    return realFetch(url, options);
+  };
+  await app.retryFailedAnnotations("errors");
+  assert.ok(app.state.currentResult.annotations[0].external_evidence, "the retry was applied");
+  app.jobs[0].finish(complete(STATES.reuse));
+  assert.strictEqual(await late, null);
+  assert.ok(!app.state.currentResult.annotations[0].external_assessment);
+}
+
+async function test_editor_hides_the_internal_rule_and_saves_untouched_text_as_stored() {
+  const stored = `Bucket I (${RULE}). ACGC could not check it.`;
+  for (const edit of [null, "Curator's text."]) {
+    const app = loadCurationApp({
+      auth: { can_curate: true },
+      routes: async (method, url) => {
+        if (method === "GET" && url.startsWith("/v1/curation/gene/")) return [200, { version: 0, override: null }];
+        if (method === "PUT") return [200, { version: 1, override: {} }];
+        return undefined;
+      },
+    });
+    const annotation = reused("SYNEDIT", {}, { cancer_association_rationale: stored });
+    app.state.currentResult = { run_id: "r", annotations: [annotation], fusion_evidence: [], genes_annotated: 1 };
+    app.renderAnnotationResult(app.state.currentResult);
+    const session = app.createCurationSession(app.geneCurationSubject(annotation), annotation, "evidence");
+    session.submitted = { include: { evidence: true }, lists: { evidence: ["90000001"], precedent: [] } };
+    session.draft = app.curationDraftFromRecord(session);
+    const box = oneByData(app.renderCurationReview(session), "curation", "rationale");
+    assert.strictEqual(box.value, "Bucket I. ACGC could not check it.");
+    if (edit) {
+      box.value = edit;
+      box.fire("input");
+    }
+    assert.strictEqual(app.buildCurationPayload(session).cancer_association_rationale, edit || stored);
+    const preview = app.renderCurationOverridePreview(
+      { curator_email: "c@example.org", payload: { cancer_association_rationale: stored } }, 2, annotation);
+    assert.ok(!preview.allText.includes(RULE));
+  }
 }
 
 function test_enrichment_merge_keeps_the_evidence_only_record_and_flag() {
@@ -246,4 +420,10 @@ runTests("OncoTagger UI", [
   test_inserted_text_never_becomes_markup,
   test_enrichment_merge_keeps_a_reused_verdict,
   test_enrichment_merge_keeps_the_evidence_only_record_and_flag,
+  test_enrichment_merge_removes_a_paper_the_server_found_retracted,
+  test_a_response_for_another_run_is_dropped,
+  test_a_failure_of_another_run_is_silent_and_one_of_this_run_can_be_retried,
+  test_a_request_made_while_the_next_run_starts_is_dropped,
+  test_a_response_for_a_gene_retried_meanwhile_is_dropped,
+  test_editor_hides_the_internal_rule_and_saves_untouched_text_as_stored,
 ]);
