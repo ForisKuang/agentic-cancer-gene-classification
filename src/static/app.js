@@ -1833,11 +1833,30 @@ function mergeAnnotations(existing, enriched) {
   const byGene = new Map((existing || []).map((annotation) => [annotation.gene, annotation]));
   (enriched || []).forEach((annotation) => {
     const previous = byGene.get(annotation.gene);
-    const merged = { ...(previous || {}), ...annotation };
+    const merged = keepExternalRecords(previous, { ...(previous || {}), ...annotation }, annotation);
     // A response computed before a curator save here must not undo it.
     byGene.set(annotation.gene, reconcileCuratedRecord(geneCurationSubject(annotation), previous, merged));
   });
   return Array.from(byGene.values()).sort((a, b) => a.gene.localeCompare(b.gene));
+}
+
+// The server keeps a reused OncoTagger verdict through enrichment. If a response
+// comes without the record (an older server re-ran its own pipeline), take only
+// the lazy fields still missing here: its verdict is not the one on screen.
+function keepExternalRecords(previous, merged, incoming) {
+  if (previous?.external_assessment && !incoming.external_assessment) {
+    const kept = { ...previous };
+    ["supporting_quotes", "evidence_cards", ...lazyAnnotationFields].forEach((field) => {
+      const value = previous[field];
+      if (Array.isArray(value) ? !value.length : !hasFieldValue(previous, field)) kept[field] = merged[field];
+    });
+    return kept;
+  }
+  if (previous?.external_evidence && !incoming.external_evidence) {
+    const flags = (previous.quality_flags || []).filter((flag) => flag.code === EXTERNAL_EVIDENCE_FLAG);
+    return { ...merged, quality_flags: [...(merged.quality_flags || []), ...flags] };
+  }
+  return merged;
 }
 
 function canEnrichAnnotation(annotation) {
@@ -2652,7 +2671,9 @@ function applyResultsViewMode(visibleAnnotations, hiddenAnnotations, fusionEvide
     if (submittedNote) card.querySelector(".annotation-heading").appendChild(submittedNote);
     const cacheBadge = renderCacheBadge(annotation);
     if (cacheBadge) card.querySelector(".cache-badge-slot").appendChild(cacheBadge);
-    card.querySelector(".status-line-slot").appendChild(renderStatusLine(annotation));
+    const external = renderExternalVerdict(annotation);
+    card.querySelector(".status-line-slot").appendChild(renderStatusLine(annotation, external));
+    external?.notes.forEach((note) => card.querySelector(".status-line-slot").appendChild(note));
     const curationPanel = renderCurationPanel(geneCurationSubject(annotation), annotation);
     if (curationPanel) card.querySelector(".status-line-slot").appendChild(curationPanel);
 
@@ -2772,11 +2793,26 @@ function renderNoResultView(hiddenAnnotations) {
           </span>
         </div>
       </header>
-      <div class="field-row field-row-highlight">
-        <span class="field-row-label">Reason</span>
-        <div class="field-row-value">${escapeHtml(reason)}</div>
-      </div>
     `;
+    // An OncoTagger verdict stands even when ACGC has no result of its own.
+    const external = renderExternalVerdict(annotation);
+    if (external) {
+      const status = document.createElement("div");
+      status.className = "status-line";
+      if (annotation.external_assessment) {
+        status.appendChild(renderStatusValue(annotation, "cancer_associated", "Cancer associated"));
+      }
+      external.tags.forEach((tag) => status.appendChild(tag));
+      if (status.children.length) card.appendChild(status);
+      external.notes.forEach((note) => card.appendChild(note));
+    }
+    const reasonRow = document.createElement("div");
+    reasonRow.className = "field-row field-row-highlight";
+    reasonRow.innerHTML = `
+      <span class="field-row-label">Reason</span>
+      <div class="field-row-value">${escapeHtml(reason)}</div>
+    `;
+    card.appendChild(reasonRow);
     const retryNote = state.annotationRetryNotes.get(normalizedRetryToken(annotation.gene));
     if (retryNote) {
       const noteRow = document.createElement("div");
@@ -3416,6 +3452,181 @@ function aliasMatchNoticeHtml(evidenceCard) {
   `;
 }
 
+// ---------------------------------------------------------------------------
+// OncoTagger (assessment mode): whose verdict this is, and its papers
+// ---------------------------------------------------------------------------
+// annotation.external_assessment: OncoTagger's verdict was reused; ACGC only
+//   read its papers and wrote the summary.
+// annotation.external_evidence: OncoTagger only contributed papers; the verdict
+//   is ACGC's, so OncoTagger's class is neither sent nor shown.
+// Both are absent for every other gene and for older saved runs, which then
+// render exactly as before.
+
+const EXTERNAL_EVIDENCE_FLAG = "oncotagger_evidence_context";
+// Generic badges that say less clearly what renderExternalVerdict shows.
+const EXTERNAL_VERDICT_FLAGS = new Set([
+  "external_assessment_used",
+  "assessment_disagreement",
+  "assessment_rationale_incomplete",
+  EXTERNAL_EVIDENCE_FLAG,
+]);
+const ACGC_READING_REASONS = {
+  acgc_reading_finds_no_cancer_association: "ACGC read the same papers and found no link to cancer.",
+  acgc_reading_finds_evidence_insufficient:
+    "ACGC read the same papers and found the evidence for a cancer link too weak or too sparse.",
+  acgc_reading_finds_cancer_association: "ACGC read the same papers and found a link to cancer.",
+};
+
+function externalProducerName(record) {
+  const producer = String(record.producer || "").trim();
+  return producer.toLowerCase() === "oncotagger" ? "OncoTagger" : producer || "External assessment";
+}
+
+// [{ pmid, title }]. Records saved before `papers` existed only list PMIDs;
+// their titles come from the evidence cards when those are loaded.
+function externalPaperList(annotation, record) {
+  if (Array.isArray(record.papers)) return record.papers.filter((paper) => paper?.pmid);
+  const titles = new Map((annotation.evidence_cards || []).map((card) => [card.pmid, card.title]));
+  return (record.fetched_pmids || []).map((pmid) => ({ pmid, title: titles.get(pmid) || "" }));
+}
+
+// Why ACGC has not checked a reused verdict, or null when it has.
+function externalNotCheckedReason(annotation, record) {
+  const name = externalProducerName(record);
+  if (record.rationale_status === "pmid_fetch_failed") {
+    return `${name}'s papers could not be fetched from PubMed, so ACGC has not checked this verdict.`;
+  }
+  if (!externalPaperList(annotation, record).length) {
+    return `None of ${name}'s papers could be used, so ACGC has not checked this verdict.`;
+  }
+  if (record.rationale_status && record.rationale_status !== "complete") {
+    return "ACGC could not finish reading the papers, so it has not checked this verdict.";
+  }
+  return null;
+}
+
+function externalTag(text, kind) {
+  const tag = document.createElement("span");
+  tag.className = `review-badge ${kind}`;
+  tag.textContent = text;
+  return tag;
+}
+
+function externalNote(text) {
+  const note = document.createElement("p");
+  note.className = "external-verdict-note";
+  note.textContent = text;
+  return note;
+}
+
+// { tags, notes } for an OncoTagger gene, or null. Shared by the Results and
+// No result cards: tags go beside the cancer-associated verdict, notes below.
+function renderExternalVerdict(annotation) {
+  const curatorCall = curatedCall(annotation) !== null;
+  const record = annotation.external_assessment;
+  if (!record) {
+    if (!annotation.external_evidence) return null;
+    // After an error there is no verdict; after a curator's call it isn't ACGC's.
+    const acgcVerdict = !annotation.error && !curatorCall;
+    return { tags: acgcVerdict ? [externalTag("Verdict by ACGC", "context")] : [], notes: [] };
+  }
+
+  const name = externalProducerName(record);
+  const exactClass = String(record.headline_class || "").trim();
+  const notChecked = externalNotCheckedReason(annotation, record);
+  const tags = [];
+  const notes = [];
+  if (curatorCall) {
+    const verdict = formatFieldValue(record.cancer_relevant, "boolean");
+    tags.push(externalTag(
+      `${name} verdict was ${verdict}${exactClass ? ` (${exactClass})` : ""}`, "external-verdict past",
+    ));
+  } else {
+    tags.push(externalTag(exactClass ? `${name} ${exactClass}` : name, "external-verdict"));
+  }
+  const credits = [curatorCall ? "" : `Verdict by ${name}`, notChecked ? "" : "Summary by ACGC"].filter(Boolean);
+  if (credits.length) notes.push(externalNote(credits.join(" · ")));
+
+  if (notChecked) {
+    tags.push(externalTag("Not checked by ACGC", "quality-warning"));
+    notes.push(externalNote(notChecked));
+    return { tags, notes };
+  }
+  // `disagreement` is also true when no paper or citation could be verified;
+  // only ACGC's own reading of the papers is a disagreement.
+  const reasons = (record.disagreement_reasons || []).filter((reason) =>
+    String(reason).startsWith("acgc_reading_")
+  );
+  if (reasons.length) {
+    const warning = document.createElement("div");
+    warning.className = "external-disagreement";
+    warning.setAttribute("role", "note");
+    const title = document.createElement("strong");
+    title.textContent = "ACGC's reading disagrees";
+    warning.appendChild(title);
+    const texts = reasons.map((reason) => ACGC_READING_REASONS[reason] || "ACGC read the same papers differently.");
+    if (!curatorCall) texts.push(`The verdict shown is still ${name}'s.`);
+    const detail = document.createElement("p");
+    detail.textContent = [...new Set(texts)].join(" ");
+    warning.appendChild(detail);
+    notes.push(warning);
+  }
+  return { tags, notes };
+}
+
+// "Papers from OncoTagger (n)", at the top of Supporting Evidence, or null.
+function renderExternalPapers(annotation) {
+  const evidenceOnly = !annotation.external_assessment;
+  const record = annotation.external_assessment || annotation.external_evidence;
+  if (!record) return null;
+  const name = externalProducerName(record);
+  const papers = externalPaperList(annotation, record);
+
+  const block = document.createElement("div");
+  block.className = "external-papers";
+  const label = document.createElement("span");
+  label.className = "field-label";
+  label.textContent = `Papers from ${name} (${papers.length})`;
+  block.appendChild(label);
+
+  if (!papers.length) {
+    const tried = evidenceOnly ? record.tried_pmids : record.supplied_pmids;
+    block.appendChild(externalNote(
+      record.error || record.rationale_status === "pmid_fetch_failed"
+        ? `Fetching ${name}'s papers from PubMed failed. They may exist; they were not read.`
+        : tried?.length
+          ? `None of ${name}'s papers could be used (not found in PubMed, retracted or without an abstract).`
+          : `${name} lists no supporting paper for this gene.`
+    ));
+    return block;
+  }
+  if (evidenceOnly && record.papers_in_pool === false) {
+    block.appendChild(externalNote("Fetched, but not used for this result: ACGC finished the gene without them."));
+  }
+  const list = document.createElement("ul");
+  list.className = "external-paper-list";
+  const cited = new Set(annotation.citations || []);
+  papers.forEach((paper) => {
+    const item = document.createElement("li");
+    item.appendChild(makePubMedLink(String(paper.pmid)));
+    const title = document.createElement("span");
+    title.className = "external-paper-title";
+    title.textContent = paper.title || "Title not available";
+    item.appendChild(title);
+    if (evidenceOnly && cited.has(paper.pmid)) item.appendChild(externalTag("Cited", "high"));
+    list.appendChild(item);
+  });
+  block.appendChild(list);
+  return block;
+}
+
+// The stored text of an unchecked verdict quotes the assessor's internal rule.
+function rationaleForDisplay(annotation) {
+  const text = annotation.cancer_association_rationale;
+  const rule = annotation.external_assessment?.bucket_rule;
+  return rule && typeof text === "string" ? text.replaceAll(` (${rule})`, "") : text;
+}
+
 function renderSupportingEvidence(annotation) {
   const quotes = annotation.supporting_quotes || [];
   const citations = annotation.citations || [];
@@ -3425,7 +3636,9 @@ function renderSupportingEvidence(annotation) {
 
   // Curators get the section (and its Edit evidence control) even when empty.
   const editEvidence = curationEditButton(geneCurationSubject(annotation), "evidence", "Edit evidence");
-  if (!quotes.length && !citations.length && !evidenceCards.length && !count && !editEvidence) return null;
+  const externalPapers = renderExternalPapers(annotation);
+  const hasOwnEvidence = quotes.length || citations.length || evidenceCards.length || count;
+  if (!hasOwnEvidence && !editEvidence && !externalPapers) return null;
 
   const section = document.createElement("div");
   section.className = "supporting-evidence";
@@ -3438,6 +3651,8 @@ function renderSupportingEvidence(annotation) {
   headingRow.appendChild(heading);
   if (editEvidence) headingRow.appendChild(editEvidence);
   section.appendChild(headingRow);
+  if (externalPapers) section.appendChild(externalPapers);
+  if (!hasOwnEvidence && !editEvidence) return section;
 
   // Total retrieved PMIDs — collapsible
   if (count > 0) {
@@ -4730,7 +4945,8 @@ function populateFieldDisplay(display, annotation, field, type) {
       return;
     }
   }
-  display.textContent = formatFieldValue(annotation[field], type);
+  const value = field === "cancer_association_rationale" ? rationaleForDisplay(annotation) : annotation[field];
+  display.textContent = formatFieldValue(value, type);
 }
 
 function hasFieldValue(annotation, field) {
@@ -4924,22 +5140,29 @@ function renderClinicalActionabilityBreakdown(actionability, abstractByPmid) {
 
 // Compact Yes/No status for the two booleans curators check first —
 // plain colored text next to the header, not a form field.
-function renderStatusLine(annotation) {
+function renderStatusValue(annotation, field, label) {
+  const value = annotation[field];
+  const text = value === null || value === undefined ? "—" : value ? "Yes" : "No";
+  const item = document.createElement("span");
+  item.className =
+    "status-value " +
+    (value === true ? "status-yes" : value === false ? "status-no" : "status-unknown");
+  item.textContent = `${label}: ${text}`;
+  return item;
+}
+
+// `external`: renderExternalVerdict's result, whose tags sit beside the verdict.
+function renderStatusLine(annotation, external = null) {
   const wrapper = document.createElement("div");
   wrapper.className = "status-line";
 
   for (const [field, label] of statusFields) {
-    const value = annotation[field];
-    const text = value === null || value === undefined ? "—" : value ? "Yes" : "No";
-    const item = document.createElement("span");
-    item.className =
-      "status-value " +
-      (value === true ? "status-yes" : value === false ? "status-no" : "status-unknown");
-    item.textContent = `${label}: ${text}`;
+    const item = renderStatusValue(annotation, field, label);
     const curatorSet = field === "cancer_associated" ? renderCuratorSetTag(annotation) : null;
     if (curatorSet) item.appendChild(curatorSet);
     wrapper.appendChild(item);
     if (field === "cancer_associated") {
+      external?.tags.forEach((tag) => wrapper.appendChild(tag));
       const editCall = curationCallEditButton(geneCurationSubject(annotation), annotation);
       if (editCall) wrapper.appendChild(editCall);
     }
@@ -4948,6 +5171,7 @@ function renderStatusLine(annotation) {
   (annotation.quality_flags || []).forEach((flag) => {
     // Curation flags show in the curation panel; the call's flag as its tag.
     if (CURATION_FLAG_CODES.has(flag.code) || flag.code === CURATOR_CALL_FLAG) return;
+    if (external && EXTERNAL_VERDICT_FLAGS.has(flag.code)) return;
     const badge = document.createElement("span");
     const severity = ["info", "warning", "critical"].includes(flag.severity)
       ? flag.severity

@@ -1,0 +1,249 @@
+// Drives src/static/app.js's real Results and No result cards through every
+// OncoTagger display state (assessment mode), with SYNTHETIC annotations.
+// Run via tests/test_frontend_oncotagger_ui.py (invokes this with node).
+"use strict";
+
+const assert = require("assert");
+const { loadCurationApp, runTests } = require("./curation_harness");
+const { STATES, RULE, XSS, reused } = require("./fixtures/oncotagger_states");
+
+const DISAGREES = "ACGC's reading disagrees";
+const NOT_CHECKED = "Not checked by ACGC";
+const GENERIC_BADGES = [
+  "External assessment verdict", "Disagrees with external assessment", "Rationale incomplete",
+  "OncoTagger evidence context",
+];
+
+function card(annotation, { tab = annotation.insufficient_evidence ? "noresult" : "results" } = {}) {
+  const app = loadCurationApp({ auth: { can_curate: false } });
+  const shown = { ...annotation, insufficient_evidence: tab === "noresult" };
+  app.state.currentResult = { run_id: "r", annotations: [shown], fusion_evidence: [], genes_annotated: 1 };
+  app.state.resultsViewMode = tab;
+  app.renderAnnotationResult(app.state.currentResult);
+  const [root] = app.root("results-window").querySelectorAll(".annotation-card");
+  assert.ok(root, `no ${tab} card rendered`);
+  assert.strictEqual(app.state.resultsViewMode, tab);
+  return {
+    root,
+    text: root.allText,
+    tags: root.querySelectorAll(".review-badge").map((el) => el.textContent),
+    status: root.querySelectorAll(".status-value").map((el) => el.textContent),
+    papers: root.querySelectorAll(".external-paper-list")[0]?.children || [],
+    warning: root.querySelectorAll(".external-disagreement")[0] || null,
+  };
+}
+
+// Renders one state on both tabs: the two must say the same about OncoTagger.
+function onBothTabs(annotation, check) {
+  ["results", "noresult"].forEach((tab) => {
+    const view = card(annotation, { tab });
+    GENERIC_BADGES.forEach((label) => assert.ok(!view.tags.includes(label), `${tab}: duplicate badge ${label}`));
+    assert.ok(!view.text.includes(RULE), `${tab}: the internal rule is visible`);
+    check(view, tab);
+  });
+}
+
+function test_reuse_shows_class_credits_and_papers_first() {
+  onBothTabs(STATES.reuse, (view, tab) => {
+    assert.strictEqual(view.status[0], "Cancer associated: Yes", tab);
+    const status = view.root.querySelectorAll(".status-line")[0];
+    assert.strictEqual(status.children[1].textContent, "OncoTagger Ib", `${tab}: label is beside the verdict`);
+    assert.ok(view.text.includes("Verdict by OncoTagger · Summary by ACGC"), tab);
+    assert.ok(!view.warning && !view.text.includes(NOT_CHECKED), tab);
+
+    const section = view.root.querySelectorAll(".supporting-evidence")[0];
+    assert.strictEqual(section.children[1].className, "external-papers", `${tab}: papers come first`);
+    assert.ok(section.allText.includes("Papers from OncoTagger (2)"), tab);
+    assert.deepStrictEqual(view.papers.map((li) => li.children.map((el) => el.textContent)), [
+      ["90000001", "Synthetic trial of gene one"], ["90000002", "Synthetic cohort of gene one"],
+    ]);
+    assert.strictEqual(view.papers[0].children[0].href, "https://pubmed.ncbi.nlm.nih.gov/90000001/");
+  });
+}
+
+function test_missing_class_is_plain_oncotagger_never_a_guess() {
+  onBothTabs(STATES.reuseNoClass, (view, tab) => {
+    assert.ok(view.tags.includes("OncoTagger"), tab);
+    assert.ok(!/OncoTagger I|Likely Driver|Cancer Relevant/.test(view.text), tab);
+  });
+}
+
+function test_disagreement_is_a_visible_warning_and_keeps_the_verdict() {
+  onBothTabs(STATES.disagrees, (view, tab) => {
+    assert.ok(view.warning, `${tab}: no warning`);
+    assert.strictEqual(
+      view.warning.textContent,
+      `${DISAGREES}ACGC read the same papers and found no link to cancer. The verdict shown is still OncoTagger's.`,
+    );
+    assert.ok(!view.text.includes("acgc_reading_") && !view.text.includes("no_supplied_pmid"), tab);
+    assert.strictEqual(view.status[0], "Cancer associated: Yes", tab);
+    assert.ok(view.tags.includes("OncoTagger Ib"), tab);
+  });
+  onBothTabs(STATES.weakReading, (view) => assert.ok(view.warning.textContent.includes("too weak or too sparse")));
+}
+
+function test_unverified_citations_or_missing_papers_are_not_a_disagreement() {
+  ["unverifiedCitations", "noPapers", "fetchFailed", "rationaleFailed"].forEach((name) => {
+    onBothTabs(STATES[name], (view, tab) => {
+      assert.ok(!view.warning && !view.text.includes(DISAGREES), `${name} on ${tab}`);
+    });
+  });
+  // The citation problem itself is still reported on the Results card.
+  assert.ok(card(STATES.unverifiedCitations, { tab: "results" }).tags.includes("No verified citations"));
+}
+
+function test_unchecked_verdicts_stay_visible() {
+  const expected = {
+    noPapers: ["None of OncoTagger's papers could be used, so ACGC has not", "Papers from OncoTagger (0)"],
+    fetchFailed: ["could not be fetched from PubMed, so ACGC has not", "from PubMed failed"],
+    rationaleFailed: ["ACGC could not finish reading the papers", "Papers from OncoTagger (2)"],
+  };
+  Object.entries(expected).forEach(([name, texts]) => {
+    onBothTabs(STATES[name], (view, tab) => {
+      assert.strictEqual(view.status[0], "Cancer associated: Yes", `${name} on ${tab}`);
+      assert.ok(view.tags.includes("OncoTagger Ib") && view.tags.includes(NOT_CHECKED), `${name} on ${tab}`);
+      assert.ok(view.text.includes("Verdict by OncoTagger") && !view.text.includes("Summary by ACGC"), name);
+      texts.forEach((text) => assert.ok(view.text.includes(text), `${name} on ${tab}: ${text}`));
+    });
+  });
+}
+
+function test_curator_override_puts_oncotagger_in_the_past_tense() {
+  const view = card(STATES.overridden);
+  assert.strictEqual(view.status[0].replace("Curator-set", ""), "Cancer associated: No");
+  assert.ok(view.tags.includes("OncoTagger verdict was Yes (Ib)"));
+  assert.ok(!view.tags.includes("OncoTagger Ib") && !view.text.includes("Verdict by OncoTagger"));
+  const noClass = card(reused("SYN", { headline_class: null }, { curated_fields: ["cancer_associated"] }));
+  assert.ok(noClass.tags.includes("OncoTagger verdict was Yes"));
+  // Curating another section leaves the verdict OncoTagger's.
+  const other = card(reused("SYN", {}, { curated: true, curated_fields: ["citations"] }));
+  assert.ok(other.tags.includes("OncoTagger Ib") && other.text.includes("Verdict by OncoTagger"));
+  const evidence = card({ ...STATES.evidence, curated_fields: ["cancer_associated"] });
+  assert.ok(!evidence.text.includes("Verdict by ACGC") && evidence.text.includes("Papers from OncoTagger (2)"));
+}
+
+function test_evidence_only_credits_acgc_and_marks_cited_papers() {
+  onBothTabs(STATES.evidence, (view, tab) => {
+    assert.ok(view.tags.includes("Verdict by ACGC"), tab);
+    assert.ok(view.text.includes("Papers from OncoTagger (2)"), tab);
+    assert.deepStrictEqual(
+      view.papers.map((li) => li.children.slice(2).map((el) => el.textContent)), [["Cited"], []],
+    );
+    assert.ok(!/OncoTagger I|Verdict by OncoTagger/.test(view.text), `${tab}: class or verdict leaked`);
+  });
+  assert.ok(!card({ ...STATES.evidence, error: "Synthesis error: x" }, { tab: "noresult" })
+    .text.includes("Verdict by ACGC"), "a failed gene has no verdict");
+}
+
+function test_evidence_only_without_papers_says_why() {
+  const expected = {
+    evidenceNone: "None of OncoTagger's papers could be used",
+    evidenceUnlisted: "lists no supporting paper",
+    evidenceFetchFailed: "Fetching OncoTagger's papers from PubMed failed",
+  };
+  Object.entries(expected).forEach(([name, text]) => {
+    onBothTabs(STATES[name], (view, tab) => {
+      Object.values(expected).forEach((other) => {
+        assert.strictEqual(view.text.includes(other), other === text, `${name} on ${tab}: ${other}`);
+      });
+      assert.ok(view.text.includes("Papers from OncoTagger (0)") && view.tags.includes("Verdict by ACGC"));
+      assert.ok(!view.text.includes("ConnectError"));
+    });
+  });
+  onBothTabs(STATES.evidenceNotUsed, (view) => {
+    assert.ok(view.text.includes("Papers from OncoTagger (2)") && view.text.includes("Fetched, but not used"));
+  });
+}
+
+function test_genes_without_a_record_are_unchanged() {
+  onBothTabs(STATES.plain, (view, tab) => {
+    assert.ok(!/OncoTagger|Verdict by|external-/.test(view.text), tab);
+    assert.strictEqual(view.root.querySelectorAll(".external-papers").length, 0);
+    assert.strictEqual(view.status.length, tab === "results" ? 2 : 0, "the No result card has no status line");
+  });
+  // Saved before the record existed: the generic flag is all there is, so it stays.
+  const legacy = card(STATES.legacyEvidence);
+  assert.ok(legacy.tags.includes("OncoTagger evidence context"));
+  assert.ok(!/Papers from|Verdict by/.test(legacy.text));
+}
+
+function test_reused_row_saved_before_the_new_fields() {
+  const annotation = reused("SYNOLD", {}, {
+    evidence_cards: [{ pmid: "90000002", title: "Title from the card", evidence_type: "other" }],
+  });
+  delete annotation.external_assessment.headline_class;
+  delete annotation.external_assessment.papers;
+  onBothTabs(annotation, (view, tab) => {
+    assert.ok(view.tags.includes("OncoTagger"), tab);
+    assert.deepStrictEqual(view.papers.map((li) => li.children[1].textContent),
+      ["Title not available", "Title from the card"]);
+    assert.ok(!view.text.includes(NOT_CHECKED), tab);
+  });
+}
+
+function test_other_producers_are_not_called_oncotagger() {
+  const view = card(reused("SYNOTHER", { producer: "synthetic-tool", headline_class: null }));
+  assert.ok(view.tags.includes("synthetic-tool") && !view.text.includes("OncoTagger"));
+}
+
+function test_inserted_text_never_becomes_markup() {
+  ["results", "noresult"].forEach((tab) => {
+    const { root, text } = card(STATES.hostile, { tab });
+    assert.ok(text.includes(XSS), "shown as literal text");
+    const walk = (node) => {
+      assert.ok(!node.innerHTML.includes("<img") && !node.innerHTML.includes("<b>"), node.innerHTML);
+      node.children.forEach(walk);
+    };
+    walk(root);
+    const [link] = root.querySelectorAll(".external-paper-list")[0].querySelectorAll("a");
+    assert.strictEqual(link.href, "https://pubmed.ncbi.nlm.nih.gov/9%22%3E%3Cb%3E1%3C%2Fb%3E/");
+  });
+}
+
+function test_enrichment_merge_keeps_a_reused_verdict() {
+  const app = loadCurationApp({ auth: { can_curate: false } });
+  const before = { ...STATES.reuse, gene_class: "Kinase" };
+  // What a server that re-ran its own pipeline would return.
+  const { external_assessment: _none, ...rerun } = reused("SYNREUSE", {}, {
+    cancer_associated: false, cancer_association_rationale: "Other.", gene_summary: "Other.", citations: ["1"],
+    quality_flags: [], insufficient_evidence: true, gene_class: "Other", signaling_pathways: "MAPK",
+    evidence_cards: [{ pmid: "90000001" }],
+  });
+  const [merged] = app.mergeAnnotations([before], [rerun]);
+  const { signaling_pathways, evidence_cards, ...kept } = merged;
+  const { evidence_cards: _empty, ...expected } = before;
+  assert.strictEqual(signaling_pathways, "MAPK");
+  assert.strictEqual(evidence_cards.length, 1);
+  assert.deepStrictEqual(
+    Object.fromEntries(Object.entries(kept).filter(([, value]) => value !== undefined)), { ...expected });
+
+  // A response that carries the record is the server's merged version: taken as is.
+  const [served] = app.mergeAnnotations([before], [{ ...before, signaling_pathways: "WNT" }]);
+  assert.strictEqual(served.signaling_pathways, "WNT");
+}
+
+function test_enrichment_merge_keeps_the_evidence_only_record_and_flag() {
+  const app = loadCurationApp({ auth: { can_curate: false } });
+  const { external_evidence: record, ...rerun } = STATES.evidence;
+  const [merged] = app.mergeAnnotations([STATES.evidence], [{ ...rerun, cancer_associated: false, quality_flags: [] }]);
+  assert.strictEqual(merged.cancer_associated, false, "ACGC's own verdict may change");
+  assert.deepStrictEqual(merged.external_evidence, record);
+  assert.deepStrictEqual(Array.from(merged.quality_flags, (f) => f.code), ["oncotagger_evidence_context"]);
+}
+
+runTests("OncoTagger UI", [
+  test_reuse_shows_class_credits_and_papers_first,
+  test_missing_class_is_plain_oncotagger_never_a_guess,
+  test_disagreement_is_a_visible_warning_and_keeps_the_verdict,
+  test_unverified_citations_or_missing_papers_are_not_a_disagreement,
+  test_unchecked_verdicts_stay_visible,
+  test_curator_override_puts_oncotagger_in_the_past_tense,
+  test_evidence_only_credits_acgc_and_marks_cited_papers,
+  test_evidence_only_without_papers_says_why,
+  test_genes_without_a_record_are_unchanged,
+  test_reused_row_saved_before_the_new_fields,
+  test_other_producers_are_not_called_oncotagger,
+  test_inserted_text_never_becomes_markup,
+  test_enrichment_merge_keeps_a_reused_verdict,
+  test_enrichment_merge_keeps_the_evidence_only_record_and_flag,
+]);

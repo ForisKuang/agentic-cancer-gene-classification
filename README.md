@@ -1235,13 +1235,20 @@ IIIa > IIIb > IIIc > IV) picks one of three tiers:
 | Tier | Classes (defaults) | What ACGC does |
 |---|---|---|
 | REUSE | at or above `ONCOTAGGER_REUSE_MIN_CLASS` (Ia, Ib, IIa, IIb) | Adopts OncoTagger's verdict and only writes the rationale (assessment mode as before). |
-| EVIDENCE | below that, at or above `ONCOTAGGER_EVIDENCE_MIN_CLASS` (IIIa, IIIb), and `central_score >= ONCOTAGGER_EVIDENCE_MIN_SCORE` if that is set | Runs its normal pipeline. The record's decision-supporting PMIDs are fetched from PubMed (retracted and unknown ones dropped, at most `ASSESSMENT_MODE_MAX_PAPERS`) and join the retrieved papers as candidates. ACGC ranks, selects and decides the class itself; an info flag `oncotagger_evidence_context` says so. These genes skip the normal gene cache, so that cache never depends on assessment mode. OncoTagger's levels and trial IDs are not passed to the model. |
+| EVIDENCE | below that, at or above `ONCOTAGGER_EVIDENCE_MIN_CLASS` (IIIa, IIIb), and `central_score >= ONCOTAGGER_EVIDENCE_MIN_SCORE` if that is set | Runs its normal pipeline. The record's decision-supporting PMIDs are fetched from PubMed (retracted and unknown ones dropped, at most `ASSESSMENT_MODE_MAX_PAPERS`) and join the retrieved papers as candidates. ACGC ranks, selects and decides the class itself; an info flag `oncotagger_evidence_context` says so. These genes skip the normal gene cache, so that cache never depends on assessment mode. OncoTagger's levels and trial IDs are not passed to the model. The papers are reported in `external_evidence`, without the class. |
 | IGNORE | everything else (IIIc, IV, or a record without exactly one known class) | No effect: the gene is annotated exactly as if there were no record. A low class is never evidence that a gene is not a cancer gene. |
 
 Both sources go through the same code, so the same records get the same tiers.
 (Before this, a file skipped the policy and every usable OncoTagger verdict was
 reused, whatever its class.) Records from other producers are not tiered: every
 usable one is reused. A missing or unknown class is never guessed from the bucket.
+
+**What curators see** (Results and No result tabs). A reused verdict is labelled
+with its exact class ("OncoTagger Ib") and credited to OncoTagger, with its
+papers at the top of Supporting Evidence. It also says when ACGC's reading of
+those papers disagrees, or when ACGC could not check the verdict. An EVIDENCE
+gene shows "Verdict by ACGC" and the papers OncoTagger contributed, not its
+class. Opening an empty section never replaces a reused verdict.
 
 With a file, `central_score` comes from `<file>.scores.tsv` (columns
 `assessment_id`, `central_score`; blank means no score), which

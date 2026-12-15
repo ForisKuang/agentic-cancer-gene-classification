@@ -313,9 +313,22 @@ For a gene that has a usable record, in either annotation mode:
 
    Rows never collide with normal-mode cache rows.
 
-`external_assessment` appears only on assessment-mode results. To keep the API contract identical
-whether assessment mode is on or off, it is left out of the OpenAPI schema. Its shape is published in
-[`docs/schemas/external-assessment.schema.json`](schemas/external-assessment.schema.json).
+`external_assessment` also carries `headline_class` (the exact OncoTagger class, or `null`; never
+derived from the bucket) and `papers` (the fetched PMIDs with their titles). Its presence means the
+verdict was reused. A gene that only got papers (the evidence tier) has `external_evidence` instead:
+`producer`, `tried_pmids`, `papers`, `dropped_pmids`, `error` and `papers_in_pool`, which is `false`
+when ACGC finished the gene without them (for example the OncoKB shortcut). It carries no class.
+
+A paper found retracted later is removed from `papers` and `fetched_pmids` and listed in
+`dropped_pmids` as `retracted`; `supplied_pmids` / `tried_pmids` still list what was requested.
+
+Both fields appear only on assessment-mode results. To keep the API contract identical whether
+assessment mode is on or off, they are left out of the OpenAPI schema. Their shapes are published in
+[`docs/schemas/external-assessment.schema.json`](schemas/external-assessment.schema.json) and
+[`docs/schemas/external-evidence.schema.json`](schemas/external-evidence.schema.json).
+
+Lazy enrichment (`POST /v1/annotate/enrichment/jobs`) keeps a reused verdict with its rationale,
+summary, citations and flags, and only fills missing fields, from the same papers.
 
 Genes without a usable record go through the normal pipeline unchanged.
 
@@ -354,7 +367,8 @@ planned route.
 An `evidence_only` gene is only influenced by OncoTagger if at least one of its papers was obtained.
 `per_gene_report` gives its `route_taken` (`evidence_only` with papers, `evidence_no_papers` without),
 `candidate_papers`, `oncotagger_papers_added`, `oncotagger_papers_cited` and `evidence_outcome`
-(`papers_added`, `no_papers_listed`, `no_usable_papers`, `fetch_failed` or `annotation_failed`).
+(`papers_added`, `no_papers_listed`, `no_usable_papers`, `fetch_failed`, `papers_not_used` or
+`annotation_failed`).
 `evidence_without_papers` maps each gene that got none to the reason (`evidence_fetch_failed` is its
 `fetch_failed` subset), and `by_route.evidence_only` lists the genes with and without papers. Timings
 the run did not record are `null` (printed `n/a`), not 0.
