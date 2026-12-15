@@ -322,11 +322,38 @@ Genes without a usable record go through the normal pipeline unchanged.
 ### Benchmark
 
 ```
+# Free: holdout coverage, each gene's route and the planned paid calls, then exit
+python -m benchmarks.run_benchmark --assessment-file <file> --assessment-preflight
+# Paid: the three arms
 python -m benchmarks.run_benchmark --assessment-file <file> --no-judge --output assessment_arms.json
 ```
 
-This runs ACGC's holdout in three arms: normal, assessment mode with the Haiku rationale model, and
-assessment mode with the Opus rationale model. It reports latency next to ACGC's metrics and records
+The preflight resolves genes over the network (HGNC/Ensembl/NCBI) but makes no LLM call. It exits 1
+if the arms would not run. Without `--no-judge` its plan includes the judge calls, as the run would.
+
+This runs ACGC's holdout in three arms: normal, routed assessment mode with the Haiku rationale
+model, and routed assessment mode with the Opus rationale model. "Routed" means OncoTagger records go
+through the same class policy as in production. Each holdout gene's OncoTagger class and route are in
+`gene_routes` and, with the `route_taken` read from each arm's own output, in `per_gene_report`:
+
+| Route | Meaning in the assessment arms |
+|---|---|
+| `verdict_reuse` | The verdict is adopted; the arm's model writes the rationale |
+| `evidence_only` | The normal pipeline decides, with OncoTagger's papers as extra candidates |
+| `ignored` | Weak or unknown class, score filter or blinding (see `reason`): normal pipeline |
+| `not_in_export` | No record for the gene: normal pipeline |
+
+Every arm, the normal one included, is scored overall and per route on the same genes (`by_route`), so
+genes that simply ran the normal pipeline do not blur the comparison. Only `verdict_reuse` genes can
+differ between Haiku and Opus by design. `route_mismatches` lists genes that did not follow their
+planned route, and `evidence_fetch_failed` lists evidence genes whose papers could not be fetched.
+
+Results are labelled **exploratory**: OncoTagger's export does not record its blinding mode. The
+assessment arms set `ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS` to include `oncotagger` for
+their own run only, and say so in the report (`blinding`) and the printed output. The service default
+stays empty. The arms always read the given file, whatever `ASSESSMENT_MODE_SOURCE` is.
+
+It reports latency next to ACGC's metrics and records
 each arm's effective model and the export's holdout coverage. `--mode core` is honoured: every arm
 runs core mode. Every arm is scored with the holdout-symbol → resolved-symbol map from the same
 resolution, so a renamed gene, annotated under its current symbol, is matched instead of scored as
@@ -334,9 +361,10 @@ missing.
 
 It refuses these before running anything:
 
-- an export that does not load and validate, or has no usable record (with the current blinding and
-  synthetic settings)
-- an export that the pipeline would use for none of the holdout genes. Coverage is computed the way
+- an export that does not load and validate, has no usable record (with the arms' blinding and
+  synthetic settings), or lacks usable scores while `ONCOTAGGER_EVIDENCE_MIN_SCORE` is set
+- an export with no `verdict_reuse` holdout gene: neither model would write anything, so the Haiku and
+  Opus arms would be the same run. Coverage is computed the way
   the run matches genes: the holdout fusions go through the pipeline's own resolver, and each
   resolved gene through the runtime lookup (HGNC ID first, then canonical symbol, refusing an HGNC
   conflict). So a searched alias alone does not count, and a renamed gene with a matching HGNC ID

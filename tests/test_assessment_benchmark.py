@@ -574,3 +574,301 @@ async def test_standalone_benchmark_does_not_map_renamed_symbols(monkeypatch, tm
     assert row["gene"] == "OLDNAME"
     assert row["pred_cancer_associated"] is None and row["citation_tp"] == []
     assert report["categorical_metrics"]["citations"]["recall"] == 0.0
+
+
+# --- routed OncoTagger arms: routes, per-route results, preflight ----------------
+
+ROUTED_GENES = ("SYNTHGENE1", "SYNTHGENE2", "SYNTHGENE3", "SYNTHGENE4", "SYNTHGENE5", "NOTASSESSED")
+_BUCKETS = {"IIb": "II", "IIIa": "III", "IIIc": "III", "IV": "IV", "IIa": "II"}
+
+
+def _oncotagger_export(tmp_path, classes=("IIb", "IIIa", "IIIc", "IV", None), scores=None, **provenance):
+    """The synthetic fixture records re-labelled as OncoTagger's, one class per SYNTHGENEn
+    (None: no subtype, i.e. an unknown class)."""
+    from src.models.gene_assessment import GeneAssessment
+    from src.pipeline.oncotagger_import import write_scores
+
+    records = sorted((json.loads(line) for line in FIXTURE.read_text().splitlines()),
+                     key=lambda record: record["gene"]["symbol"])
+    for record, final_class in zip(records, classes):
+        bucket = record["decisions"]["bucket"]
+        bucket["subtypes"] = [final_class] if final_class else []
+        bucket["value"] = _BUCKETS.get(final_class, "III")
+        record["decisions"]["cancer_relevant"] = bucket["value"] != "IV"
+        record["provenance"].update({"producer": "oncotagger", "blinding_mode": "unknown", **provenance})
+        GeneAssessment.model_validate(record)
+    path = tmp_path / "oncotagger.jsonl"
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    if scores is not None:
+        write_scores(zip((record["assessment_id"] for record in records), scores), path)
+    return path
+
+
+@pytest.fixture
+def routed(monkeypatch, resolver):
+    """A fake pipeline that routes like the real one: through load_assessment_index_for_run_async
+    under the arm's own settings. Normal-pipeline genes are called wrong, reused verdicts right."""
+    resolver["NOTASSESSED"] = ("NOTASSESSED", "HGNC:999900")
+    monkeypatch.setattr(settings, "assessment_mode_allow_unknown_blinding_producers", "")
+    monkeypatch.setattr(settings, "assessment_mode_require_full_blinding", True)
+    monkeypatch.setattr(settings, "assessment_mode_source", "mysql")  # arms must still read the file
+    monkeypatch.setattr(settings, "oncotagger_reuse_min_class", "IIb")
+    monkeypatch.setattr(settings, "oncotagger_evidence_min_class", "IIIb")
+    monkeypatch.setattr(settings, "oncotagger_evidence_min_score", None)
+
+    async def pipeline(fusions, local_backend=None, mode="full"):
+        index, warning = await assessments.load_assessment_index_for_run_async()
+        assert warning is None
+        annotations = []
+        for gene, (resolved, _inputs) in (await orchestrator.normalize_fusions(fusions)).items():
+            record = index.lookup(resolved) if index is not None else None
+            annotation = {"gene": gene, "cancer_associated": False, "citations": [], "quality_flags": [],
+                          "timings_ms": {"total": 4000.0}}
+            if record is not None and index.tier(record) == "evidence":
+                annotation["quality_flags"] = [{"code": "oncotagger_evidence_context", "detail": "1 paper"}]
+            elif record is not None:
+                annotation.update(cancer_associated=True, timings_ms={"total": 1000.0},
+                                  external_assessment={"rationale_status": "complete"})
+            annotations.append(annotation)
+        return {"annotations": annotations, "warnings": []}
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
+
+
+async def test_each_gene_records_its_class_and_route(tmp_path, routed, capsys):
+    export = _oncotagger_export(tmp_path)
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, *ROUTED_GENES), assessment_file=export
+    )
+    assert [(r["gene"], r["oncotagger_class"], r["route"], r["reason"]) for r in report["gene_routes"]] == [
+        ("SYNTHGENE1", "IIb", "verdict_reuse", None),
+        ("SYNTHGENE2", "IIIa", "evidence_only", None),
+        ("SYNTHGENE3", "IIIc", "ignored", "below_evidence_min_class"),
+        ("SYNTHGENE4", "IV", "ignored", "below_evidence_min_class"),
+        ("SYNTHGENE5", None, "ignored", "unknown_class"),
+        ("NOTASSESSED", None, "not_in_export", "no_record"),
+    ]
+    assert report["route_counts"] == {
+        "verdict_reuse": 1, "evidence_only": 1, "ignored": 3, "not_in_export": 1
+    }
+    taken = {arm: [row["route_taken"] for row in report["arms"][arm]["per_gene_report"]]
+             for arm in assessment_arms.ARMS}
+    assert taken["normal"] == ["normal_pipeline"] * 6
+    assert taken["assessment-haiku"] == taken["assessment-opus"] == [
+        "verdict_reuse", "evidence_only", *["normal_pipeline"] * 4
+    ]
+    assert all(report["arms"][arm]["route_mismatches"] == [] for arm in assessment_arms.ARMS)
+    row = report["arms"]["normal"]["per_gene_report"][0]
+    assert (row["oncotagger_class"], row["route"]) == ("IIb", "verdict_reuse")
+    json.dumps(report)  # --output can write it
+
+
+async def test_results_are_reported_per_route_and_overall(tmp_path, routed, capsys):
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, *ROUTED_GENES), assessment_file=_oncotagger_export(tmp_path)
+    )
+    def accuracy(result):
+        return result["categorical_metrics"]["cancer_associated"]["accuracy"]
+
+    normal, haiku = report["arms"]["normal"], report["arms"]["assessment-haiku"]
+    assert (accuracy(normal), accuracy(haiku)) == (0.0, round(1 / 6, 4))  # diluted overall
+    assert {route: accuracy(result) for route, result in haiku["by_route"].items()} == {
+        "verdict_reuse": 1.0, "evidence_only": 0.0, "ignored": 0.0, "not_in_export": 0.0
+    }
+    assert accuracy(normal["by_route"]["verdict_reuse"]) == 0.0  # the same genes, normal arm
+    assert haiku["by_route"]["ignored"]["genes"] == ["SYNTHGENE3", "SYNTHGENE4", "SYNTHGENE5"]
+    assert haiku["by_route"]["verdict_reuse"]["per_gene_total_ms_mean"] == 1000.0
+    capsys.readouterr()
+    assessment_arms.print_arms_report(report)
+    printed = capsys.readouterr().out
+    assert "Overall" in printed and "EXPLORATORY" in printed
+    assert "ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS=oncotagger for this benchmark only" in printed
+    for route in assessment_arms.ROUTES:
+        assert f"Route {route} (" in printed
+
+
+async def test_judge_scores_are_split_by_route(monkeypatch, tmp_path, routed):
+    from benchmarks import judge
+
+    monkeypatch.setattr(judge, "run_judge", lambda genes, predicted, reference: {
+        "per_gene": [{"gene": g, "score": s, "rationale": ""} for g, s in zip(genes, (4, 1, -1, 2))],
+        "aggregate": {"mean_score": 2.33},
+    })
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, *ROUTED_GENES[:4]), assessment_file=_oncotagger_export(tmp_path),
+        no_judge=False,
+    )
+    by_route = report["arms"]["assessment-opus"]["by_route"]
+    assert {route: result["judge_mean_score"] for route, result in by_route.items()} == {
+        "verdict_reuse": 4.0, "evidence_only": 1.0, "ignored": 2.0  # -1: the judge failed, left out
+    }
+
+
+async def test_blinding_opt_in_is_explicit_reported_and_restored(tmp_path, routed):
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, *ROUTED_GENES), assessment_file=_oncotagger_export(tmp_path)
+    )
+    assert report["exploratory"] is True and "does not record its blinding" in report["notes"][0]
+    blinding = report["blinding"]
+    assert blinding["set_by_benchmark"] is True and blinding["configured"] == []
+    assert blinding["allow_unknown_blinding_producers"] == ["oncotagger"]
+    assert blinding["holdout_genes_using_unknown_blinding"] == 2
+    key = "assessment_mode_allow_unknown_blinding_producers"
+    assert report["arms"]["assessment-haiku"]["settings"][key] == "oncotagger"
+    assert key not in report["arms"]["normal"]["settings"]
+    assert settings.assessment_mode_allow_unknown_blinding_producers == ""
+
+
+async def test_explicitly_unblinded_records_stay_ignored(tmp_path, routed):
+    export = _oncotagger_export(tmp_path, blinding_mode="unblinded")
+    with pytest.raises(assessment_arms.ArmsPreflightError, match="no usable record"):
+        await assessment_arms.run_assessment_arms(
+            holdout_path=_holdout(tmp_path, *ROUTED_GENES), assessment_file=export
+        )
+
+
+async def test_planned_route_not_taken_is_reported(monkeypatch, tmp_path, routed):
+    async def pipeline(fusions, local_backend=None, mode="full"):
+        result = await _assessed_pipeline()(fusions)  # SYNTHGENE1 only; SYNTHGENE2 is missing
+        return result
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, "SYNTHGENE1", "SYNTHGENE2"),
+        assessment_file=_oncotagger_export(tmp_path),
+    )
+    assert report["arms"]["normal"]["route_mismatches"] == []
+    assert report["arms"]["assessment-haiku"]["route_mismatches"] == ["SYNTHGENE2"]
+
+
+async def test_failed_evidence_fetch_is_reported(monkeypatch, tmp_path, routed):
+    """The flag text comes from the orchestrator itself, so the two cannot drift apart."""
+    export = _oncotagger_export(tmp_path)
+    record = next(r for r in assessments.read_assessments(export) if r.gene.symbol == "SYNTHGENE2")
+    flag = orchestrator._oncotagger_evidence_flag(record, [], "ConnectError", []).model_dump()
+
+    async def pipeline(fusions, local_backend=None, mode="full"):
+        result = await _assessed_pipeline()(fusions)
+        second = {"gene": "SYNTHGENE2", "cancer_associated": True, "citations": []}
+        if settings.assessment_mode_enabled:
+            second["quality_flags"] = [flag]
+        return {**result, "annotations": [*result["annotations"], second]}
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, "SYNTHGENE1", "SYNTHGENE2"), assessment_file=export
+    )
+    assert report["arms"]["assessment-haiku"]["evidence_fetch_failed"] == ["SYNTHGENE2"]
+    assert report["arms"]["normal"]["evidence_fetch_failed"] == []
+
+
+def _no_paid_calls(monkeypatch):
+    from benchmarks import judge
+    from src.pipeline import literature, selection, synthesis
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("preflight made a paid call or ran the pipeline")
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", _must_not_run)
+    monkeypatch.setattr(orchestrator, "run_pipeline", _must_not_run)
+    monkeypatch.setattr(judge, "run_judge", forbidden)
+    for module in (llm_client, literature, selection, synthesis):
+        monkeypatch.setattr(module, "complete_with_tool", forbidden)
+    monkeypatch.setattr(llm_client, "make_sync_sdk_client", forbidden)
+
+
+def _preflight(monkeypatch, export, holdout, *extra):
+    monkeypatch.setattr(sys, "argv", [
+        "run_benchmark", "--assessment-file", str(export), "--holdout", str(holdout),
+        "--assessment-preflight", *extra,
+    ])
+    run_benchmark.main()
+
+
+def test_preflight_prints_coverage_routes_and_planned_calls_without_paid_calls(
+    monkeypatch, capsys, tmp_path, routed
+):
+    _no_paid_calls(monkeypatch)
+    output = tmp_path / "plan.json"
+    _preflight(monkeypatch, _oncotagger_export(tmp_path), _holdout(tmp_path, *ROUTED_GENES),
+               "--output", str(output))
+    printed = capsys.readouterr().out
+    assert "Holdout coverage: 5 of 6 genes have a record in the export" in printed
+    assert "Routes: verdict_reuse 1, evidence_only 1, ignored 3, not_in_export 1" in printed
+    assert "EXPLORATORY" in printed and "for this benchmark only" in printed
+    plan = json.loads(output.read_text())
+    assert plan["preflight_only"] is True and plan["problem"] is None and "arms" not in plan
+    # The judge runs unless --no-judge, as in the real run.
+    assert plan["planned_llm_calls"]["per_arm"] == {
+        "normal": {"rationale": 0, "synthesis": 6, "judge": 6, "total": 12},
+        "assessment-haiku": {"rationale": 1, "synthesis": 5, "judge": 6, "total": 12},
+        "assessment-opus": {"rationale": 1, "synthesis": 5, "judge": 6, "total": 12},
+    }
+
+
+def test_preflight_counts_unscored_fusion_partners(monkeypatch, tmp_path, routed):
+    _no_paid_calls(monkeypatch)
+    holdout = tmp_path / "holdout.jsonl"
+    holdout.write_text('{"gene": "SYNTHGENE1", "fusions": ["SYNTHGENE2::SYNTHGENE1"], "cancer_associated": true}\n')
+    output = tmp_path / "plan.json"
+    _preflight(monkeypatch, _oncotagger_export(tmp_path), holdout, "--no-judge", "--output", str(output))
+    plan = json.loads(output.read_text())
+    assert [row["gene"] for row in plan["gene_routes"]] == ["SYNTHGENE1"]
+    assert plan["planned_llm_calls"]["per_arm"]["assessment-opus"] == {
+        "rationale": 1, "synthesis": 1, "judge": 0, "total": 2
+    }
+
+
+def test_no_reusable_verdict_stops_the_run_and_the_preflight_explains_it(monkeypatch, capsys, tmp_path, routed):
+    _no_paid_calls(monkeypatch)
+    export = _oncotagger_export(tmp_path, classes=("IIIa", "IIIa", "IIIc", "IV", None))
+    holdout = _holdout(tmp_path, *ROUTED_GENES)
+    with pytest.raises(SystemExit) as exc:
+        _preflight(monkeypatch, export, holdout)
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "SYNTHGENE1    IIIa    evidence_only" in captured.out  # the routes are still shown
+    assert "would be the same run" in captured.err
+    monkeypatch.setattr(sys, "argv", ["run_benchmark", "--assessment-file", str(export), "--holdout", str(holdout)])
+    with pytest.raises(SystemExit) as exc:
+        run_benchmark.main()
+    assert exc.value.code == 2
+
+
+def test_preflight_score_filter(monkeypatch, capsys, tmp_path, routed):
+    _no_paid_calls(monkeypatch)
+    monkeypatch.setattr(settings, "oncotagger_evidence_min_score", 0.5)
+    holdout = _holdout(tmp_path, *ROUTED_GENES)
+    with pytest.raises(SystemExit) as exc:  # no sidecar
+        _preflight(monkeypatch, _oncotagger_export(tmp_path), holdout)
+    assert exc.value.code == 2 and "ONCOTAGGER_EVIDENCE_MIN_SCORE is set" in capsys.readouterr().err
+    output = tmp_path / "plan.json"
+    _preflight(monkeypatch, _oncotagger_export(tmp_path, scores=(0.7, 0.4, 0.3, 0.1, 0.2)), holdout,
+               "--output", str(output))
+    second = json.loads(output.read_text())["gene_routes"][1]
+    assert (second["oncotagger_class"], second["route"], second["reason"]) == (
+        "IIIa", "ignored", "below_evidence_min_score"
+    )
+
+
+async def test_other_producers_are_reused_without_a_class(tmp_path):
+    plan = await assessment_arms.preflight_assessment_arms(
+        holdout_path=_holdout(tmp_path, "SYNTHGENE1"), assessment_file=FIXTURE
+    )
+    (row,) = plan["gene_routes"]
+    assert (row["producer"], row["oncotagger_class"], row["route"]) == ("synthetic-fixture", None, "verdict_reuse")
+
+
+async def test_normal_arm_alone_needs_no_routes(tmp_path, routed, capsys):
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, "SYNTHGENE1"), assessment_file=FIXTURE, arms=("normal",)
+    )
+    assert report["valid"] is True and report["gene_routes"] == [] and report["blinding"] is None
+    assessment_arms.print_arms_report(report)
+
+
+def test_preflight_needs_an_assessment_file(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["run_benchmark", "--assessment-preflight"])
+    with pytest.raises(SystemExit):
+        run_benchmark.main()
+    assert "--assessment-preflight needs --assessment-file" in capsys.readouterr().err
