@@ -206,7 +206,7 @@ class SampleRunService:
         sample_id = (sample_id or "").strip()
         if not SAMPLE_ID_PATTERN.match(sample_id):
             raise InvalidUpload(
-                "sample_id is required: letters, digits, '.', '_' or '-' (e.g. P-0095866-T05-TG1)."
+                "sample_id is required: letters, digits, '.', '_' or '-' (e.g. P-0000000-T01-TG1)."
             )
         cancer_raw = (cancer_type or "").strip()
         if len(cancer_raw) > 255:

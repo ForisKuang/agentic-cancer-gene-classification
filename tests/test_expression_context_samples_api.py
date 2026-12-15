@@ -125,7 +125,7 @@ def client(harness):
 
 
 def upload(client, data=None, name="P-1.tsv", headers=SAME_ORIGIN, **fields):
-    form = {"sample_id": "P-0095866-T05-TG1", "cancer_type": "Breast cancer"}
+    form = {"sample_id": "P-0000000-T01-TG1", "cancer_type": "Breast cancer"}
     form.update(fields)
     return client.post(
         URL, files={"file": (name, sample_bytes() if data is None else data)}, data=form,
@@ -142,7 +142,7 @@ def test_upload_stores_run_files_and_report(harness, client):
     body = response.json()
     assert body["status"] == "uploaded"
     assert (body["sample_id"], body["cancer_type_raw"], body["cancer_type_resolved"]) == (
-        "P-0095866-T05-TG1", "Breast cancer", "BRCA",
+        "P-0000000-T01-TG1", "Breast cancer", "BRCA",
     )
     assert body["owner"] == "cura@example.org" and body["assay"] == "WTS / RSEM"
     assert body["gene_id_type"] == "symbol" and body["n_genes"] == N and body["n_unmapped"] == 0
@@ -622,7 +622,7 @@ def test_delete_with_filesystem_failure_keeps_retryable_record(harness, client, 
     assert stored.pending_deletion and stored.status == "uploaded"  # status untouched
     assert (harness.dir / run_id / "normalized.tsv.gz").exists()
     assert run_id in caplog.text and "PermissionError" in caplog.text
-    assert "P-0095866-T05-TG1" not in caplog.text  # never the sample id
+    assert "P-0000000-T01-TG1" not in caplog.text  # never the sample id
     assert client.get(f"{URL}/{run_id}").status_code == 404  # hidden while pending
     assert client.get(URL).json()["runs"] == []
     assert client.get(f"{URL}/{run_id}/normalized.tsv.gz").status_code == 404
@@ -729,7 +729,7 @@ def test_download_filename_uses_run_id_and_responses_are_no_store(harness, clien
     download = client.get(f"{URL}/{run_id}/normalized.tsv.gz")
     disposition = download.headers["content-disposition"]
     assert disposition == f'attachment; filename="sample-run-{run_id}.normalized.tsv.gz"'
-    assert "P-0095866" not in disposition
+    assert "P-0000000" not in disposition
 
 
 # ================================================= review round 2 fixes
