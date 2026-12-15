@@ -750,6 +750,81 @@ async def test_blinding_opt_in_is_explicit_reported_and_restored(tmp_path, route
     assert settings.assessment_mode_allow_unknown_blinding_producers == ""
 
 
+async def test_overlapping_run_never_sees_an_arms_settings(monkeypatch, tmp_path, routed):
+    """A service-style run on the same file, interleaved with every arm: it starts while the arm is
+    suspended mid-pipeline, awaits, and reads the settings and the index again."""
+    import asyncio
+
+    export = _oncotagger_export(tmp_path)
+    monkeypatch.setattr(settings, "assessment_mode_enabled", True)
+    monkeypatch.setattr(settings, "assessment_mode_source", "file")
+    monkeypatch.setattr(settings, "assessment_mode_file", str(export))
+    keys = ("assessment_mode_enabled", "assessment_mode_rationale_model",
+            "assessment_mode_allow_unknown_blinding_producers")
+    configured = tuple(getattr(settings, key) for key in keys)
+    arm_started, overlap_done, stop = asyncio.Event(), asyncio.Event(), False
+    overlapping, in_arm = [], []
+
+    async def service():
+        while True:
+            await arm_started.wait()
+            arm_started.clear()
+            if stop:
+                return
+            for _ in range(2):
+                index, _warning = await assessments.load_assessment_index_for_run_async()
+                overlapping.append((tuple(getattr(settings, key) for key in keys), len(index)))
+                await asyncio.sleep(0)
+            overlap_done.set()
+
+    real = run_benchmark._run_pipeline
+
+    async def pipeline(fusions, local_backend=None, mode="full"):
+        arm_started.set()
+        await overlap_done.wait()
+        overlap_done.clear()
+        # A task started by the arm, like the pipeline's per-gene tasks, has the arm's settings.
+        in_arm.append(await asyncio.create_task(_read(keys)))
+        return await real(fusions)
+
+    async def _read(names):
+        return tuple(getattr(settings, name) for name in names)
+
+    monkeypatch.setattr(run_benchmark, "_run_pipeline", pipeline)
+    other = asyncio.create_task(service())
+    report = await assessment_arms.run_assessment_arms(
+        holdout_path=_holdout(tmp_path, *ROUTED_GENES), assessment_file=export
+    )
+    stop = True
+    arm_started.set()
+    await other
+    # Fully blinded records only, as configured: the benchmark's opt-in never leaked.
+    assert configured == (True, configured[1], "")
+    assert overlapping == [(configured, 0)] * 6
+    assert in_arm == [
+        (False, configured[1], ""),
+        (True, settings.synthesis_fast_model, "oncotagger"),
+        (True, settings.synthesis_model, "oncotagger"),
+    ]
+    assert report["valid"] is True
+    assert report["arms"]["assessment-haiku"]["assessment"]["assessed_genes"] == 1
+
+
+def test_settings_override_is_scoped_and_rejects_unknown_names():
+    from src.config import settings_override
+
+    before = settings.assessment_mode_max_papers
+    with pytest.raises(RuntimeError):
+        with settings_override({"assessment_mode_max_papers": before + 1}):
+            with settings_override({"assessment_mode_enabled": True}):  # nests
+                assert (settings.assessment_mode_max_papers, settings.assessment_mode_enabled) == (before + 1, True)
+            raise RuntimeError
+    assert settings.assessment_mode_max_papers == before
+    with pytest.raises(AttributeError):
+        with settings_override({"no_such_setting": 1}):
+            pass
+
+
 async def test_explicitly_unblinded_records_stay_ignored(tmp_path, routed):
     export = _oncotagger_export(tmp_path, blinding_mode="unblinded")
     with pytest.raises(assessment_arms.ArmsPreflightError, match="no usable record"):

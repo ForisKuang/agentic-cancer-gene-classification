@@ -353,7 +353,8 @@ planned route, and `evidence_fetch_failed` lists evidence genes whose papers cou
 
 Results are labelled **exploratory**: OncoTagger's export does not record its blinding mode. The
 assessment arms set `ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS` to include `oncotagger` for
-their own run only, and say so in the report (`blinding`) and the printed output. The service default
+their own run only (a context-local override, so a pipeline run overlapping it in the same process
+does not see it), and say so in the report (`blinding`) and the printed output. The service default
 stays empty. The arms always read the given file, whatever `ASSESSMENT_MODE_SOURCE` is.
 
 It reports latency next to ACGC's metrics and records

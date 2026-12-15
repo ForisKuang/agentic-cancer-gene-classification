@@ -92,13 +92,12 @@ from __future__ import annotations
 import logging
 import re
 import statistics
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from src.config import settings
+from src.config import settings, settings_override
 
 logger = logging.getLogger(__name__)
 
@@ -439,16 +438,10 @@ def blinding_statement(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-@contextmanager
 def temporary_settings(values: Dict[str, Any]):
-    previous = {key: getattr(settings, key) for key in values}
-    try:
-        for key, value in values.items():
-            setattr(settings, key, value)
-        yield
-    finally:
-        for key, value in previous.items():
-            setattr(settings, key, value)
+    """``values`` for this run only. The shared settings object is never changed, so a pipeline
+    run overlapping an arm never sees the arm's settings, the blinding opt-in included."""
+    return settings_override(values)
 
 
 def _percentile(values: List[float], pct: float) -> Optional[float]:

@@ -1,4 +1,6 @@
-from typing import List, Literal, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Iterator, List, Literal, Mapping, Optional
 from urllib.parse import urlsplit
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
@@ -21,8 +23,20 @@ FUSION_GFO_STRICT_CACHE_VERSION = "gfo-strict-v5"
 ONCOTAGGER_CLASS_ORDER = ("Ia", "Ib", "IIa", "IIb", "IIIa", "IIIb", "IIIc", "IV")
 
 
+# Setting values that apply only in the current context; see settings_override.
+_SETTINGS_OVERRIDES: ContextVar[Optional[Mapping[str, Any]]] = ContextVar(
+    "settings_overrides", default=None
+)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    def __getattribute__(self, name: str) -> Any:
+        overrides = _SETTINGS_OVERRIDES.get()
+        if overrides is not None and name in overrides:
+            return overrides[name]
+        return super().__getattribute__(name)
 
     anthropic_sdk_provider: str = "anthropic"
     anthropic_api_key: str = ""
@@ -585,3 +599,21 @@ def dev_mode_startup_error(config: Settings) -> Optional[str]:
 
 
 settings = Settings()
+
+
+@contextmanager
+def settings_override(values: Mapping[str, Any]) -> Iterator[None]:
+    """Read ``settings`` with ``values`` inside this block, for the caller only.
+
+    Nothing shared is changed: the values live in a ContextVar, so code the block
+    awaits, and tasks and ``asyncio.to_thread`` calls it starts, see them, while
+    work running concurrently in other tasks does not. Used by the benchmarks
+    (benchmarks/assessment_arms.py), never by the service.
+    """
+    for name in values:
+        getattr(settings, name)  # AttributeError for a name that is not a setting
+    token = _SETTINGS_OVERRIDES.set({**(_SETTINGS_OVERRIDES.get() or {}), **values})
+    try:
+        yield
+    finally:
+        _SETTINGS_OVERRIDES.reset(token)
