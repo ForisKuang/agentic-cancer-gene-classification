@@ -12,7 +12,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Union
 
 import httpx
 
@@ -48,6 +48,10 @@ from src.pipeline.pmid_distillation import distill_and_save_pmid_evidence
 from src.pipeline.result_sanitizer import find_retracted_annotation_pmids
 from src.pipeline.selection import select_papers_for_synthesis
 from src.pipeline.synthesis import build_gene_annotation, synthesize_gene_annotation
+
+if TYPE_CHECKING:  # assessment mode is imported lazily, only when enabled
+    from src.models.gene_assessment import GeneAssessment
+    from src.pipeline.assessments import AssessmentIndex
 
 logger = logging.getLogger(__name__)
 AnnotationProgressCallback = Callable[[GeneAnnotation], Union[Awaitable[None], None]]
@@ -616,6 +620,61 @@ async def _annotate_gene(
         return annotation
 
 
+async def _annotate_gene_from_assessment(
+    gene: str,
+    fusions: List[str],
+    resolved_gene: ResolvedGene,
+    assessment: "GeneAssessment",
+    tumor_type: Optional[str] = None,
+    local_mode: bool = False,
+    local_backend: Optional[str] = None,
+    mode: AnnotationMode = "full",
+    oncokb_lookup: Optional[OncoKBGeneLookup] = None,
+) -> GeneAnnotation:
+    """Assessment mode for one gene: the external verdict plus an ACGC-written rationale."""
+    from src.pipeline import assessment_mode
+
+    total_start = perf_counter()
+    metric_tags = [
+        f"mode:{mode}",
+        f"local_backend:{local_backend or 'sdk'}",
+        f"tumor_type_present:{bool(tumor_type)}",
+        "assessment_mode:True",
+    ]
+    with trace(
+        "acgc.gene.annotate_from_assessment",
+        resource="annotate_gene_from_assessment",
+        tags={"acgc.gene": gene, "acgc.assessment_id": assessment.assessment_id},
+    ):
+        timings: Dict[str, float] = {}
+        prevalence = get_msk_genie_prevalence(gene)
+        in_oncokb = await _timed("oncokb", timings, check_oncokb_membership(gene, lookup=oncokb_lookup))
+        annotation = await assessment_mode.annotate_gene_from_assessment(
+            gene=gene,
+            fusions=fusions,
+            assessment=assessment,
+            in_oncokb=in_oncokb,
+            cancer_type_prevalence=prevalence,
+            gene_identity=_format_gene_identity(resolved_gene),
+            tumor_type=tumor_type,
+            local_mode=local_mode,
+            local_backend=local_backend,
+            mode=mode,
+        )
+        annotation.timings_ms = {**timings, **annotation.timings_ms, "total": _elapsed_ms(total_start)}
+        _record_annotation_duration(annotation, gene, fusions, metric_tags)
+        return annotation
+
+
+def _lookup_assessment(
+    index: Optional["AssessmentIndex"], resolved_gene: ResolvedGene
+) -> Optional["GeneAssessment"]:
+    """Assessment for this gene, or None. Used in both annotation modes."""
+    if index is None:
+        return None
+    return index.lookup(resolved_gene)
+
+
 def _normalize_fusion_inputs(
     fusions: Union[List[str], List[FusionInput]],
 ) -> tuple[List[str], List[tuple[str, str]]]:
@@ -707,6 +766,14 @@ async def run_pipeline(
     for reading in input_readings.values():
         warnings.extend(reading.warnings)
         warnings.extend(reading.errors)
+    # Assessment mode (default off): nothing is imported or read unless enabled.
+    assessment_index = None
+    if settings.assessment_mode_enabled:
+        from src.pipeline.assessments import load_assessment_index_for_run
+
+        assessment_index, assessment_warning = load_assessment_index_for_run()
+        if assessment_warning:
+            warnings.append(assessment_warning)
 
     # Annotate genes with bounded fan-out. PubMed, Redis, and LLM paths still
     # enforce their own lower-level limits/caches.
@@ -724,7 +791,22 @@ async def run_pipeline(
         associated_fusions = [value for value in gene_inputs if is_fusion_input(value)]
         tumor_type = gene_tumor_type.get(canonical)
         annotation = None
-        if not (strict_gene_lookup and resolved_gene.unresolvable):
+        assessment = _lookup_assessment(assessment_index, resolved_gene)
+        if assessment is not None:
+            if not (force_refresh or local_mode or run_store is None or not settings.gene_cache_enabled):
+                from src.pipeline import assessment_mode
+
+                annotation = await assessment_mode.reuse_cached_assessment_annotation(
+                    gene=canonical,
+                    fusions=associated_fusions,
+                    assessment=assessment,
+                    tumor_type=tumor_type,
+                    now=started_at,
+                    run_store=run_store,
+                    find_retracted=find_retracted_annotation_pmids,
+                    mode=mode,
+                )
+        elif not (strict_gene_lookup and resolved_gene.unresolvable):
             annotation = await _maybe_reuse_cached_annotation(
                 gene=canonical,
                 fusions=associated_fusions,
@@ -743,19 +825,32 @@ async def run_pipeline(
             wait_start = perf_counter()
             async with gene_semaphore:
                 queue_wait_ms = _elapsed_ms(wait_start)
-                annotation = await _annotate_gene(
-                    gene=canonical,
-                    fusions=associated_fusions,
-                    resolved_gene=resolved_gene,
-                    unresolvable=resolved_gene.unresolvable,
-                    tumor_type=tumor_type,
-                    local_mode=local_mode,
-                    local_backend=local_backend,
-                    mode=mode,
-                    oncokb_lookup=oncokb_lookup,
-                    skip_literature_for_oncokb=skip_literature_for_oncokb,
-                    run_store=run_store,
-                )
+                if assessment is not None:
+                    annotation = await _annotate_gene_from_assessment(
+                        gene=canonical,
+                        fusions=associated_fusions,
+                        resolved_gene=resolved_gene,
+                        assessment=assessment,
+                        tumor_type=tumor_type,
+                        local_mode=local_mode,
+                        local_backend=local_backend,
+                        mode=mode,
+                        oncokb_lookup=oncokb_lookup,
+                    )
+                else:
+                    annotation = await _annotate_gene(
+                        gene=canonical,
+                        fusions=associated_fusions,
+                        resolved_gene=resolved_gene,
+                        unresolvable=resolved_gene.unresolvable,
+                        tumor_type=tumor_type,
+                        local_mode=local_mode,
+                        local_backend=local_backend,
+                        mode=mode,
+                        oncokb_lookup=oncokb_lookup,
+                        skip_literature_for_oncokb=skip_literature_for_oncokb,
+                        run_store=run_store,
+                    )
             if force_refresh and annotation.cache_status == "refreshed":
                 annotation.cache_reason = "force_refresh"
             elif annotation.cache_status == "refreshed":
@@ -769,15 +864,23 @@ async def run_pipeline(
                 and annotation.cache_status != "bypassed"
             ):
                 annotation.cached_at = timestamp
-                annotation.last_pubmed_checked_at = timestamp
-                try:
-                    await run_store.save_gene_annotation(
-                        annotation,
-                        started_at,
-                        tumor_type=tumor_type,
+                if assessment is not None:
+                    from src.pipeline import assessment_mode
+
+                    # Separate table/key: never collides with normal-mode rows.
+                    await assessment_mode.save_assessment_annotation(
+                        run_store, annotation, assessment, tumor_type, started_at, mode=mode
                     )
-                except Exception:
-                    logger.exception("Failed to persist cached gene annotation for %s", canonical)
+                else:
+                    annotation.last_pubmed_checked_at = timestamp
+                    try:
+                        await run_store.save_gene_annotation(
+                            annotation,
+                            started_at,
+                            tumor_type=tumor_type,
+                        )
+                    except Exception:
+                        logger.exception("Failed to persist cached gene annotation for %s", canonical)
 
         gene_tags = metric_tags + [
             f"cache_status:{annotation.cache_status or 'unknown'}",

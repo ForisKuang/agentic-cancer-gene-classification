@@ -22,6 +22,11 @@ Usage:
 
   # Save full results to file
   python -m benchmarks.run_benchmark --output report.json
+
+  # Assessment mode side by side: (a) normal, (b) assessment + Haiku rationale,
+  # (c) assessment + Opus rationale (see benchmarks/assessment_arms.py)
+  python -m benchmarks.run_benchmark --assessment-file path/to/assessments.jsonl --no-judge \
+      --output assessment_arms.json
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ import argparse
 import asyncio
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
@@ -117,11 +123,14 @@ async def _run_pipeline_via_local_route(
 def _align_predictions(
     holdout: List[Dict],
     pipeline_result: Dict,
+    symbol_map: Optional[Dict[str, str]] = None,
 ) -> tuple[List[Dict], List[Dict]]:
     """
     Align pipeline output to holdout by gene symbol.
     Returns (aligned_predictions, aligned_ground_truth).
     Genes in the holdout but missing from pipeline output get an empty prediction.
+    symbol_map (holdout symbol -> symbol the pipeline resolved it to) lets a
+    renamed gene, annotated under its current symbol, match its holdout row.
     """
     pred_by_gene: Dict[str, Dict] = {
         a["gene"]: a for a in pipeline_result.get("annotations", [])
@@ -131,7 +140,8 @@ def _align_predictions(
     aligned_gold = []
     for gt in holdout:
         gene = gt["gene"]
-        pred = pred_by_gene.get(gene, {"gene": gene, "citations": []})
+        resolved = (symbol_map or {}).get(gene, gene)
+        pred = pred_by_gene.get(resolved) or pred_by_gene.get(gene) or {"gene": gene, "citations": []}
         aligned_pred.append(pred)
         aligned_gold.append(gt)
 
@@ -233,6 +243,34 @@ def print_per_gene_debug(per_gene_report: List[Dict]) -> None:
     print()
 
 
+def score_pipeline_result(
+    holdout: List[Dict],
+    pipeline_result: Dict,
+    *,
+    no_judge: bool,
+    symbol_map: Optional[Dict[str, str]] = None,
+) -> tuple[Dict, List[Dict], Optional[Dict]]:
+    """(categorical metrics, per-gene report, judge results or None) for one pipeline result."""
+    # --- Align ---
+    aligned_pred, aligned_gold = _align_predictions(holdout, pipeline_result, symbol_map)
+
+    # --- Categorical metrics ---
+    from benchmarks.metrics import compute_categorical_metrics
+    metrics = compute_categorical_metrics(aligned_pred, aligned_gold)
+    per_gene_report = build_per_gene_report(aligned_pred, aligned_gold)
+
+    # --- LLM judge ---
+    judge_results = None
+    if not no_judge:
+        from benchmarks.judge import run_judge
+        genes = [g["gene"] for g in aligned_gold]
+        pred_summaries = [p.get("gene_summary") for p in aligned_pred]
+        gold_summaries = [g.get("gene_summary") for g in aligned_gold]
+        logger.info("Running LLM-as-a-judge on %d gene summaries...", len(genes))
+        judge_results = run_judge(genes, pred_summaries, gold_summaries)
+    return metrics, per_gene_report, judge_results
+
+
 async def run_benchmark(
     *,
     holdout_path: Path = DEFAULT_HOLDOUT,
@@ -257,38 +295,29 @@ async def run_benchmark(
         with open(results_path) as f:
             pipeline_result = json.load(f)
     else:
+        from benchmarks.assessment_arms import temporary_settings
+
         fusions = _get_fusions_from_holdout(holdout)
         logger.info("Running pipeline on %d fusions from holdout via %s route...", len(fusions), route)
-        if route == "local":
-            pipeline_result = await _run_pipeline_via_local_route(
-                fusions,
-                local_backend=local_backend,
-                mode=mode,
-            )
-        else:
-            pipeline_result = await _run_pipeline(
-                fusions,
-                local_backend=local_backend,
-                mode=mode,
-            )
+        # The standalone benchmark is the independent baseline: a deployment's
+        # ASSESSMENT_MODE_ENABLED=true must not leak external verdicts into it.
+        with temporary_settings({"assessment_mode_enabled": False}):
+            if route == "local":
+                pipeline_result = await _run_pipeline_via_local_route(
+                    fusions,
+                    local_backend=local_backend,
+                    mode=mode,
+                )
+            else:
+                pipeline_result = await _run_pipeline(
+                    fusions,
+                    local_backend=local_backend,
+                    mode=mode,
+                )
 
-    # --- Align ---
-    aligned_pred, aligned_gold = _align_predictions(holdout, pipeline_result)
-
-    # --- Categorical metrics ---
-    from benchmarks.metrics import compute_categorical_metrics
-    metrics = compute_categorical_metrics(aligned_pred, aligned_gold)
-    per_gene_report = build_per_gene_report(aligned_pred, aligned_gold)
-
-    # --- LLM judge ---
-    judge_results = None
-    if not no_judge:
-        from benchmarks.judge import run_judge
-        genes = [g["gene"] for g in aligned_gold]
-        pred_summaries = [p.get("gene_summary") for p in aligned_pred]
-        gold_summaries = [g.get("gene_summary") for g in aligned_gold]
-        logger.info("Running LLM-as-a-judge on %d gene summaries...", len(genes))
-        judge_results = run_judge(genes, pred_summaries, gold_summaries)
+    metrics, per_gene_report, judge_results = score_pipeline_result(
+        holdout, pipeline_result, no_judge=no_judge
+    )
 
     return {
         "holdout_path": str(holdout_path),
@@ -300,6 +329,36 @@ async def run_benchmark(
         "judge": judge_results,
         "pipeline_result": pipeline_result,
     }
+
+
+def assessment_cli_errors(args: argparse.Namespace) -> List[str]:
+    """Option combinations the three-arm run cannot honor; checked before any pipeline call."""
+    if args.assessment_file is None:
+        return ["--assessment-arms needs --assessment-file"] if args.assessment_arms else []
+    errors = []
+    if args.results is not None:
+        errors.append("--results scores saved output and cannot run the assessment arms; drop one of them")
+    if args.results_csv is not None:
+        errors.append("--results-csv is not supported with --assessment-file (each arm's pipeline_result "
+                      "is in the --output report)")
+    if args.route != "direct":
+        errors.append("--route local is not supported with --assessment-file")
+    from benchmarks.assessment_arms import ARMS, validate_arms_request
+
+    arms = tuple(args.assessment_arms.split(",")) if args.assessment_arms else tuple(ARMS)
+    try:
+        load_holdout(args.holdout)
+    except (OSError, ValueError) as exc:
+        errors.append(f"cannot read holdout {args.holdout}: {exc}")
+    try:
+        # Holdout coverage needs gene resolution (network); run_assessment_arms
+        # checks it before any pipeline call.
+        validate_arms_request(
+            arms=arms, assessment_file=args.assessment_file, local_backend=args.local, mode=args.mode
+        )
+    except ValueError as exc:
+        errors.append(str(exc))
+    return errors
 
 
 def main() -> None:
@@ -366,7 +425,62 @@ def main() -> None:
             "benchmark judge API calls."
         ),
     )
+    parser.add_argument(
+        "--assessment-file",
+        type=Path,
+        default=None,
+        help=(
+            "Gene assessment file (docs/gene-assessment-format.md). Runs the holdout in three arms "
+            "side by side: normal, assessment mode + Haiku rationale, assessment mode + Opus rationale."
+        ),
+    )
+    parser.add_argument(
+        "--assessment-arms",
+        default=None,
+        help="Comma-separated subset of arms to run with --assessment-file "
+        "(normal,assessment-haiku,assessment-opus).",
+    )
     args = parser.parse_args()
+    errors = assessment_cli_errors(args)
+    if errors:
+        parser.error("; ".join(errors))
+
+    if args.assessment_file is not None:
+        from benchmarks.assessment_arms import (
+            ARMS,
+            ArmsPreflightError,
+            print_arms_report,
+            run_assessment_arms,
+        )
+
+        arms = tuple(args.assessment_arms.split(",")) if args.assessment_arms else tuple(ARMS)
+        try:
+            arms_report = asyncio.run(
+                run_assessment_arms(
+                    holdout_path=args.holdout,
+                    assessment_file=args.assessment_file,
+                    arms=arms,
+                    no_judge=args.no_judge,
+                    local_backend=args.local,
+                    max_genes=args.max_genes,
+                    mode=args.mode,
+                )
+            )
+        except ArmsPreflightError as exc:  # raised before any pipeline call
+            parser.error(str(exc))
+        if args.output:
+            with open(args.output, "w") as f:
+                json.dump(arms_report, f, indent=2)
+            logger.info("Assessment arms report written to %s", args.output)
+        if not arms_report["valid"]:
+            print(
+                "Assessment benchmark INVALID, no comparison shown:\n  "
+                + "\n  ".join(arms_report["invalid_reasons"]),
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print_arms_report(arms_report)
+        return
 
     full_report = asyncio.run(
         run_benchmark(

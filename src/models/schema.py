@@ -4,6 +4,7 @@ import re
 from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional, Set
 
+from pydantic.json_schema import SkipJsonSchema
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -534,6 +535,13 @@ class GeneAnnotation(BaseModel):
     curated_at: Optional[str] = None
     curation_version: Optional[int] = None
     curated_fields: List[str] = Field(default_factory=list)
+    # Assessment mode only (src/pipeline/assessment_mode.py): a dumped
+    # src.models.external_assessment.ExternalAssessment. Kept out of the JSON
+    # Schema / OpenAPI (SkipJsonSchema) and omitted from the serialized payload
+    # when None, so with assessment mode off the API contract and output are
+    # identical to the pre-assessment-mode code. Its shape is published in
+    # docs/schemas/external-assessment.schema.json.
+    external_assessment: SkipJsonSchema[Optional[Dict[str, Any]]] = None
     # In-process only (not in any schema, never serialized or persisted): the
     # tumor type the pipeline actually annotated this gene with, and whether
     # symbol resolution failed because the lookup service was unavailable.
@@ -542,6 +550,13 @@ class GeneAnnotation(BaseModel):
     # The pre-override pipeline annotation when a curator override was applied,
     # so runs are persisted pipeline-pure (see curation.result_payload_for_storage).
     _pipeline_annotation: Optional["GeneAnnotation"] = PrivateAttr(default=None)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_external_assessment(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("external_assessment", ...) is None:
+            del data["external_assessment"]
+        return data
 
     @property
     def analysis_tumor_type(self) -> Optional[str]:

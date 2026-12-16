@@ -1,0 +1,719 @@
+{
+  "$defs": {
+    "ActionabilityDecision": {
+      "additionalProperties": false,
+      "properties": {
+        "rule": {
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Rule",
+          "type": "string"
+        },
+        "supporting_ids": {
+          "items": {
+            "$ref": "#/$defs/EvidenceId"
+          },
+          "title": "Supporting Ids",
+          "type": "array"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Explicit rule-based actionability. Required key: null means the producer did not decide it, never 'false'.",
+          "title": "Value"
+        }
+      },
+      "required": [
+        "value",
+        "rule"
+      ],
+      "title": "ActionabilityDecision",
+      "type": "object"
+    },
+    "BucketDecision": {
+      "additionalProperties": false,
+      "properties": {
+        "rule": {
+          "description": "The rule that set the bucket, as text.",
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Rule",
+          "type": "string"
+        },
+        "rule_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Stable rule identifier.",
+          "title": "Rule Id"
+        },
+        "subtypes": {
+          "description": "Producer subtypes (informational).",
+          "items": {
+            "type": "string"
+          },
+          "title": "Subtypes",
+          "type": "array"
+        },
+        "supporting_ids": {
+          "items": {
+            "$ref": "#/$defs/EvidenceId"
+          },
+          "title": "Supporting Ids",
+          "type": "array"
+        },
+        "value": {
+          "description": "I: drug target with phase >=2 trial evidence or an FDA label/CDx. II: biomarker with >=1 clinical trial or >=5 large observational studies. III: functional/model evidence or >=2 relevant cancer abstracts. IV: none of the above.",
+          "enum": [
+            "I",
+            "II",
+            "III",
+            "IV"
+          ],
+          "title": "Value",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value",
+        "rule"
+      ],
+      "title": "BucketDecision",
+      "type": "object"
+    },
+    "ChangeTracking": {
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "previous_assessment_id": {
+            "type": "null"
+          }
+        }
+      },
+      "properties": {
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/FieldChange"
+          },
+          "title": "Changes",
+          "type": "array"
+        },
+        "new_pmids_since_previous": {
+          "items": {
+            "pattern": "^[1-9][0-9]{0,9}$",
+            "type": "string"
+          },
+          "title": "New Pmids Since Previous",
+          "type": "array"
+        },
+        "previous_assessment_id": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Previous Assessment Id"
+        }
+      },
+      "then": {
+        "properties": {
+          "changes": {
+            "maxItems": 0
+          },
+          "new_pmids_since_previous": {
+            "maxItems": 0
+          }
+        }
+      },
+      "title": "ChangeTracking",
+      "type": "object"
+    },
+    "EvidenceId": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "pmid"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "id": {
+                "pattern": "^[1-9][0-9]{0,9}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "nct"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "id": {
+                "pattern": "^NCT[0-9]{8}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "url"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "id": {
+                "pattern": "^https?://\\S+$"
+              }
+            }
+          }
+        }
+      ],
+      "description": "One typed identifier a decision rests on.",
+      "properties": {
+        "id": {
+          "maxLength": 2048,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "description": "pmid: PubMed ID (digits only). nct: ClinicalTrials.gov ID (NCT + 8 digits). fda: an FDA drug label or FDA table entry (producer-stable ID such as a set ID, application number, or 'pgx:<drug>'). cdx: an FDA companion-diagnostic listing. url: any other web source (absolute http(s) URL).",
+          "enum": [
+            "pmid",
+            "nct",
+            "fda",
+            "cdx",
+            "url"
+          ],
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "title": "EvidenceId",
+      "type": "object"
+    },
+    "FieldChange": {
+      "additionalProperties": false,
+      "properties": {
+        "current": {
+          "default": null,
+          "title": "Current"
+        },
+        "field": {
+          "description": "Dotted path, e.g. 'decisions.bucket.value'.",
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Field",
+          "type": "string"
+        },
+        "previous": {
+          "default": null,
+          "title": "Previous"
+        }
+      },
+      "required": [
+        "field"
+      ],
+      "title": "FieldChange",
+      "type": "object"
+    },
+    "FlaggedCall": {
+      "additionalProperties": false,
+      "description": "A producer call kept for transparency but excluded from consumption.",
+      "properties": {
+        "consumed": {
+          "const": false,
+          "default": false,
+          "description": "Always false: consumers must never use these values.",
+          "title": "Consumed",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "e.g. 'tag:oncogene', 'arbiter:final_tag'.",
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "reason": {
+          "const": "uses_background_knowledge",
+          "default": "uses_background_knowledge",
+          "title": "Reason",
+          "type": "string"
+        },
+        "value": {
+          "default": null,
+          "title": "Value"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "FlaggedCall",
+      "type": "object"
+    },
+    "GeneIdentity": {
+      "additionalProperties": false,
+      "properties": {
+        "aliases_searched": {
+          "description": "Aliases / previous symbols the producer actually used in retrieval queries.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Aliases Searched",
+          "type": "array"
+        },
+        "hgnc_id": {
+          "anyOf": [
+            {
+              "pattern": "^HGNC:[0-9]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "HGNC ID (HGNC:1097). Consumers match on this first; null only for non-HGNC loci.",
+          "title": "Hgnc Id"
+        },
+        "symbol": {
+          "description": "Approved symbol at assessment time.",
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Symbol",
+          "type": "string"
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "title": "GeneIdentity",
+      "type": "object"
+    },
+    "LevelDecision": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "sensitivity"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "1",
+                  "2",
+                  "3A",
+                  "3B",
+                  "4"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "resistance"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "R1",
+                  "R2"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "diagnostic"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "Dx1",
+                  "Dx2",
+                  "Dx3"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "prognostic"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "Px1",
+                  "Px2",
+                  "Px3"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "functional"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "F1",
+                  "F2",
+                  "F3"
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "description": "The highest level in one category for one cancer type.",
+      "properties": {
+        "cancer_type": {
+          "description": "Code in `cancer_type_vocabulary`.",
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Cancer Type",
+          "type": "string"
+        },
+        "category": {
+          "enum": [
+            "sensitivity",
+            "resistance",
+            "diagnostic",
+            "prognostic",
+            "functional"
+          ],
+          "title": "Category",
+          "type": "string"
+        },
+        "level": {
+          "title": "Level",
+          "type": "string"
+        },
+        "rule": {
+          "anyOf": [
+            {
+              "maxLength": 500,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rule"
+        },
+        "supporting_ids": {
+          "items": {
+            "$ref": "#/$defs/EvidenceId"
+          },
+          "minItems": 1,
+          "title": "Supporting Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "cancer_type",
+        "category",
+        "level",
+        "supporting_ids"
+      ],
+      "title": "LevelDecision",
+      "type": "object"
+    },
+    "Provenance": {
+      "additionalProperties": false,
+      "properties": {
+        "blinding_mode": {
+          "description": "Which curated cancer-gene resources were hidden from the producer's LLM and rules. Consumers may refuse anything but all_curated_blinded.",
+          "enum": [
+            "all_curated_blinded",
+            "oncokb_blinded",
+            "unblinded"
+          ],
+          "title": "Blinding Mode",
+          "type": "string"
+        },
+        "code_version": {
+          "description": "Producer code version: git commit SHA or release tag.",
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Code Version",
+          "type": "string"
+        },
+        "config_version": {
+          "description": "Hash or tag of the effective rule/threshold config.",
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Config Version",
+          "type": "string"
+        },
+        "literature_cutoff_date": {
+          "description": "Latest publication / search date the retrieval covered (YYYY-MM-DD).",
+          "format": "date",
+          "title": "Literature Cutoff Date",
+          "type": "string"
+        },
+        "model": {
+          "description": "LLM used for fact extraction.",
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "pmids_considered": {
+          "description": "Every PMID the producer read for this gene, supporting or not.",
+          "items": {
+            "pattern": "^[1-9][0-9]{0,9}$",
+            "type": "string"
+          },
+          "title": "Pmids Considered",
+          "type": "array"
+        },
+        "produced_at": {
+          "description": "When this record was produced (ISO 8601 with timezone).",
+          "format": "date-time",
+          "title": "Produced At",
+          "type": "string"
+        },
+        "producer": {
+          "description": "Tool that produced the record, e.g. 'oncotagger'.",
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Producer",
+          "type": "string"
+        },
+        "prompt_versions": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Prompt name -> version or content hash, for every prompt that ran.",
+          "minProperties": 1,
+          "title": "Prompt Versions",
+          "type": "object"
+        },
+        "run_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Run Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "producer",
+        "run_id",
+        "produced_at",
+        "code_version",
+        "model",
+        "prompt_versions",
+        "config_version",
+        "blinding_mode",
+        "literature_cutoff_date"
+      ],
+      "title": "Provenance",
+      "type": "object"
+    },
+    "RuleDecisions": {
+      "additionalProperties": false,
+      "description": "Decisions assigned by fixed rules from extracted facts. The only consumable verdicts.",
+      "else": {
+        "properties": {
+          "cancer_relevant": {
+            "const": true
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "bucket": {
+            "properties": {
+              "value": {
+                "const": "IV"
+              }
+            }
+          }
+        }
+      },
+      "properties": {
+        "actionable": {
+          "$ref": "#/$defs/ActionabilityDecision"
+        },
+        "bucket": {
+          "$ref": "#/$defs/BucketDecision"
+        },
+        "cancer_relevant": {
+          "description": "Must equal bucket != IV.",
+          "title": "Cancer Relevant",
+          "type": "boolean"
+        },
+        "cancer_type_vocabulary": {
+          "default": "oncotree_level1",
+          "description": "Vocabulary of LevelDecision.cancer_type.",
+          "maxLength": 64,
+          "title": "Cancer Type Vocabulary",
+          "type": "string"
+        },
+        "levels": {
+          "items": {
+            "$ref": "#/$defs/LevelDecision"
+          },
+          "title": "Levels",
+          "type": "array"
+        }
+      },
+      "required": [
+        "bucket",
+        "cancer_relevant",
+        "actionable"
+      ],
+      "then": {
+        "properties": {
+          "cancer_relevant": {
+            "const": false
+          }
+        }
+      },
+      "title": "RuleDecisions",
+      "type": "object"
+    }
+  },
+  "$id": "https://github.com/oncokb/agentic-cancer-gene-classification/docs/schemas/gene-assessment.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One rule-based assessment of one gene by one producer run.",
+  "properties": {
+    "assessment_id": {
+      "description": "Globally unique, immutable ID: a new run or any changed field means a new ID.",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "title": "Assessment Id",
+      "type": "string"
+    },
+    "change": {
+      "$ref": "#/$defs/ChangeTracking"
+    },
+    "decisions": {
+      "$ref": "#/$defs/RuleDecisions"
+    },
+    "flagged_calls": {
+      "items": {
+        "$ref": "#/$defs/FlaggedCall"
+      },
+      "title": "Flagged Calls",
+      "type": "array"
+    },
+    "gene": {
+      "$ref": "#/$defs/GeneIdentity"
+    },
+    "provenance": {
+      "$ref": "#/$defs/Provenance"
+    },
+    "schema_version": {
+      "const": "gene-assessment/1",
+      "default": "gene-assessment/1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "synthetic": {
+      "default": false,
+      "description": "True for test fixtures; consumers must never load these in production.",
+      "title": "Synthetic",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "assessment_id",
+    "gene",
+    "provenance",
+    "decisions"
+  ],
+  "title": "GeneAssessment",
+  "type": "object"
+}
