@@ -23,7 +23,8 @@ RUN pip install --no-cache-dir hatchling && \
     pip install --no-cache-dir -r requirements.txt
 
 # Amazon RDS CA bundle, for optional verified MySQL TLS. Not used unless a
-# deployment sets MYSQL_SSL_CA=/app/certs/rds-global-bundle.pem. Downloaded
+# deployment's DB_URL has ?sslMode=VERIFY_IDENTITY (this is the default bundle
+# then; src/mysql_tls.py DEFAULT_MYSQL_SSL_CA) or MYSQL_SSL_CA names it. Downloaded
 # with a 30s timeout and up to 3 attempts, then loaded as a CA bundle so a bad
 # or empty download fails the build.
 RUN mkdir -p /app/certs && \

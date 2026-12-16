@@ -1,0 +1,37 @@
+{
+  "civic_release": "01-Dec-2026-fixture",
+  "doid_version": "fixture-v1",
+  "index_schema_version": 1,
+  "sources": {
+    "accepted_clinical_evidence_summaries": {
+      "filename": "AcceptedClinicalEvidenceSummaries.tsv",
+      "url": "https://example.invalid/AcceptedClinicalEvidenceSummaries.tsv",
+      "sha256": "25820685b56b6ecf90ce8b275262105cb1cf84f54462f9f8506c5e3b5315260e"
+    },
+    "accepted_assertion_summaries": {
+      "filename": "AcceptedAssertionSummaries.tsv",
+      "url": "https://example.invalid/AcceptedAssertionSummaries.tsv",
+      "sha256": "04db9fdbcf87d40f9ade821bbfb309e596d242a37a63b17080f6a5b719baf739"
+    },
+    "molecular_profile_summaries": {
+      "filename": "MolecularProfileSummaries.tsv",
+      "url": "https://example.invalid/MolecularProfileSummaries.tsv",
+      "sha256": "39dccbe38e60db6b6477bc91f097718aa086b3a0bc4f6c45a19de82b5f12a83d"
+    },
+    "variant_summaries": {
+      "filename": "VariantSummaries.tsv",
+      "url": "https://example.invalid/VariantSummaries.tsv",
+      "sha256": "f3205e2df55d27d4993538c2b9f4e2cefeef65d8d138858a30c16ed91061c0a0"
+    },
+    "feature_summaries": {
+      "filename": "FeatureSummaries.tsv",
+      "url": "https://example.invalid/FeatureSummaries.tsv",
+      "sha256": "07da52c83696bb12999536afd1b6e5e69d878a73e4b5512c7fd243e6b61894cf"
+    },
+    "doid": {
+      "filename": "doid_fixture.json",
+      "url": "https://example.invalid/doid_fixture.json",
+      "sha256": "17aa27223b44950e57a406361525c49308b9e3a2e63c5aeba2f8214f53b97094"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+# Never commit downloaded CIViC TSVs, full DOID JSON, or compiled SQLite indexes.
+*.tsv
+*.sqlite
+*.sqlite-*
+doid_*.json
+manifest.build.json
+*.manifest.json
+raw/

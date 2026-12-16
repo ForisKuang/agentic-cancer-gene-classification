@@ -103,8 +103,8 @@ and within 30 seconds in any other (each process caches the active grants for
 up to 30 seconds). Only Google, dev and API-key requests whose access depends on
 a grant read them (never domain users or SAML/Keycloak sign-ins). One read runs
 at a time per server process, in the background, over its own short-lived MySQL
-connection (never one from the shared pool; with `MYSQL_SSL_CA` set it is
-TLS-only, like the pool's). Requests wait for it at most
+connection (never one from the shared pool; with MySQL TLS on, via `DB_URL`'s
+`sslMode` or `MYSQL_SSL_CA`, it is TLS-only, like the pool's). Requests wait for it at most
 `EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS` (default 2); the read itself is
 cancelled after `EXTERNAL_GRANTS_READ_TIMEOUT_SECONDS` (default 10, also its
 MySQL `MAX_EXECUTION_TIME`), and app shutdown cancels it. No new read starts
@@ -975,24 +975,73 @@ The warmer only runs Tier 1 PubMed retrieval, so it populates Redis-backed
 ### MySQL TLS (RDS)
 
 MySQL connections are plaintext by default, which is what local
-`docker compose` and CI's `mysql:8` expect. To require verified TLS, set
-`MYSQL_SSL_CA` to a PEM CA bundle. The image ships the Amazon RDS global bundle
-at `/app/certs/rds-global-bundle.pem` but does not enable it; each deployment
-opts in:
+`docker compose` and CI's `mysql:8` expect. The preferred way to require
+verified TLS is the connection string itself: add `sslMode=VERIFY_IDENTITY` to
+`DB_URL`, so the single JDBC URL a DBA hands out is all ACGC needs:
 
 ```bash
-MYSQL_SSL_CA=/app/certs/rds-global-bundle.pem
+DB_URL=jdbc:mysql://acgc.abc123.us-east-1.rds.amazonaws.com:3306/acgc?sslMode=VERIFY_IDENTITY
 ```
 
-With it set, every MySQL pool (the run store, and the expression-context module
-when enabled) connects with certificate and hostname verification
+TLS then uses the Amazon RDS global bundle the image ships at
+`/app/certs/rds-global-bundle.pem`. To trust a different bundle, also set
+`MYSQL_SSL_CA` to its path; `MYSQL_SSL_CA` on its own (no `sslMode`) still
+enables TLS exactly as before, and is the only way to enable TLS when using
+`MYSQL_HOST`/`MYSQL_PORT` instead of `DB_URL`.
+
+How `DB_URL`'s query string is read (names and values are case-insensitive):
+
+| In `DB_URL` | `MYSQL_SSL_CA` unset | `MYSQL_SSL_CA` set |
+| --- | --- | --- |
+| `sslMode=VERIFY_IDENTITY` | TLS, full verify, baked RDS bundle | TLS, full verify, `MYSQL_SSL_CA` bundle |
+| `sslMode=VERIFY_CA` or `sslMode=REQUIRED` | same as `VERIFY_IDENTITY` (deliberately upgraded) | same |
+| `useSSL=true`, `requireSSL=true` or `verifyServerCertificate=true` (legacy) | same as `VERIFY_IDENTITY` | same |
+| no TLS parameter | plaintext (unchanged) | TLS (unchanged) |
+| `sslMode=DISABLED`, `sslMode=PREFERRED`, `useSSL=false` | plaintext | TLS stays on (warning logged) |
+| any other `sslMode` value | startup fails | startup fails |
+| TLS parameters that disagree (e.g. `sslMode=VERIFY_IDENTITY&useSSL=false`, `sslMode=DISABLED&verifyServerCertificate=true`) | startup fails | startup fails |
+| `allowPublicKeyRetrieval` (`true` or `false`) | startup fails unless the URL also turns TLS on | accepted (no effect over TLS) |
+| `user`, `password`, or `user[:password]@` in the URL | startup fails (use `DB_USERNAME`/`DB_PASSWORD` or `MYSQL_USER`/`MYSQL_PASSWORD`) | same |
+| `;` in the query, a `#` fragment, several hosts, a bad port | startup fails | same |
+| a host that isn't a DNS name, IPv4 address or bracketed IPv6 address; a database path other than letters, digits, `_`, `$`, `-`; whitespace, control or non-ASCII characters; a percent-encoded or malformed parameter name | startup fails | same |
+
+- `REQUIRED` and `VERIFY_CA` are upgraded to full certificate and hostname
+  verification: ACGC has no encrypt-without-verify mode (and rejects
+  `verifyServerCertificate=false`).
+- `PREFERRED` does **not** encrypt; ACGC never uses opportunistic TLS.
+- A URL can't turn off TLS that `MYSQL_SSL_CA` turned on.
+- `allowPublicKeyRetrieval` affects authentication, so it is never ignored:
+  over TLS it is harmless (PyMySQL sends the password inside the verified TLS
+  channel and never fetches the server's RSA key); without TLS the key would
+  be fetched unauthenticated, so it is refused.
+- Any other query parameter fails startup with a fixed error (the unrecognised
+  name is not repeated, since it could be part of a secret), so nothing
+  security-relevant (`ssl*`, `trust*`, `clientCertificate*`, `tls*`, ...) is
+  silently dropped. Exception: these harmless Connector/J parameters are
+  ignored with a warning, if their value has the expected shape (a boolean
+  for `useUnicode`/`autoReconnect`, an integer for `connectTimeout`, a simple
+  token for `characterEncoding`/`serverTimezone`): `characterEncoding`,
+  `useUnicode`, `serverTimezone`, `connectTimeout`, `autoReconnect`.
+- `DB_URL` errors and logs never include the URL, a parameter value or
+  credentials, and name only parameters ACGC recognises (those listed above);
+  names must be ASCII letters/digits and are never percent-decoded. Names and
+  values match case-insensitively over ASCII only; decoded values with
+  non-ASCII or control characters fail startup.
+- A bracketed IPv6 host (`jdbc:mysql://[::1]:3306`) is unbracketed.
+- If TLS is requested but the CA bundle can't be loaded (e.g. the baked bundle
+  is missing outside the image), startup fails naming the path.
+
+With TLS on, every MySQL connection (the run store pool, the expression-context
+pool when enabled, the external-grants read connection, and
+`python -m src.scripts.migrate_users_to_mysql`) connects with certificate and
+hostname verification
 (`CERT_REQUIRED`, `check_hostname`), and startup fails if the bundle is missing
 or unreadable. A connection never falls back to plaintext: if the server's
 handshake does not offer TLS, the connection is refused before any
 authentication data is sent. This applies to every connection the pool opens,
 including reconnects. Startup also confirms the session cipher server-side.
 
-- Connect via the RDS instance endpoint hostname (`MYSQL_HOST` or `DB_URL`),
+- Connect via the RDS instance endpoint hostname (`DB_URL` or `MYSQL_HOST`),
   not a CNAME or RDS Proxy endpoint, because the hostname must match the
   server certificate.
 - On a new RDS instance, set the parameter `require_secure_transport=ON` so the
@@ -1000,8 +1049,11 @@ including reconnects. Startup also confirms the session cipher server-side.
 - Verify from a client session: `SHOW SESSION STATUS LIKE 'Ssl_cipher';` must
   return a non-empty cipher.
 - An existing instance must not still use the expired `rds-ca-2019` CA; rotate
-  it to a current CA (e.g. `rds-ca-rsa2048-g1`) before enabling
-  `MYSQL_SSL_CA` against it.
+  it to a current CA (e.g. `rds-ca-rsa2048-g1`) before enabling TLS against
+  it.
+- Rollout: set `DB_URL` with `?sslMode=VERIFY_IDENTITY` and restart; startup
+  logs `MySQL TLS verified (Ssl_cipher=...)` or fails. Rolling back is removing
+  the parameter (unless `MYSQL_SSL_CA` is also set).
 
 ### Curator overrides
 

@@ -9,13 +9,16 @@ requires-python = ">=3.12"
 dependencies = ["numpy>=1.26,<3", "scipy>=1.12,<2", "pandas>=2.2,<3"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<10", "ruff>=0.9,<1", "jsonschema>=4,<5"]
+# openTSNE is needed only to build the per-sample reference (sample_reference).
+reference = ["openTSNE>=1.0.4,<2"]
+dev = ["pytest>=8,<10", "ruff>=0.9,<1", "jsonschema>=4,<5", "openTSNE>=1.0.4,<2"]
 
 [tool.setuptools.packages.find]
-include = ["gene_expression_relevance*"]
+include = ["gene_expression_relevance*", "sample_reference*"]
 
 [tool.setuptools.package-data]
 gene_expression_relevance = ["*.json"]
+sample_reference = ["*.json", "*.txt"]
 
 [tool.ruff]
 line-length = 100

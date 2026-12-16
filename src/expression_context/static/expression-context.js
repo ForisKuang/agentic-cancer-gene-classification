@@ -158,6 +158,7 @@
       "ec-batch-result", "ec-batch-title", "ec-batch-summary", "ec-batch-counts", "ec-batch-cancel",
       "ec-batch-progress", "ec-batch-export-shown", "ec-batch-export-all",
       "ec-batch-export", "ec-batch-export-golden", "ec-batch-export-curator", "ec-batch-genes",
+      "ec-tab-samples", "ec-samples",
     ]) {
       el[id] = doc.getElementById(id);
     }
@@ -885,18 +886,21 @@
     if (el["ec-view-all"]) el["ec-view-all"].addEventListener("click", () => setView(true));
 
     function setMode(mode) {
-      state.mode = mode === "batch" ? "batch" : "single";
+      state.mode = mode === "batch" || mode === "samples" ? mode : "single";
       const isBatch = state.mode === "batch";
-      if (el["ec-tab-single"]) {
-        el["ec-tab-single"].setAttribute("aria-pressed", !isBatch ? "true" : "false");
-        el["ec-tab-single"].classList.toggle("active", !isBatch);
+      const isSamples = state.mode === "samples";
+      for (const [id, pressed] of [
+        ["ec-tab-single", state.mode === "single"],
+        ["ec-tab-batch", isBatch],
+        ["ec-tab-samples", isSamples],
+      ]) {
+        if (!el[id]) continue;
+        el[id].setAttribute("aria-pressed", pressed ? "true" : "false");
+        el[id].classList.toggle("active", pressed);
       }
-      if (el["ec-tab-batch"]) {
-        el["ec-tab-batch"].setAttribute("aria-pressed", isBatch ? "true" : "false");
-        el["ec-tab-batch"].classList.toggle("active", isBatch);
-      }
-      show(el["ec-single-mode"], !isBatch);
+      show(el["ec-single-mode"], state.mode === "single");
       show(el["ec-batch-mode"], isBatch);
+      show(el["ec-samples"], isSamples);
       if (isBatch) {
         show(el["ec-result"], false);
         if (state.batch) {
@@ -908,7 +912,8 @@
         currentBatchId = null;
         cancelActiveBatchLoop();
         show(el["ec-batch-result"], false);
-        if (state.view) show(el["ec-result"], true);
+        if (isSamples) show(el["ec-result"], false);
+        else if (state.view) show(el["ec-result"], true);
       }
     }
 
@@ -1406,9 +1411,245 @@
     };
   }
 
+
+  // ------------------------------------------------------------------ Samples
+  // Curator upload of one sample's RNA-seq expression (sample_runs/). The tab
+  // stays hidden unless GET /samples answers 200 (feature on, curator/admin).
+  const SAMPLES_API = `${API}/samples`;
+  const SAMPLE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  const RUN_ID = /^[0-9a-f]{32}$/;
+  const SAMPLE_STATUS_TONES = { uploaded: "context", analyzing: "medium", done: "high", failed: "quality-critical" };
+
+  function sampleDownloadURL(runId) {
+    return RUN_ID.test(String(runId || "")) ? `${SAMPLES_API}/${runId}/normalized.tsv.gz` : null;
+  }
+
+  function sampleUploadError(status, body) {
+    const detail = body && body.detail;
+    if (status === 401) return "Your session has expired. Reload the page to sign in again.";
+    if (status === 403) return "Uploading samples needs the curator or admin role.";
+    if (status === 413) return typeof detail === "string" ? detail : "The file is too large.";
+    if (status === 422) {
+      if (typeof detail === "string") return detail;
+      if (detail && typeof detail.message === "string") return detail.message;
+      return "The upload was rejected.";
+    }
+    if (status === 503) return "Sample uploads aren't ready yet. Try again in a minute.";
+    return "The upload failed. Check your connection and try again.";
+  }
+
+  function createSamplesPanel({ document: doc, window: win, fetch: fetchFn, onSelect }) {
+    const el = {};
+    for (const id of [
+      "ec-tab-samples", "ec-samples", "ec-samples-form", "ec-samples-file", "ec-samples-sample-id",
+      "ec-samples-cancer", "ec-samples-cancer-list", "ec-samples-assay", "ec-samples-notes",
+      "ec-samples-gene-column", "ec-samples-value-column",
+      "ec-samples-submit", "ec-samples-status", "ec-samples-error", "ec-samples-report",
+      "ec-samples-empty", "ec-samples-tbody",
+    ]) {
+      el[id] = doc.getElementById(id);
+    }
+    const state = { available: false, runs: [], uploading: false, lastReport: null };
+
+    function show(node, visible) { if (node) node.classList.toggle("hidden", !visible); }
+    function node(tag, text, className) {
+      const element = doc.createElement(tag);
+      if (text !== undefined && text !== null) element.textContent = String(text);
+      if (className) element.setAttribute("class", className);
+      return element;
+    }
+    function setError(message) {
+      if (!el["ec-samples-error"]) return;
+      el["ec-samples-error"].textContent = message || "";
+      show(el["ec-samples-error"], Boolean(message));
+    }
+    function setStatus(message) {
+      if (el["ec-samples-status"]) el["ec-samples-status"].textContent = message || "";
+    }
+
+    async function request(url, options) {
+      let response;
+      try {
+        response = await fetchFn(url, { credentials: "same-origin", headers: { Accept: "application/json" }, ...options });
+      } catch (_) {
+        return { status: 0, body: null };
+      }
+      let body = null;
+      if (response.status !== 204) {
+        try { body = await response.json(); } catch (_) { body = null; }
+      }
+      return { status: response.status, body };
+    }
+
+    function renderReport(report, heading) {
+      const box = el["ec-samples-report"];
+      if (!box) return;
+      box.replaceChildren();
+      state.lastReport = report || null;
+      if (!report) { show(box, false); return; }
+      box.appendChild(node("strong", heading));
+      const facts = [];
+      if (report.n_genes) facts.push(`${formatNumber(report.n_genes, 0)} genes`);
+      if (report.gene_id_type) facts.push(`gene ids: ${report.gene_id_type}${report.gene_column ? ` (column ${report.gene_column})` : ""}`);
+      if (report.value_column) facts.push(`values: ${report.value_column}`);
+      if (report.columns_from === "override") facts.push("columns as chosen on upload");
+      if (report.accepted) facts.push(`${formatNumber(report.n_unmapped || 0, 0)} unmapped`);
+      if (typeof report.tpm_sum === "number") facts.push(`sum ${formatNumber(report.tpm_sum, 0)}`);
+      if (facts.length) box.appendChild(node("p", facts.join(" · ")));
+      const items = [];
+      for (const message of report.errors || []) items.push(["Error", message]);
+      for (const warning of report.warnings || []) items.push(["Warning", warning && warning.message]);
+      if (items.length) {
+        const list = node("ul");
+        for (const [kind, message] of items) list.appendChild(node("li", `${kind}: ${message}`));
+        box.appendChild(list);
+      }
+      show(box, true);
+    }
+
+    function renderRuns() {
+      const tbody = el["ec-samples-tbody"];
+      if (!tbody) return;
+      tbody.replaceChildren();
+      show(el["ec-samples-empty"], state.runs.length === 0);
+      for (const run of state.runs) {
+        const row = node("tr");
+        row.appendChild(node("td", run.sample_id));
+        row.appendChild(node("td", run.cancer_type_name ? `${run.cancer_type_resolved} — ${run.cancer_type_name}` : run.cancer_type_resolved));
+        row.appendChild(node("td", formatNumber(run.n_genes, 0)));
+        row.appendChild(node("td", formatNumber(run.n_unmapped, 0)));
+        row.appendChild(node("td", formatNumber(run.n_warnings, 0)));
+        const statusCell = node("td");
+        statusCell.appendChild(node("span", run.status, `review-badge ${SAMPLE_STATUS_TONES[run.status] || "low"}`));
+        row.appendChild(statusCell);
+        row.appendChild(node("td", String(run.created_at || "").replace("T", " ").slice(0, 16)));
+        const actions = node("td", null, "ec-samples-actions");
+        const href = sampleDownloadURL(run.run_id);
+        if (href) {
+          const link = node("a", "Download", "ec-button");
+          link.setAttribute("href", href);
+          actions.appendChild(link);
+          const remove = node("button", "Delete", "ec-button");
+          remove.setAttribute("type", "button");
+          remove.addEventListener("click", () => deleteRun(run));
+          actions.appendChild(remove);
+        }
+        row.appendChild(actions);
+        tbody.appendChild(row);
+      }
+    }
+
+    async function loadRuns() {
+      const { status, body } = await request(`${SAMPLES_API}?limit=50`);
+      if (status !== 200 || !body || !Array.isArray(body.runs)) return status;
+      state.available = true;
+      state.runs = body.runs;
+      renderRuns();
+      return status;
+    }
+
+    async function loadCancerTypes() {
+      const list = el["ec-samples-cancer-list"];
+      if (!list) return;
+      const { status, body } = await request(`${SAMPLES_API}/cancer-types`);
+      if (status !== 200 || !Array.isArray(body)) return;
+      list.replaceChildren();
+      for (const option of body) {
+        const item = node("option");
+        item.setAttribute("value", option.code);
+        item.setAttribute("label", option.name);
+        list.appendChild(item);
+      }
+    }
+
+    async function upload() {
+      if (state.uploading) return;
+      setError("");
+      const fileInput = el["ec-samples-file"];
+      const file = fileInput && fileInput.files && fileInput.files[0];
+      const sampleId = String((el["ec-samples-sample-id"] && el["ec-samples-sample-id"].value) || "").trim();
+      const cancer = String((el["ec-samples-cancer"] && el["ec-samples-cancer"].value) || "").trim();
+      if (!file) { setError("Choose an expression file to upload."); return; }
+      if (!SAMPLE_ID.test(sampleId)) { setError("Enter a sample id (letters, digits, '.', '_' or '-')."); return; }
+      if (!cancer) { setError("Enter the sample's cancer type."); return; }
+      const FormDataCtor = win.FormData || root.FormData;
+      const form = new FormDataCtor();
+      form.append("file", file, file.name);
+      form.append("sample_id", sampleId);
+      form.append("cancer_type", cancer);
+      const assay = String((el["ec-samples-assay"] && el["ec-samples-assay"].value) || "").trim();
+      const notes = String((el["ec-samples-notes"] && el["ec-samples-notes"].value) || "").trim();
+      if (assay) form.append("assay", assay);
+      if (notes) form.append("notes", notes);
+      // Optional column overrides for files whose columns can't be detected.
+      for (const [id, name] of [["ec-samples-gene-column", "gene_column"], ["ec-samples-value-column", "value_column"]]) {
+        const value = String((el[id] && el[id].value) || "").trim();
+        if (value) form.append(name, value);
+      }
+      state.uploading = true;
+      if (el["ec-samples-submit"]) el["ec-samples-submit"].disabled = true;
+      setStatus("Uploading and validating…");
+      try {
+        const { status, body } = await request(SAMPLES_API, { method: "POST", body: form });
+        if (status === 201 && body) {
+          setStatus(`Uploaded ${body.sample_id} (${body.cancer_type_resolved}).`);
+          renderReport(body.report, `Accepted: ${body.sample_id}`);
+          await loadRuns();
+          return;
+        }
+        setStatus("");
+        setError(sampleUploadError(status, body));
+        const report = body && body.detail && typeof body.detail === "object" ? body.detail.report : null;
+        renderReport(report, "Rejected");
+      } finally {
+        state.uploading = false;
+        if (el["ec-samples-submit"]) el["ec-samples-submit"].disabled = false;
+      }
+    }
+
+    async function deleteRun(run) {
+      if (!RUN_ID.test(String(run.run_id || ""))) return;
+      if (typeof win.confirm === "function" && !win.confirm(`Delete sample ${run.sample_id} and its files?`)) return;
+      setError("");
+      const { status } = await request(`${SAMPLES_API}/${run.run_id}`, { method: "DELETE" });
+      if (status !== 204) {
+        setError(
+          status === 404 ? "That sample no longer exists." :
+          status === 503 ? "The sample's files couldn't be removed yet; it is marked for deletion and will be retried." :
+          "Couldn't delete the sample. Try again later.",
+        );
+      }
+      await loadRuns();
+    }
+
+    if (el["ec-samples-form"]) {
+      el["ec-samples-form"].addEventListener("submit", (event) => {
+        if (event && typeof event.preventDefault === "function") event.preventDefault();
+        return upload();
+      });
+    }
+    if (el["ec-tab-samples"]) {
+      el["ec-tab-samples"].addEventListener("click", () => { if (onSelect) onSelect(); });
+    }
+
+    async function init() {
+      const status = await loadRuns();
+      if (status !== 200) return;  // feature off (404) or not a curator (403)
+      show(el["ec-tab-samples"], true);
+      await loadCancerTypes();
+      const params = new URLSearchParams((win.location && win.location.search) || "");
+      if (params.get("tab") === "samples" && onSelect) onSelect();
+    }
+
+    return { init, upload, loadRuns, deleteRun, state };
+  }
+
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       createExpressionContextPage,
+      createSamplesPanel,
+      sampleDownloadURL,
+      sampleUploadError,
       formatNumber,
       formatQ,
       pmidUrl,
@@ -1423,6 +1664,10 @@
       parseUploadedFileColumn,
     };
   } else {
-    createExpressionContextPage({ document: root.document, window: root, fetch: root.fetch.bind(root) }).init();
+    const page = createExpressionContextPage({ document: root.document, window: root, fetch: root.fetch.bind(root) });
+    page.init();
+    createSamplesPanel({
+      document: root.document, window: root, fetch: root.fetch.bind(root), onSelect: () => page.setMode("samples"),
+    }).init();
   }
 })(typeof window !== "undefined" ? window : globalThis);
