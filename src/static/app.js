@@ -1840,14 +1840,18 @@ async function pollFusionEvidenceJob(
   }
 }
 
-// Enrichment adds to genes already shown; it never adds a gene.
-function mergeAnnotations(existing, enriched) {
+// Enrichment adds to genes already shown; it never adds a gene. `polled` is the
+// curated version on screen when the response was asked for (shownCuratedVersion).
+function mergeAnnotations(existing, enriched, polled = null) {
   const byGene = new Map((existing || []).map((annotation) => [annotation.gene, annotation]));
   (enriched || []).forEach((annotation) => {
     const previous = byGene.get(annotation.gene);
     if (!previous) return;
     if (previous.external_assessment) {
-      byGene.set(annotation.gene, fillReusedVerdict(previous, annotation));
+      const subject = geneCurationSubject(annotation);
+      byGene.set(annotation.gene, curationRevertConfirmed(subject, previous, annotation, polled)
+        ? restoredPipelineRecord(subject, previous, annotation)
+        : fillReusedVerdict(previous, annotation));
       return;
     }
     const merged = keepExternalEvidence(previous, { ...previous, ...annotation }, annotation);
@@ -1858,7 +1862,8 @@ function mergeAnnotations(existing, enriched) {
 }
 
 // A reused OncoTagger verdict only gains the lazy fields still missing here;
-// nothing shown is replaced. The exception is a paper the server found retracted.
+// nothing shown is replaced. The exception is a paper the server found retracted
+// (a confirmed curator revert is handled before this, in mergeAnnotations).
 function fillReusedVerdict(previous, incoming) {
   const known = new Set(retractedPmids(previous.external_assessment));
   const retracted = retractedPmids(incoming.external_assessment).filter((pmid) => !known.has(pmid));
@@ -1876,8 +1881,14 @@ function retractedPmids(record) {
   return (record?.dropped_pmids || []).filter((item) => item.reason === "retracted").map((item) => item.pmid);
 }
 
+// Mirrors strip_retracted_pmids_from_annotation in src/pipeline/result_sanitizer.py:
+// every field that can list a paper.
 function withoutRetractedPapers(annotation, incoming, retracted) {
-  const next = { ...annotation, external_assessment: incoming.external_assessment };
+  const next = {
+    ...annotation,
+    external_assessment: incoming.external_assessment,
+    clinical_actionability: actionabilityWithoutPapers(annotation.clinical_actionability, retracted),
+  };
   ["citations", "retrieved_pmids"].forEach((field) => {
     next[field] = (annotation[field] || []).filter((pmid) => !retracted.has(pmid));
   });
@@ -1886,12 +1897,41 @@ function withoutRetractedPapers(annotation, incoming, retracted) {
   });
   const codes = new Set((annotation.quality_flags || []).map((flag) => flag.code));
   next.quality_flags = [
-    ...(annotation.quality_flags || []),
+    ...(annotation.quality_flags || []).map((flag) => newerEvidenceFlagWithoutPapers(flag, retracted)).filter(Boolean),
     ...(incoming.quality_flags || []).filter((flag) =>
-      ["retracted_citations_removed", "no_verified_citations"].includes(flag.code) && !codes.has(flag.code)),
+      RETRACTION_FLAG_CODES.includes(flag.code) && !codes.has(flag.code)),
   ];
   if (!next.citations.length && incoming.insufficient_evidence) next.insufficient_evidence = true;
   return next;
+}
+
+// The flags that say why papers are gone.
+const RETRACTION_FLAG_CODES = [
+  "retracted_citations_removed", "no_verified_citations", "curated_retracted_pmids_removed",
+];
+
+function actionabilityWithoutPapers(actionability, retracted) {
+  if (!actionability) return actionability;
+  const pmids = (actionability.pmids || []).filter((pmid) => !retracted.has(pmid));
+  // A curator-verified precedent is not shown once none of its papers is left.
+  if (actionability.curated && !pmids.length) return null;
+  return {
+    ...actionability,
+    pmids,
+    // A score component rests on all its papers, so it goes with any of them.
+    score_components: (actionability.score_components || []).filter(
+      (component) => !(component.pmids || []).some((pmid) => retracted.has(pmid))),
+    evidence: (actionability.evidence || []).filter((item) => !retracted.has(item.pmid)),
+  };
+}
+
+// This flag links the PMIDs in its text. Null when none is left.
+function newerEvidenceFlagWithoutPapers(flag, retracted) {
+  if (flag.code !== "newer_pipeline_evidence") return flag;
+  const pmids = curationNewerPmids(flag);
+  const kept = pmids.filter((pmid) => !retracted.has(pmid));
+  if (kept.length === pmids.length) return flag;
+  return kept.length ? { ...flag, detail: flag.detail.replace(pmids.join(", "), kept.join(", ")) } : null;
 }
 
 // An evidence-only gene's record and flag survive a response without them.
@@ -1969,6 +2009,8 @@ async function submitAnnotationEnrichment(annotation, label, stale = () => false
 async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false) {
   while (true) {
     if (stale()) return null;
+    const subject = geneCurationSubject({ gene });
+    const polled = shownCuratedVersion(subject, findCurationRecord(subject));
     const response = await fetch(statusUrl);
     if (stale()) return null;
     if (!response.ok) {
@@ -1984,7 +2026,7 @@ async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false)
     if (annotations.length) {
       state.currentResult = {
         ...state.currentResult,
-        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations),
+        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations, polled),
       };
     }
 
@@ -3685,7 +3727,8 @@ function renderExternalPapers(annotation) {
 }
 
 // The stored text of an unchecked verdict quotes the assessor's internal rule.
-function rationaleForDisplay(annotation, text = annotation?.cancer_association_rationale) {
+// `text` may come from elsewhere, e.g. an override that has no rationale.
+function rationaleForDisplay(annotation, text) {
   const rule = annotation?.external_assessment?.bucket_rule;
   return rule && typeof text === "string" ? text.replaceAll(` (${rule})`, "") : text;
 }
@@ -5008,7 +5051,9 @@ function populateFieldDisplay(display, annotation, field, type) {
       return;
     }
   }
-  const value = field === "cancer_association_rationale" ? rationaleForDisplay(annotation) : annotation[field];
+  const value = field === "cancer_association_rationale"
+    ? rationaleForDisplay(annotation, annotation[field])
+    : annotation[field];
   display.textContent = formatFieldValue(value, type);
 }
 

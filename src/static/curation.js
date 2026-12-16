@@ -257,6 +257,46 @@ function reconcileCuratedRecord(subject, existing, incoming) {
   return merged;
 }
 
+// The curated version of `record` on screen, with any save or revert made here;
+// null when it isn't curated.
+function shownCuratedVersion(subject, record) {
+  if (!record?.curated) return null;
+  const id = curationSubjectId(subject);
+  return { id, version: record.curation_version || 0, local: curationState.localVersions.get(id) };
+}
+
+// Whether `incoming`, an uncurated enrichment response for the curated `shown`
+// record, proves that the override was reverted. The server looks overrides up
+// when it answers, so it does if the version on screen was already there when the
+// poll was sent (`polled`) and is still the same. Anything else (a save made here
+// since, a failed override lookup, an unknown tumor context) may only be stale.
+// When the saved original is unavailable the server returns the content as curated.
+function curationRevertConfirmed(subject, shown, incoming, polled) {
+  const current = shownCuratedVersion(subject, shown);
+  if (!current || incoming.curated) return false;
+  if ((incoming.quality_flags || []).some((flag) => flag.code === "curation_unavailable")) return false;
+  if (!(subject.key in (state.currentResult?.annotation_tumor_types || {}))) return false;
+  // Reverted here: this is the pipeline version the card is waiting for.
+  if (current.local?.revertedFrom && current.local.revertedFrom >= current.version) return true;
+  return Boolean(polled) && polled.id === current.id && polled.version === current.version &&
+    polled.local === current.local;
+}
+
+// The pipeline version after a confirmed revert, remembered like a revert made
+// here so that an older response can't bring the curated content back.
+function restoredPipelineRecord(subject, shown, incoming) {
+  const { id, version, local } = shownCuratedVersion(subject, shown);
+  curationState.localVersions.set(id, {
+    version: 0, revertedFrom: Math.max(version, local?.version || 0, local?.revertedFrom || 0),
+  });
+  curationState.pendingRefresh.delete(id);
+  const restored = { ...shown, ...incoming };
+  CURATION_GENE_KEYS.forEach((key) => {
+    if (!(key in incoming)) delete restored[key];
+  });
+  return restored;
+}
+
 // Guards a whole incoming annotation result (e.g. an annotation job poll)
 // against undoing local saves/reverts; tumor context comes from `next`.
 function reconcileAnnotationResult(previous, next) {
@@ -924,7 +964,7 @@ function curationEditedSections(session) {
   const payload = {};
   if (include.evidence) {
     payload.cancer_association_rationale =
-      (draft.rationale === draft.rationaleShown ? draft.rationaleStored : draft.rationale).trim();
+      draft.rationale === draft.rationaleShown ? draft.rationaleStored : draft.rationale.trim();
     payload.citations = pmids;
     payload.evidence_cards = cards;
     payload.supporting_quotes = draft.quotes

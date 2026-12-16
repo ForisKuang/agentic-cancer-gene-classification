@@ -245,6 +245,57 @@ function test_enrichment_merge_removes_a_paper_the_server_found_retracted() {
   assert.ok(merged.cancer_associated && merged.insufficient_evidence);
 }
 
+const actionability = (pmids, extra = {}) => ({
+  confidence_score: 0.9, confidence_level: "high", summary: "Synthetic precedent.", confidence_explanation: "Synthetic.",
+  pmids, score_components: pmids.map((pmid) => ({ code: pmid, label: `Synthetic ${pmid}`, delta: 0.1, pmids: [pmid] })),
+  evidence: pmids.map((pmid) => ({ pmid, title: `Synthetic ${pmid}`, abstract: "Synthetic abstract." })), ...extra,
+});
+
+function test_a_retracted_paper_leaves_every_field_that_lists_it() {
+  const app = loadCurationApp({ auth: { can_curate: false } });
+  const gone = "90000001";
+  const left = "90000002";
+  const both = () => [{ pmid: gone, quote: "Q." }, { pmid: left, quote: "Q." }];
+  const shared = { code: "both", label: "Synthetic both", delta: 0.1, pmids: [gone, left] };
+  const precedent = actionability([gone, left]);
+  precedent.score_components.push(shared);
+  const before = {
+    ...STATES.reuse, citations: [gone, left], evidence_cards: both(), supporting_quotes: both(),
+    retrieval_ranking: both(), clinical_actionability: precedent,
+    quality_flags: [{ code: "newer_pipeline_evidence", label: "Newer", detail: `Not seen: ${gone}, ${left}. Review.` }],
+  };
+  const dropped = [{ pmid: gone, reason: "retracted" }];
+  const response = (extra = {}) => ({
+    ...before, quality_flags: [],
+    external_assessment: {
+      ...before.external_assessment, papers: [before.external_assessment.papers[1]], fetched_pmids: [left],
+      dropped_pmids: dropped,
+    },
+    ...extra,
+  });
+  const [merged] = app.mergeAnnotations([before], [response()]);
+  const { external_assessment: { supplied_pmids: _audit, dropped_pmids, ...record }, ...fields } = merged;
+  assert.deepStrictEqual(dropped_pmids, dropped);
+  assert.ok(!JSON.stringify([record, fields]).includes(gone), "still listed somewhere");
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(merged.clinical_actionability)), actionability([left]));
+  assert.ok(merged.quality_flags[0].detail.includes(`Not seen: ${left}. Review.`));
+  app.state.currentResult = { run_id: "r", annotations: [merged], fusion_evidence: [], genes_annotated: 1 };
+  app.renderAnnotationResult(app.state.currentResult);
+  const links = app.root("results-window").querySelectorAll("a").map((a) => a.href || "");
+  assert.ok(links.some((href) => href.includes(left)) && !links.some((href) => href.includes(gone)));
+
+  // A curator's precedent without a paper left goes away, as on the server, and the card says why.
+  const why = { code: "curated_retracted_pmids_removed", label: "Retracted curated papers removed" };
+  const curated = {
+    ...before, curated: true, curation_version: 1, curated_fields: ["therapeutic_precedent"],
+    clinical_actionability: actionability([gone], { curated: true }),
+    quality_flags: [{ code: "newer_pipeline_evidence", label: "Newer", detail: `Not seen: ${gone}. Review.` }],
+  };
+  const [empty] = app.mergeAnnotations([curated], [response({ curated: true, curation_version: 1, quality_flags: [why] })]);
+  assert.strictEqual(empty.clinical_actionability, null);
+  assert.deepStrictEqual(Array.from(empty.quality_flags, (f) => f.code), [why.code]);
+}
+
 // Enrichment whose final poll waits for finish(); each request gets its own job.
 function enrichmentApp() {
   const jobs = [];
@@ -262,7 +313,10 @@ function enrichmentApp() {
     },
   });
   app.show = (run_id, annotation) => {
-    app.state.currentResult = { run_id, annotations: [annotation], fusion_evidence: [], genes_annotated: 1 };
+    app.state.currentResult = {
+      run_id, annotations: [annotation], annotation_tumor_types: { [annotation.gene]: null },
+      fusion_evidence: [], genes_annotated: 1,
+    };
     app.renderAnnotationResult(app.state.currentResult);
   };
   app.jobs = jobs;
@@ -270,6 +324,106 @@ function enrichmentApp() {
 }
 
 const complete = (annotation) => ({ status: "complete", annotations: [annotation] });
+
+// A reused verdict as saved, and with a curator's version of it on top.
+const ORIGINAL = reused("SYNCUR", {}, {
+  curated: false, curated_by: null, curated_at: null, curation_version: null, clinical_actionability: null,
+});
+const curatedVersion = (version, extra = {}) => ({
+  ...ORIGINAL, cancer_associated: false, cancer_association_rationale: `Curator's v${version}.`, citations: ["90000077"],
+  quality_flags: [...ORIGINAL.quality_flags, { code: "curator_set_cancer_association", label: "Curator-set" }],
+  curated: true, curated_by: "c@example.org", curated_at: "2026-01-02T00:00:00Z", curation_version: version,
+  curated_fields: ["cancer_associated", "cancer_association_rationale", "citations"], ...extra,
+});
+
+// Shows `shown`, opens a section, runs `meanwhile`, then answers with `response`.
+async function enrichWhile(shown, response, meanwhile = () => {}) {
+  const app = enrichmentApp();
+  app.show("run-a", shown);
+  const request = app.enrichAnnotationOnDemand(shown);
+  await waitFor(() => app.requests.some(({ url }) => url === "/enrich/0"), "poll sent");
+  meanwhile(app);
+  app.jobs[0].finish(complete(response));
+  await request;
+  return { app, shown: app.state.currentResult.annotations[0] };
+}
+
+async function test_a_confirmed_revert_shows_the_saved_original() {
+  const original = { ...ORIGINAL, gene_class: "Kinase" };
+  const { app, shown } = await enrichWhile(curatedVersion(1), original);
+  assert.deepStrictEqual({ ...shown }, original);
+  const text = app.root("results-window").allText;
+  assert.ok(text.includes("Synthetic rationale.") && !text.includes("Curator's v1") && !text.includes("Curated by"));
+
+  // An answer from before the revert can't bring the curated version back.
+  const [late] = app.reconcileAnnotationResult(app.state.currentResult, {
+    ...app.state.currentResult, annotations: [curatedVersion(1)],
+  }).annotations;
+  assert.strictEqual(late.cancer_association_rationale, "Synthetic rationale.");
+  assert.strictEqual(late.curated, false);
+  // A later edit is still accepted.
+  const [edited] = app.reconcileAnnotationResult(app.state.currentResult, {
+    ...app.state.currentResult, annotations: [curatedVersion(3)],
+  }).annotations;
+  assert.strictEqual(edited.curation_version, 3);
+}
+
+async function test_a_confirmed_revert_of_an_edit_saved_here() {
+  const app = enrichmentApp();
+  app.show("run-a", curatedVersion(2));
+  const id = app.curationSubjectId(app.geneCurationSubject(ORIGINAL));
+  app.curationState.localVersions.set(id, { version: 2, revertedFrom: 0 });
+  const request = app.enrichAnnotationOnDemand(app.state.currentResult.annotations[0]);
+  await waitFor(() => app.jobs.length === 1);
+  app.jobs[0].finish(complete(ORIGINAL));
+  await request;
+  assert.deepStrictEqual({ ...app.state.currentResult.annotations[0] }, ORIGINAL);
+}
+
+async function test_a_revert_made_here_whose_reload_failed_is_completed() {
+  const { app, shown } = await enrichWhile(curatedVersion(1), ORIGINAL, (here) => {
+    const id = here.curationSubjectId(here.geneCurationSubject(ORIGINAL));
+    here.curationState.localVersions.set(id, { version: 0, revertedFrom: 1 });
+    here.markCurationRevertPending(id);
+  });
+  assert.deepStrictEqual({ ...shown }, ORIGINAL);
+  assert.strictEqual(app.curationState.pendingRefresh.size, 0);
+}
+
+async function test_an_edit_newer_than_the_response_is_kept() {
+  const show = (app, record) => app.replaceCurationRecord(app.geneCurationSubject(record), record);
+  const filled = { ...ORIGINAL, gene_class: "Kinase" };
+  for (const before of [ORIGINAL, curatedVersion(1)]) {
+    // Saved here while the request was pending.
+    const saved = await enrichWhile(before, filled, (app) => {
+      const id = app.curationSubjectId(app.geneCurationSubject(ORIGINAL));
+      app.curationState.localVersions.set(id, { version: 2, revertedFrom: 0 });
+      show(app, curatedVersion(2));
+    });
+    // Saved by someone else and loaded here meanwhile.
+    const loaded = await enrichWhile(before, filled, (app) => show(app, curatedVersion(2)));
+    [saved.shown, loaded.shown].forEach((shown) => {
+      assert.deepStrictEqual({ ...shown }, { ...curatedVersion(2), gene_class: "Kinase" });
+    });
+  }
+}
+
+async function test_an_unconfirmed_revert_keeps_the_curated_version() {
+  const curated = curatedVersion(1);
+  const unavailable = { code: "curation_unavailable", label: "Curator edits unavailable", severity: "critical" };
+  const responses = {
+    "override lookup failed": { ...ORIGINAL, quality_flags: [...ORIGINAL.quality_flags, unavailable] },
+    "saved original unavailable": curated,
+  };
+  for (const [why, response] of Object.entries(responses)) {
+    const { app, shown } = await enrichWhile(curated, { ...response, gene_class: "Kinase" });
+    assert.deepStrictEqual({ ...shown }, { ...curated, gene_class: "Kinase" }, why);
+    assert.ok(app.root("results-window").allText.includes("Curated by c@example.org"), why);
+  }
+  // The override was looked up without the tumor type it may be saved under.
+  const { shown } = await enrichWhile(curated, ORIGINAL, (app) => { app.state.currentResult.annotation_tumor_types = {}; });
+  assert.deepStrictEqual({ ...shown }, curated);
+}
 
 async function test_a_response_for_another_run_is_dropped() {
   const app = enrichmentApp();
@@ -367,8 +521,8 @@ async function test_a_response_for_a_gene_retried_meanwhile_is_dropped() {
 }
 
 async function test_editor_hides_the_internal_rule_and_saves_untouched_text_as_stored() {
-  const stored = `Bucket I (${RULE}). ACGC could not check it.`;
-  for (const edit of [null, "Curator's text."]) {
+  const stored = `  Bucket I (${RULE}). ACGC could not check it.\n`;
+  for (const edit of [null, "  Curator's text. "]) {
     const app = loadCurationApp({
       auth: { can_curate: true },
       routes: async (method, url) => {
@@ -384,16 +538,27 @@ async function test_editor_hides_the_internal_rule_and_saves_untouched_text_as_s
     session.submitted = { include: { evidence: true }, lists: { evidence: ["90000001"], precedent: [] } };
     session.draft = app.curationDraftFromRecord(session);
     const box = oneByData(app.renderCurationReview(session), "curation", "rationale");
-    assert.strictEqual(box.value, "Bucket I. ACGC could not check it.");
+    assert.strictEqual(box.value, "  Bucket I. ACGC could not check it.\n");
     if (edit) {
       box.value = edit;
       box.fire("input");
     }
-    assert.strictEqual(app.buildCurationPayload(session).cancer_association_rationale, edit || stored);
+    assert.strictEqual(app.buildCurationPayload(session).cancer_association_rationale, edit ? edit.trim() : stored);
     const preview = app.renderCurationOverridePreview(
       { curator_email: "c@example.org", payload: { cancer_association_rationale: stored } }, 2, annotation);
     assert.ok(!preview.allText.includes(RULE));
   }
+}
+
+function test_conflict_preview_shows_a_rationale_only_if_the_override_has_one() {
+  const app = loadCurationApp({ auth: { can_curate: true } });
+  const labels = (payload) => app.renderCurationOverridePreview(
+    { curator_email: "c@example.org", payload }, 2, STATES.reuse).querySelectorAll("dt").map((el) => el.textContent);
+  const verdictOnly = app.renderCurationOverridePreview(
+    { curator_email: "c@example.org", payload: { cancer_associated: false } }, 2, STATES.reuse);
+  assert.ok(!verdictOnly.allText.includes("Synthetic rationale."));
+  assert.ok(!labels({ cancer_associated: false }).includes("Rationale"));
+  assert.ok(labels({ cancer_association_rationale: "Curator's." }).includes("Rationale"));
 }
 
 function test_enrichment_merge_keeps_the_evidence_only_record_and_flag() {
@@ -421,9 +586,16 @@ runTests("OncoTagger UI", [
   test_enrichment_merge_keeps_a_reused_verdict,
   test_enrichment_merge_keeps_the_evidence_only_record_and_flag,
   test_enrichment_merge_removes_a_paper_the_server_found_retracted,
+  test_a_retracted_paper_leaves_every_field_that_lists_it,
+  test_a_confirmed_revert_shows_the_saved_original,
+  test_a_confirmed_revert_of_an_edit_saved_here,
+  test_a_revert_made_here_whose_reload_failed_is_completed,
+  test_an_edit_newer_than_the_response_is_kept,
+  test_an_unconfirmed_revert_keeps_the_curated_version,
   test_a_response_for_another_run_is_dropped,
   test_a_failure_of_another_run_is_silent_and_one_of_this_run_can_be_retried,
   test_a_request_made_while_the_next_run_starts_is_dropped,
   test_a_response_for_a_gene_retried_meanwhile_is_dropped,
   test_editor_hides_the_internal_rule_and_saves_untouched_text_as_stored,
+  test_conflict_preview_shows_a_rationale_only_if_the_override_has_one,
 ]);
