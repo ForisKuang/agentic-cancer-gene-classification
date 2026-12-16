@@ -11,7 +11,7 @@ from pydantic import (
     model_validator,
 )
 
-from .symbols import cdkn2a_reason, cdkn2a_source, resolve
+from .symbols import cdkn2a_reason, cdkn2a_source, resolve, transcript_mismatch
 
 Gene = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 Text = Annotated[str, StringConstraints(min_length=1, max_length=2048)]
@@ -50,12 +50,19 @@ class SingleGene(Alteration):
     @model_validator(mode="after")
     def normalize_gene(self):
         original = self.source_gene or self.gene
-        if isinstance(self, Mutation) and (
-            self.gene_id_mismatch or cdkn2a_reason(original, self.gene)
-        ):
-            self.gene_id_mismatch |= self.gene == "CDKN2A"
-            self.gene = original
+        if transcript_mismatch(self.source_gene, self.gene):
+            self.gene_id_mismatch = True
             return self
+        if isinstance(self, Mutation):
+            reason = cdkn2a_reason(original, self.gene)
+            if reason == "gene_id_mismatch":
+                self.gene_id_mismatch = True
+                self.gene = original
+                return self
+            if reason == "p14arf_reading_frame":
+                if cdkn2a_source(original) == "p14arf":
+                    self.gene = original
+                return self
         self.gene = resolve(self.gene, sequence=isinstance(self, Mutation))
         if original != self.gene:
             self.source_gene = original
@@ -134,6 +141,8 @@ class CNA(SingleGene):
 
     @model_validator(mode="after")
     def consistent_call(self):
+        if any(transcript_mismatch(s.gene, self.gene) for s in self.sources):
+            self.gene_id_mismatch = True
         if self.value is not None and CALLS.get(self.value) != self.change:
             raise ValueError("Contradictory discrete CNA")
         return self
@@ -197,8 +206,13 @@ class SV(Alteration):
         def partner(gene, source):
             if not gene:
                 return None
-            if cdkn2a_reason(source or gene, gene):
-                self.gene_id_mismatch |= gene == "CDKN2A"
+            if transcript_mismatch(source, gene):
+                self.gene_id_mismatch = True
+                return gene
+            if reason := cdkn2a_reason(source or gene, gene):
+                self.gene_id_mismatch |= reason == "gene_id_mismatch"
+                if reason == "p14arf_reading_frame" and cdkn2a_source(source or gene) == "gene":
+                    return gene
                 return source or gene
             return resolve(gene, sequence=True)
 
@@ -325,7 +339,7 @@ class CopyNumbers(Section[CNA]):
                 if not result.gene_id_mismatch:
                     covered.add(gene)
                 for call in calls:
-                    if call.source_gene:
+                    if call.source_gene and not call.gene_id_mismatch:
                         self.coverage_sources[call.source_gene] = gene
             else:
                 merged.append(result)

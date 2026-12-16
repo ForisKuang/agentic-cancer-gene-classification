@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from src.config import settings
 from src.expression_context.sample_impact import router, storage
+from src.expression_context.sample_impact.symbols import CDKN2A_TRANSCRIPTS
 from tests.test_expression_context_samples_api import (
     Harness,
     OTHER,
@@ -1065,3 +1066,124 @@ def test_cdkn2a_json_source_and_sources(paired, outbound, support):
             assert not outbound and stored["oncokb"]["reason"] == "p14arf_reading_frame"
         else:
             assert len(outbound) == 1 and stored["oncokb"]["status"] == "annotated"
+
+
+@pytest.mark.parametrize("layout", ["table", "json"])
+def test_substrings_do_not_assign_cdkn2a(paired, outbound, layout):
+    names = ["MRP14", "TRIP14", "XARFY", "RP11-14P14.1"]
+
+    def submit(rows):
+        outbound.clear()
+        if layout == "table":
+            text = f"Hugo_Symbol\t{DNA}\n" + "\n".join(f"{g}\t{v}" for g, v in rows)
+            r = put(paired, {"cna": ("x", text)})
+        else:
+            changes = {-2: "deletion", 2: "amplification", 0: "neutral", "NA": "not_assessed"}
+            calls = [dict(gene=g, change=changes[v]) for g, v in rows]
+            r = put(paired, doc=DOC | dict(cnas=dict(status="assessed", findings=calls)))
+        assert r.status_code == 200, r.text
+        section = r.json()["cnas"]
+        assert paired.client.get(paired.url).json()["cnas"] == section
+        findings = {c["gene"]: c for c in section["findings"]}
+        for name, v in rows:
+            if name != "CDKN2A" and v:
+                assert findings[name]["oncokb"]["reason"] == "unknown_gene"
+        return (findings.get("CDKN2A"), "CDKN2A" in section["covered_genes"], list(outbound))
+
+    empty = (None, False, [])
+    for name in names:
+        assert submit([(name, -2)]) == empty
+    assert submit([(g, 2 if i % 2 else -2) for i, g in enumerate(names)]) == empty
+    for value in (-2, 0, "NA"):
+        base = [("CDKN2A", value)]
+        expected = submit(base)
+        for name in names:
+            assert submit(base + [(name, 0 if value == -2 else -2)]) == expected
+    if layout == "json":
+        r = put(paired, doc=DOC | dict(cnas=dict(status="assessed", covered_genes=names)))
+        assert r.json()["cnas"]["covered_genes"] == sorted(names)
+        assert paired.client.get(paired.url).json() == r.json()
+
+
+def _mapped_transcript_upload(paired, monkeypatch, source, number):
+    from src.expression_context.sample_runs.gene_map import GeneMapper
+
+    async def mapper():
+        return GeneMapper.build(
+            "test", [("CDKN2A", 1029), ("ARPC5", 10092), ("ERBB2", 2064), ("S100A9", 6280)]
+        )
+
+    monkeypatch.setattr(paired.service, "gene_mapper", mapper)
+    cna = f"Hugo_Symbol\tEntrez_Gene_Id\t{DNA}\n{source}\t{number}\t2"
+    maf = (
+        "Hugo_Symbol\tEntrez_Gene_Id\tTumor_Sample_Barcode\tHGVSp_Short\tVariant_Classification\n"
+        f"{source}\t{number}\t{DNA}\tp.R58*\tnonsense"
+    )
+    sv = (
+        "Sample_Id\tSite1_Hugo_Symbol\tSite2_Hugo_Symbol\tSV_Status\tSite1_Entrez_Gene_Id\tSite2_Entrez_Gene_Id\n"
+        f"{DNA}\t{source}\tBRAF\tSOMATIC\t{number}\t\n{DNA}\tBRAF\t{source}\tSOMATIC\t\t{number}"
+    )
+    r = put(paired, {"cna": ("x", cna), "maf": ("x", maf), "sv": ("x", sv)})
+    assert r.status_code == 200, r.text
+    assert paired.client.get(paired.url).json() == r.json()
+    return r.json()
+
+
+@pytest.mark.parametrize("source,kind", CDKN2A_TRANSCRIPTS.items())
+@pytest.mark.parametrize(
+    "number,target", [("", "CDKN2A"), ("1029", "CDKN2A"), ("10092", "ARPC5"), ("2064", "ERBB2")]
+)
+def test_transcript_entrez_identity(paired, outbound, monkeypatch, source, kind, number, target):
+    source = source.lower()
+    doc = _mapped_transcript_upload(paired, monkeypatch, source, number)
+    mismatch = target != "CDKN2A"
+    arf = kind == "p14arf" and not mismatch
+    reason = "gene_id_mismatch" if mismatch else "p14arf_reading_frame" if arf else None
+    assert doc["amplification"]["ERBB2"] == "not_assessed"
+    if mismatch:
+        assert doc["cnas"]["covered_genes"] == []
+
+    def check(record):
+        (cna,) = record["cnas"]["findings"]
+        (mutation,) = record["mutations"]["findings"]
+        first, second = record["svs"]["findings"]
+        assert cna["gene"] == target and cna["source_gene"] == source
+        assert mutation["gene"] == first["gene1"] == second["gene2"] == (source if arf else target)
+        if not arf:
+            assert (
+                mutation["source_gene"] == first["source_gene1"] == second["source_gene2"] == source
+            )
+        for call in (cna, mutation, first, second):
+            assert call["gene_id_mismatch"] is mismatch
+            assert call["oncokb"]["reason"] == reason
+
+    check(doc)
+    if reason:
+        assert not outbound
+    else:
+        assert sorted(
+            (q.get("gene") or q["geneA"])["hugoSymbol"] for batch in outbound for q in batch
+        ) == ["BRAF", "CDKN2A", "CDKN2A", "CDKN2A"]
+        assert [q["geneB"]["hugoSymbol"] for batch in outbound for q in batch if "geneB" in q] == [
+            "BRAF",
+            "CDKN2A",
+        ]
+    if mismatch:
+        for section in ("mutations", "cnas", "svs"):
+            for call in doc[section]["findings"]:
+                del call["gene_id_mismatch"]
+        result = put(paired, doc=doc)
+        assert result.status_code == 200, result.text
+        check(result.json())
+        assert paired.client.get(paired.url).json() == result.json() and not outbound
+
+
+def test_mrp14_uses_mapped_gene(paired, outbound, monkeypatch):
+    doc = _mapped_transcript_upload(paired, monkeypatch, "MRP14", "6280")
+    for section in ("mutations", "cnas"):
+        (call,) = doc[section]["findings"]
+        assert call["gene"] == "S100A9" and call["source_gene"] == "MRP14"
+        assert not call["gene_id_mismatch"] and call["oncokb"]["status"] == "annotated"
+    assert [q["gene"]["hugoSymbol"] for batch in outbound for q in batch if "gene" in q] == [
+        "S100A9"
+    ] * 2

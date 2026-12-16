@@ -10,7 +10,7 @@ from ..sample_runs.models import SAMPLE_ID_PATTERN, SampleRunRecord
 from ..sample_runs.multipart import FormPart
 from ..sample_runs.parser import ParseLimits, _records, decompress
 from .models import CALLS, CNA, SV, ImpactRecord, Mutation, merge_gene
-from .symbols import GENES, canonical, cdkn2a_reason, resolve
+from .symbols import GENES, canonical, cdkn2a_reason, cdkn2a_source, resolve, transcript_mismatch
 
 LIMITS = ParseLimits(max_columns=50000)
 PREFIX = re.compile(r"^(P-?[0-9]+|TCGA-[A-Z0-9]{2}-[A-Z0-9]{4})(?:[-_.]|$)", re.I)
@@ -33,13 +33,17 @@ def _symbol(row, entrez, line, prefix="", *, mutation=False):
     number = row.get(prefix + "Entrez_Gene_Id")
     mapped = entrez.get(number) if number and number not in ("NA", "0") else None
     sequence = mutation or bool(prefix)
-    if number == "1029" and sequence:
+    if number == "1029":
         mapped = "CDKN2A"
-    if sequence and raw and cdkn2a_reason(raw, mapped):
-        return raw, None, mapped == "CDKN2A"
+    if sequence and raw and mapped == "CDKN2A" and (reason := cdkn2a_reason(raw, mapped)):
+        if reason == "p14arf_reading_frame" and cdkn2a_source(raw) == "gene":
+            return mapped, raw, False
+        return raw, None, reason == "gene_id_mismatch"
     if raw and raw.upper() not in ("NA", "UNKNOWN"):
         gene = resolve(raw, sequence=sequence, mapped=mapped)
-        mismatch = bool(raw.upper() in GENES and mapped and canonical(mapped) != gene)
+        mismatch = transcript_mismatch(raw, mapped) or bool(
+            raw.upper() in GENES and mapped and canonical(mapped) != gene
+        )
         return gene, raw if gene != raw else None, mismatch
     if mapped:
         return canonical(mapped), None, False
@@ -205,7 +209,10 @@ def _table(kind, text, sample, entrez):
             findings.append(merge_gene(gene, calls))
         section.update(
             coverage_sources={
-                source: gene for gene, rows in zeros.items() for source, _ in rows if source
+                source: gene
+                for gene, rows in zeros.items()
+                for source, mismatch in rows
+                if source and not mismatch
             },
             covered_genes=sorted(covered),
             status="assessed" if covered or findings else "not_assessed",

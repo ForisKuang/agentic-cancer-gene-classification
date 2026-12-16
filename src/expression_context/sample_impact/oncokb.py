@@ -47,6 +47,8 @@ PROTEIN = re.compile(
 def _skip_reason(item, tumour):
     if isinstance(item, CNA) and item.change == "conflicting":
         return "conflicting"
+    if item.gene_id_mismatch:
+        return "gene_id_mismatch"
     if isinstance(item, SV):
         pairs = [(item.gene1, item.source_gene1), (item.gene2, item.source_gene2)]
     elif isinstance(item, CNA) and item.gene == "CDKN2A":
@@ -64,13 +66,8 @@ def _skip_reason(item, tumour):
     for gene, source in pairs:
         if gene:
             for name in (gene, source):
-                if name and (
-                    reason := cdkn2a_reason(name, "CDKN2A" if item.gene_id_mismatch else gene)
-                ):
-                    if reason == "p14arf_reading_frame" or not item.gene_id_mismatch:
-                        return reason
-    if item.gene_id_mismatch:
-        return "gene_id_mismatch"
+                if name and (reason := cdkn2a_reason(name, gene)):
+                    return reason
     if (
         isinstance(item, Mutation)
         and item.chromosome

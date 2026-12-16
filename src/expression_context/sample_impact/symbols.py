@@ -29,25 +29,48 @@ def canonical(symbol: str) -> str:
     return _previous().get(symbol, symbol)
 
 
+CDKN2A_TRANSCRIPTS: dict[str, Literal["p14arf", "p16"]] = {
+    "CDKN2AP16INK4A": "p16",
+    "P16INK4A": "p16",
+    "P16": "p16",
+    "INK4A": "p16",
+    "P16-INK4A": "p16",
+    "CDKN2AP14ARF": "p14arf",
+    "P14ARF": "p14arf",
+    "P14-ARF": "p14arf",
+    "ARF": "p14arf",
+    "CDKN2A-P14ARF": "p14arf",
+    "P14": "p14arf",
+    "P19ARF": "p14arf",
+    "CDKN2A.P14ARF": "p14arf",
+}
+
+
 def cdkn2a_source(source: str) -> Literal["p14arf", "p16", "gene"]:
-    """Classify a source in the context of a CDKN2A call."""
-    key = source.upper()
-    if key in {"CDKN2AP16INK4A", "P16INK4A", "P16", "INK4A", "P16-INK4A"}:
-        return "p16"
-    if "ARF" in key or "P14" in key:
-        return "p14arf"
-    return "gene"
+    """Only whole transcript names establish a CDKN2A identity."""
+    return CDKN2A_TRANSCRIPTS.get(source.upper(), "gene")
+
+
+def transcript_mismatch(source: str | None, target: str | None) -> bool:
+    return bool(
+        source
+        and target
+        and source.upper() != target.upper()
+        and cdkn2a_source(source) != "gene"
+        and canonical(target) != "CDKN2A"
+    )
 
 
 def cdkn2a_reason(source: str, target: str | None) -> str | None:
-    """Only allow known CDKN2A names to inherit its reading frame."""
-    resolved = canonical(source)
-    if target != "CDKN2A" and resolved in GENES and resolved != "CDKN2A":
-        return None
+    """Broad matches may withhold an existing CDKN2A call, never assign one."""
     kind = cdkn2a_source(source)
+    if transcript_mismatch(source, target):
+        return "gene_id_mismatch"
     if kind == "p14arf":
         return "p14arf_reading_frame"
-    if target == "CDKN2A" and source and kind == "gene" and resolved != "CDKN2A":
+    if target == "CDKN2A" and source and kind == "gene" and canonical(source) != "CDKN2A":
+        if "ARF" in source.upper() or "P14" in source.upper():
+            return "p14arf_reading_frame"
         return "gene_id_mismatch"
     return None
 
@@ -55,16 +78,13 @@ def cdkn2a_reason(source: str, target: str | None) -> str | None:
 def resolve(symbol: str, *, sequence: bool = False, mapped: str | None = None) -> str:
     """Keep non-symbol text local even if the row also contains an Entrez ID."""
     key = symbol.upper()
+    kind = cdkn2a_source(key)
+    if kind != "gene":
+        if mapped and canonical(mapped) != "CDKN2A":
+            return canonical(mapped)
+        return symbol if sequence and kind == "p14arf" else "CDKN2A"
     if sequence and cdkn2a_reason(symbol, mapped):
         return symbol
-    kind = cdkn2a_source(key)
-    if kind == "p16" or (
-        kind == "p14arf"
-        and not sequence
-        and mapped in (None, "CDKN2A")
-        and canonical(key) not in GENES
-    ):
-        return "CDKN2A"
     if key in GENES:
         return key
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9.-]{0,63}", symbol):

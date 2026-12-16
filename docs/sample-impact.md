@@ -111,6 +111,11 @@ retired symbols without a usable ID, only unique previous-symbol mappings
 from the shipped HGNC table are accepted. Unresolved Entrez-only rows are
 rejected with the line number. Mapped symbols retain `source_gene`,
 `source_gene1` or `source_gene2`, or `coverage_sources` for mapped zeros.
+Only exact, case-insensitive p14ARF or p16 transcript names can establish
+CDKN2A identity without an ID or HGNC mapping. An ARF or P14 substring can
+withhold annotation only for a target already resolved to CDKN2A. An exact
+transcript with a contradictory Entrez ID retains the mapped gene and source
+name, stays local and supplies no coverage or amplification evidence.
 An approved symbol with a contradictory resolved Entrez ID stays local
 (`gene_id_mismatch`). For mutations and either SV partner, Entrez 1029
 accepts only a missing symbol, CDKN2A, explicit p16/INK4A names (including p16-INK4A) or recorded
