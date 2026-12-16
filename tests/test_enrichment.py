@@ -115,7 +115,8 @@ def _paper(pmid: str) -> LiteratureRecord:
 @pytest.fixture
 def enrichment_fakes(monkeypatch):
     """The normal pipeline would call the gene NOT cancer associated and cite 90000099."""
-    state = {"retrieved": [], "efetched": [], "synthesized": [], "retracted": set(), "missing": set()}
+    state = {"retrieved": [], "efetched": [], "synthesized": [], "retracted": set(), "missing": set(),
+             "lookup_fails": False}
 
     async def retrieve(gene, fusions, **_kwargs):
         state["retrieved"].append(gene)
@@ -133,6 +134,11 @@ def enrichment_fakes(monkeypatch):
             for pmid in pmids if pmid not in state["missing"]
         ]
 
+    async def find_retracted(pmids):
+        if state["lookup_fails"]:
+            raise ConnectionError("PubMed is down")
+        return state["retracted"] & set(pmids)
+
     async def select(gene, records, max_papers, **_kwargs):
         return records
 
@@ -149,6 +155,7 @@ def enrichment_fakes(monkeypatch):
     monkeypatch.setattr(enrichment, "retrieve_literature", retrieve)
     monkeypatch.setattr(enrichment.literature, "_efetch", efetch)
     monkeypatch.setattr(enrichment.literature, "_get_ncbi_client", lambda: None)
+    monkeypatch.setattr(enrichment.literature, "find_retracted_pmids", find_retracted)
     monkeypatch.setattr(enrichment, "select_papers_for_synthesis", select)
     monkeypatch.setattr(enrichment, "synthesize_gene_annotation", synthesize)
     monkeypatch.setattr(enrichment, "get_msk_genie_prevalence", lambda gene: "- Glioma (mutation)")
@@ -332,3 +339,29 @@ async def test_a_retraction_found_by_enrichment_leaves_the_evidence_only_record(
     assert not retracted & {*enriched.citations, *enriched.retrieved_pmids}
     (flag,) = [f for f in enriched.quality_flags if f.code == EVIDENCE_FLAG_CODE]
     assert evidence_outcome(flag.detail)[:2] == (("papers_added", 1) if left else ("no_usable_papers", 0))
+
+
+async def test_every_confirmed_retraction_is_reported_whatever_its_source(enrichment_fakes):
+    """OncoTagger's papers, ACGC's own (90000099) or a curator's (90000777), and those
+    the record already lists; only the confirmed ones."""
+    enrichment_fakes["retracted"] = {"90000012", "90000099", "90000001", "90000777"}
+    evidence = await enrichment.enrich_gene_annotation(_evidence_only_annotation(in_pool=True))
+    assert evidence.retracted_pmids == {"90000012", "90000099"}
+    assert not evidence.retracted_pmids & {*evidence.citations, *evidence.retrieved_pmids}
+
+    curated = _curated_reused_annotation()  # its saved original is not available
+    curated.external_assessment["dropped_pmids"] = [
+        {"pmid": "90000003", "reason": "retracted"}, {"pmid": "90000004", "reason": "not_found_or_no_abstract"}]
+    reused = await enrichment.enrich_gene_annotation(curated)
+    assert reused.retracted_pmids == {"90000001", "90000777", "90000003"}
+    assert reused.citations == [] and "retracted_pmids" not in reused.model_dump()
+
+    assert (await enrichment.enrich_gene_annotation(GeneAnnotation(gene="SYNTHGENE3", in_oncokb=False))).retracted_pmids == set()
+
+
+async def test_a_failed_retraction_lookup_removes_and_reports_nothing(enrichment_fakes):
+    enrichment_fakes.update(retracted={"90000777", "90000099"}, lookup_fails=True)
+    reused = await enrichment.enrich_gene_annotation(_curated_reused_annotation())
+    assert reused.citations == ["90000777"] and reused.retracted_pmids == set()
+    evidence = await enrichment.enrich_gene_annotation(_evidence_only_annotation(in_pool=True))
+    assert "90000099" in evidence.retrieved_pmids and evidence.retracted_pmids == set()

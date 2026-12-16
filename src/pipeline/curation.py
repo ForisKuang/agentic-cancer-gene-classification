@@ -302,6 +302,7 @@ def apply_override(
         # Every curator-verified precedent was retracted: drop the 1.0-confidence
         # card rather than show it unsupported (the critical flag explains why).
         curated.clinical_actionability = None
+    curated.retracted_pmids = pipeline.retracted_pmids | set(removed)
     if removed:
         _add_flag(curated.quality_flags, _curated_retracted_flag(removed))
     if payload.cancer_associated is not None:

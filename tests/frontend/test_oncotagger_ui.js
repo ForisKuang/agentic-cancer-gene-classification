@@ -7,6 +7,8 @@ const assert = require("assert");
 const { loadCurationApp, oneByData, waitFor, runTests } = require("./curation_harness");
 const { STATES, RULE, XSS, reused } = require("./fixtures/oncotagger_states");
 
+// Plain copies: deepStrictEqual tells the app's own (vm) arrays and objects apart.
+const plain = (value) => JSON.parse(JSON.stringify(value));
 const DISAGREES = "ACGC's reading disagrees";
 const NOT_CHECKED = "Not checked by ACGC";
 const GENERIC_BADGES = [
@@ -232,15 +234,16 @@ function test_enrichment_merge_removes_a_paper_the_server_found_retracted() {
     ...before.external_assessment, papers: [before.external_assessment.papers[1]], fetched_pmids: ["90000002"],
     dropped_pmids: [{ pmid: "90000001", reason: "retracted" }],
   };
+  app.rememberRetractions({ SYNREUSE: ["90000001"] });
   const [merged] = app.mergeAnnotations([before], [{
     ...before, external_assessment: record, cancer_association_rationale: "Other.", citations: [],
     insufficient_evidence: true, quality_flags: [{ code: "retracted_citations_removed", label: "Retracted" }],
   }]);
-  assert.deepStrictEqual(merged.external_assessment, record);
+  assert.deepStrictEqual(plain(merged.external_assessment), record);
   assert.strictEqual(merged.citations.length, 0);
   assert.deepStrictEqual(Array.from(merged.evidence_cards, (c) => c.pmid), ["90000002"]);
   assert.deepStrictEqual(Array.from(merged.quality_flags, (f) => f.code),
-    ["external_assessment_used", "retracted_citations_removed"]);
+    ["external_assessment_used", "retracted_citations_removed", "no_verified_citations"]);
   assert.strictEqual(merged.cancer_association_rationale, before.cancer_association_rationale);
   assert.ok(merged.cancer_associated && merged.insufficient_evidence);
 }
@@ -273,11 +276,14 @@ function test_a_retracted_paper_leaves_every_field_that_lists_it() {
     },
     ...extra,
   });
+  app.rememberRetractions({ SYNREUSE: [gone] });
   const [merged] = app.mergeAnnotations([before], [response()]);
-  const { external_assessment: { supplied_pmids: _audit, dropped_pmids, ...record }, ...fields } = merged;
-  assert.deepStrictEqual(dropped_pmids, dropped);
+  const {
+    external_assessment: { supplied_pmids: _audit, dropped_pmids, ...record }, quality_flags: _why, ...fields
+  } = merged;
+  assert.deepStrictEqual(plain(dropped_pmids), dropped);
   assert.ok(!JSON.stringify([record, fields]).includes(gone), "still listed somewhere");
-  assert.deepStrictEqual(JSON.parse(JSON.stringify(merged.clinical_actionability)), actionability([left]));
+  assert.deepStrictEqual(plain(merged.clinical_actionability), actionability([left]));
   assert.ok(merged.quality_flags[0].detail.includes(`Not seen: ${left}. Review.`));
   app.state.currentResult = { run_id: "r", annotations: [merged], fusion_evidence: [], genes_annotated: 1 };
   app.renderAnnotationResult(app.state.currentResult);
@@ -293,7 +299,7 @@ function test_a_retracted_paper_leaves_every_field_that_lists_it() {
   };
   const [empty] = app.mergeAnnotations([curated], [response({ curated: true, curation_version: 1, quality_flags: [why] })]);
   assert.strictEqual(empty.clinical_actionability, null);
-  assert.deepStrictEqual(Array.from(empty.quality_flags, (f) => f.code), [why.code]);
+  assert.deepStrictEqual(Array.from(empty.quality_flags, (f) => f.code), ["retracted_citations_removed", why.code]);
 }
 
 // Enrichment whose final poll waits for finish(); each request gets its own job.
@@ -337,15 +343,97 @@ const curatedVersion = (version, extra = {}) => ({
 });
 
 // Shows `shown`, opens a section, runs `meanwhile`, then answers with `response`.
-async function enrichWhile(shown, response, meanwhile = () => {}) {
+async function enrichWhile(shown, response, meanwhile = () => {}, retracted_pmids = undefined) {
   const app = enrichmentApp();
   app.show("run-a", shown);
   const request = app.enrichAnnotationOnDemand(shown);
   await waitFor(() => app.requests.some(({ url }) => url === "/enrich/0"), "poll sent");
   meanwhile(app);
-  app.jobs[0].finish(complete(response));
+  app.jobs[0].finish({ ...complete(response), retracted_pmids });
   await request;
   return { app, shown: app.state.currentResult.annotations[0] };
+}
+
+// A paper only the curator added: no external record ever lists it.
+async function test_a_retracted_paper_the_curator_added_is_removed() {
+  const why = { code: "curated_retracted_pmids_removed", label: "Retracted curated papers removed", severity: "critical" };
+  const added = "90000022";
+  const precedent = (pmids) => actionability(pmids, { curated: true, curated_by: "c@example.org" });
+  const shownWith = (pmids) => curatedVersion(1, {
+    citations: ["90000001"], clinical_actionability: precedent(pmids), curated_fields: ["therapeutic_precedent"],
+  });
+  for (const [pmids, left] of [[[added], null], [[added, "90000023"], precedent(["90000023"])]]) {
+    const before = shownWith(pmids);
+    const { app, shown } = await enrichWhile(before, {
+      ...before, clinical_actionability: left, quality_flags: [...before.quality_flags, why], gene_class: "Kinase",
+    }, undefined, { SYNCUR: [added] });
+    assert.deepStrictEqual(plain(shown.clinical_actionability), left);
+    assert.ok(shown.quality_flags.some((flag) => flag.code === why.code), "the card says why");
+    assert.ok(shown.curated && shown.external_assessment.dropped_pmids.length === 0);
+    const links = app.root("results-window").querySelectorAll("a").map((a) => a.href || "");
+    assert.ok(!links.some((href) => href.includes(added)), "no link to it is left");
+  }
+  // Without a confirmation nothing goes, even if the server's copy lists fewer papers.
+  const before = shownWith([added]);
+  const { shown } = await enrichWhile(before, { ...before, clinical_actionability: null, quality_flags: [why] });
+  assert.deepStrictEqual({ ...shown }, before);
+}
+
+// It also leaves a newer edit made here, which otherwise stays as it is.
+async function test_a_retraction_is_the_only_change_to_a_newer_edit() {
+  const edit = curatedVersion(2, { citations: ["90000022", "90000077"] });
+  const { shown } = await enrichWhile(ORIGINAL, ORIGINAL, (app) => {
+    const id = app.curationSubjectId(app.geneCurationSubject(ORIGINAL));
+    app.curationState.localVersions.set(id, { version: 2, revertedFrom: 0 });
+    app.replaceCurationRecord(app.geneCurationSubject(edit), edit);
+  }, { SYNCUR: ["90000022"] });
+  const { quality_flags: flags, citations, ...rest } = shown;
+  const { quality_flags: _flags, citations: _citations, ...expected } = edit;
+  assert.deepStrictEqual(plain(rest), plain(expected));
+  assert.deepStrictEqual(Array.from(citations), ["90000077"]);
+  assert.ok(flags.some((flag) => flag.code === "curated_retracted_pmids_removed"));
+}
+
+async function test_a_retracted_paper_never_comes_back() {
+  const gone = "90000001";
+  const stale = { ...STATES.reuse, evidence_cards: [{ pmid: gone }], supporting_quotes: [{ pmid: gone, quote: "Q." }] };
+  const app = enrichmentApp();
+  app.show("run-a", { ...STATES.reuse, citations: [gone, "90000002"] });
+  const enrich = async (response) => {
+    const count = app.jobs.length;
+    const request = app.enrichAnnotationOnDemand(app.state.currentResult.annotations[0]);
+    await waitFor(() => app.jobs.length === count + 1);
+    app.jobs[count].finish(response);
+    await request;
+    return app.state.currentResult.annotations[0];
+  };
+  const listed = () => {
+    const { external_assessment: { supplied_pmids: _audit, dropped_pmids: _dropped, ...record }, quality_flags: _f, ...rest } =
+      app.state.currentResult.annotations[0];
+    return JSON.stringify([record, rest]).includes(gone);
+  };
+  const record = {
+    ...STATES.reuse.external_assessment, fetched_pmids: ["90000002"], papers: [STATES.reuse.external_assessment.papers[1]],
+    dropped_pmids: [{ pmid: gone, reason: "retracted" }],
+  };
+  await enrich({
+    ...complete({ ...STATES.reuse, citations: ["90000002"], retrieved_pmids: ["90000002"], external_assessment: record }),
+    retracted_pmids: { SYNREUSE: [gone] },
+  });
+  assert.ok(!listed(), "removed");
+  // A later response that has not seen the retraction still lists the paper.
+  await enrich(complete(stale));
+  assert.ok(!listed(), "back through a later response");
+  // So may the saved run when it is loaded again, or a late status of its job.
+  app.replaceCurationRecord(app.geneCurationSubject(stale), stale);
+  assert.ok(!listed(), "back through a reload");
+  app.state.currentResult = app.reconcileAnnotationResult(app.state.currentResult, {
+    ...app.state.currentResult, annotations: [stale],
+  });
+  assert.ok(!listed(), "back through the run's own job");
+  // Another run starts without this knowledge.
+  app.invalidateEnrichments();
+  assert.strictEqual(app.state.retractedByGene.size, 0);
 }
 
 async function test_a_confirmed_revert_shows_the_saved_original() {
@@ -587,6 +675,9 @@ runTests("OncoTagger UI", [
   test_enrichment_merge_keeps_the_evidence_only_record_and_flag,
   test_enrichment_merge_removes_a_paper_the_server_found_retracted,
   test_a_retracted_paper_leaves_every_field_that_lists_it,
+  test_a_retracted_paper_the_curator_added_is_removed,
+  test_a_retraction_is_the_only_change_to_a_newer_edit,
+  test_a_retracted_paper_never_comes_back,
   test_a_confirmed_revert_shows_the_saved_original,
   test_a_confirmed_revert_of_an_edit_saved_here,
   test_a_revert_made_here_whose_reload_failed_is_completed,

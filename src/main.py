@@ -28,7 +28,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_serializer, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from benchmarks.run_benchmark import DEFAULT_HOLDOUT, run_benchmark
@@ -469,7 +469,23 @@ class EnrichmentJobStatusResponse(BaseModel):
     error: Optional[str] = None
     timings_ms: Dict[str, float] = Field(default_factory=dict)
     curation_unavailable: bool = False
+    # Per gene, every paper PubMed confirmed as retracted while producing its
+    # annotation, whatever the source: the external assessor's, ACGC's own or a
+    # curator's. On the job and not on GeneAnnotation, whose fields are the same with
+    # assessment mode off. Hidden from OpenAPI, omitted when empty (see
+    # _job_retractions for when it is sent).
+    retracted_pmids: SkipJsonSchema[Dict[str, List[str]]] = Field(default_factory=dict)
+    # The request's tumor_types, kept here because GeneAnnotation's own tumor context
+    # is lost when another pod reads the job from Redis.
+    tumor_types: Dict[str, Optional[str]] = Field(default_factory=dict, exclude=True)
     owner: Optional[str] = Field(default=None, exclude=True)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_retractions(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("retracted_pmids", True):
+            del data["retracted_pmids"]
+        return data
 
 
 class FusionEvidenceJobRequest(AnnotateRequest):
@@ -2712,6 +2728,7 @@ async def create_enrichment_job(
         job_id=job_id,
         status="queued",
         annotations_total=len(request.annotations),
+        tumor_types=request.tumor_types,
         owner=job_owner(current_user),
     )
     await _store_enrichment_job(job)
@@ -2727,6 +2744,7 @@ async def create_enrichment_job(
     async def on_annotation(annotation: GeneAnnotation) -> None:
         annotation = with_tumor_context(annotation)
         current = await _get_enrichment_job(job_id)
+        current.retracted_pmids[annotation.gene] = sorted(annotation.retracted_pmids)
         current.annotations.append(annotation)
         current.annotations.sort(key=lambda item: item.gene)
         current.annotations_completed = len(current.annotations)
@@ -2776,10 +2794,31 @@ async def get_enrichment_job(
     current_user: AuthenticatedUser = Depends(require_auth),
 ) -> EnrichmentJobStatusResponse:
     job = await _get_enrichment_job(job_id, viewer=current_user)
-    annotations = await apply_current_gene_overrides(job.annotations, http_request.app.state.run_store)
-    return job.model_copy(
-        update={"annotations": annotations, "curation_unavailable": has_curation_unavailable(annotations)}
+    tumor_types = [job.tumor_types.get(a.gene) for a in job.annotations]
+    annotations = await apply_current_gene_overrides(
+        job.annotations, http_request.app.state.run_store, tumor_types
     )
+    return job.model_copy(
+        update={
+            "annotations": annotations,
+            "curation_unavailable": has_curation_unavailable(annotations),
+            "retracted_pmids": _job_retractions(job, annotations),
+        }
+    )
+
+
+def _job_retractions(
+    job: EnrichmentJobStatusResponse, annotations: List[GeneAnnotation]
+) -> Dict[str, List[str]]:
+    """Confirmed retractions per gene: those enrichment found and those found now in
+    the live override. With assessment mode off, only for genes that carry an
+    external record, so every other response is what it was before this field."""
+    found = {
+        annotation.gene: sorted({*job.retracted_pmids.get(annotation.gene, ()), *annotation.retracted_pmids})
+        for annotation in annotations
+        if settings.assessment_mode_enabled or annotation.external_assessment or annotation.external_evidence
+    }
+    return {gene: pmids for gene, pmids in found.items() if pmids}
 
 
 @app.post("/v1/fusion-evidence/jobs", response_model=FusionEvidenceJobCreateResponse)

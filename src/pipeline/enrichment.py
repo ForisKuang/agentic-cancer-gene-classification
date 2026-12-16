@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import re
 from time import perf_counter
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union
@@ -32,9 +33,11 @@ from src.pipeline import literature
 from src.pipeline.db_lookups import check_oncokb_membership, get_msk_genie_prevalence
 from src.pipeline.literature import rank_literature_for_synthesis, retrieve_literature
 from src.pipeline.llm_client import resolve_local_backend
-from src.pipeline.result_sanitizer import strip_retracted_pmids_from_annotation
+from src.pipeline.result_sanitizer import annotation_reference_pmids, strip_retracted_pmids_from_annotation
 from src.pipeline.selection import select_papers_for_synthesis
 from src.pipeline.synthesis import build_gene_annotation, synthesize_gene_annotation
+
+logger = logging.getLogger(__name__)
 
 # Fields a core annotation leaves empty for the UI to load on demand.
 _LAZY_FIELDS = (
@@ -137,6 +140,34 @@ async def _fetch_papers(pmids: List[str]) -> Tuple[List[LiteratureRecord], Set[s
     return [record for record in records if record.pmid not in retracted], retracted
 
 
+async def _other_retracted(annotation: GeneAnnotation, fetched: List[str]) -> Set[str]:
+    """Retracted papers among those the annotation lists besides the external ones
+    just fetched: ACGC's own, or a curator's. Only confirmed ones; a failed lookup
+    finds none, and a paper PubMed leaves out is not one."""
+    own = annotation.model_copy(update={"external_assessment": None, "external_evidence": None})
+    pmids = [
+        pmid for pmid in annotation_reference_pmids(own)
+        if pmid not in fetched and re.fullmatch(r"[0-9]{1,10}", pmid)
+    ]
+    if not pmids:
+        return set()
+    try:
+        return await literature.find_retracted_pmids(pmids)
+    except Exception:
+        logger.warning("Retraction check for %s failed", annotation.gene, exc_info=True)
+        return set()
+
+
+def _recorded_retractions(record: Optional[Dict[str, Any]]) -> Set[str]:
+    """Papers an external record already lists as dropped because they are retracted."""
+    dropped = (record or {}).get("dropped_pmids")
+    retracted = [
+        item for item in (dropped if isinstance(dropped, list) else [])
+        if isinstance(item, dict) and item.get("reason") == "retracted"
+    ]
+    return set(_record_pmids({"dropped": retracted}, "dropped"))
+
+
 def _evidence_candidates(
     evidence: Dict[str, Any], papers: List[LiteratureRecord]
 ) -> List[LiteratureRecord]:
@@ -189,8 +220,11 @@ async def _enrich_reused_verdict(
     prevalence = annotation.cancer_type_prevalence or get_msk_genie_prevalence(annotation.gene)
 
     retrieval_start = perf_counter()
-    records, retracted = await _fetch_papers(_record_pmids(annotation.external_assessment, "fetched_pmids"))
+    external = _record_pmids(annotation.external_assessment, "fetched_pmids")
+    records, retracted = await _fetch_papers(external)
+    retracted |= await _other_retracted(annotation, external)
     strip_retracted_pmids_from_annotation(enriched, retracted)
+    enriched.retracted_pmids = retracted | _recorded_retractions(annotation.external_assessment)
     cited = set(enriched.citations)
     records.sort(key=lambda record: record.pmid not in cited)  # stable: cited papers survive the cap
     records = records[: settings.max_papers_for_synthesis]
@@ -255,7 +289,9 @@ async def enrich_gene_annotation(
     if annotation.external_evidence:
         from src.pipeline.orchestrator import merge_extra_records
 
-        papers, retracted = await _fetch_papers(_record_pmids(annotation.external_evidence, "papers"))
+        external = _record_pmids(annotation.external_evidence, "papers")
+        papers, retracted = await _fetch_papers(external)
+        retracted |= await _other_retracted(annotation, external)
         candidates = _evidence_candidates(annotation.external_evidence, papers)
         if candidates:
             retrieved = {record.pmid for record in records}
@@ -315,6 +351,7 @@ async def enrich_gene_annotation(
     enriched = _merge_enriched_annotation(annotation, enriched)
     if annotation.external_evidence:
         _carry_external_evidence(annotation, enriched, added, retracted)
+        enriched.retracted_pmids = retracted | _recorded_retractions(annotation.external_evidence)
     timings["total"] = _elapsed_ms(total_start)
     enriched.timings_ms = timings
     return enriched

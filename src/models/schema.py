@@ -556,6 +556,9 @@ class GeneAnnotation(BaseModel):
     # The extra papers (OncoTagger EVIDENCE tier) that were new to the retrieved
     # papers; None when no extra paper reached that merge.
     _extra_pmids_added: Optional[List[str]] = PrivateAttr(default=None)
+    # Papers PubMed confirmed as retracted while this annotation was enriched or
+    # its curator override applied. Sent by the enrichment job, not from here.
+    _retracted_pmids: Set[str] = PrivateAttr(default_factory=set)
     # The pre-override pipeline annotation when a curator override was applied,
     # so runs are persisted pipeline-pure (see curation.result_payload_for_storage).
     _pipeline_annotation: Optional["GeneAnnotation"] = PrivateAttr(default=None)
@@ -586,6 +589,15 @@ class GeneAnnotation(BaseModel):
     @symbol_lookup_failed.setter
     def symbol_lookup_failed(self, value: bool) -> None:
         self._symbol_lookup_failed = value
+
+    @property
+    def retracted_pmids(self) -> Set[str]:
+        """Papers confirmed as retracted while producing this annotation."""
+        return self._retracted_pmids
+
+    @retracted_pmids.setter
+    def retracted_pmids(self, value: Set[str]) -> None:
+        self._retracted_pmids = set(value)
 
     @property
     def extra_pmids_added(self) -> Optional[List[str]]:

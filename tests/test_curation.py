@@ -1543,3 +1543,92 @@ def test_enrichment_job_keeps_a_reused_verdict_through_curate_and_revert(client,
     reverted = client.get(url).json()["annotations"][0]
     shown = (reverted["cancer_associated"], reverted["cancer_association_rationale"], reverted["curated"])
     assert shown == ((True, "Pipeline rationale.", False) if run_id == "run-ext" else (False, "Curator's.", True))
+
+
+@pytest.fixture
+def reused_enrichment(monkeypatch):
+    """Enrichment of an OncoTagger verdict whose only paper, 111, is not retracted."""
+    from src.pipeline import enrichment
+
+    async def efetch(pmids, _client, **_kwargs):
+        return [_record(pmid) for pmid in pmids]
+
+    async def synthesize(**_kwargs):
+        return {}
+
+    monkeypatch.setattr(enrichment.literature, "_efetch", efetch)
+    monkeypatch.setattr(enrichment.literature, "_get_ncbi_client", lambda: None)
+    monkeypatch.setattr(enrichment.literature, "find_retracted_pmids", _no_retractions)
+    monkeypatch.setattr(enrichment, "synthesize_gene_annotation", synthesize)
+    monkeypatch.setattr(enrichment, "get_msk_genie_prevalence", lambda gene: None)
+
+
+def test_enrichment_job_reports_a_retraction_only_the_curator_content_has(
+    client, store, monkeypatch, reused_enrichment
+):
+    """222 is a curator's precedent and in no external record, so only the job's
+    retracted_pmids can tell the browser to remove it."""
+    retracted: set = set()
+
+    async def find_retracted(pmids):
+        if retracted == {"down"}:
+            raise ConnectionError("PubMed is down")
+        return retracted & set(pmids)
+
+    monkeypatch.setattr(curation, "find_retracted_pmids", find_retracted)
+    store.overrides[("gene", "ALK", "luad")] = _override(
+        {"therapeutic_precedent": {"precedents": [{"pmid": "222"}]}})
+    original = _pipeline_annotation(external_assessment=_REUSED, retrieved_pmids=["111"])
+    url = client.post("/v1/annotate/enrichment/jobs", json={
+        "annotations": [original.model_dump()], "tumor_types": {"ALK": "LUAD"}}).json()["status_url"]
+
+    for state in (set(), {"down"}):  # nothing to report, or the lookup failed
+        retracted.clear()
+        retracted.update(state)
+        job = _poll(client, url)
+        assert "retracted_pmids" not in job
+        assert job["annotations"][0]["clinical_actionability"]["pmids"] == ["222"]
+
+    retracted.clear()
+    retracted.update({"222", "333"})
+    job = client.get(url).json()
+    (annotation,) = job["annotations"]
+    assert job["retracted_pmids"] == {"ALK": ["222"]}
+    assert annotation["clinical_actionability"] is None and "retracted_pmids" not in annotation
+    assert CURATED_RETRACTED_FLAG in [flag["code"] for flag in annotation["quality_flags"]]
+    assert not annotation["external_assessment"].get("dropped_pmids")
+    schema = client.get("/openapi.json").json()["components"]["schemas"]["EnrichmentJobStatusResponse"]
+    assert not {"retracted_pmids", "tumor_types"} & set(schema["properties"])
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_retractions_of_a_plain_gene_are_reported_only_in_assessment_mode(
+    client, store, monkeypatch, fake_enrichment, enabled
+):
+    """With assessment mode off the response is exactly what it was before."""
+    async def find_retracted(pmids):
+        return {"222"} & set(pmids)
+
+    monkeypatch.setattr(main.settings, "assessment_mode_enabled", enabled)
+    monkeypatch.setattr(curation, "find_retracted_pmids", find_retracted)
+    store.overrides[("gene", "ALK", "")] = _override({"citations": ["222"]}, tumor_type="")
+    url = client.post("/v1/annotate/enrichment/jobs", json={
+        "annotations": [GeneAnnotation(gene="ALK", in_oncokb=True).model_dump()]}).json()["status_url"]
+    job = _poll(client, url)
+    assert job["annotations"][0]["citations"] == []
+    assert job.get("retracted_pmids") == ({"ALK": ["222"]} if enabled else None)
+
+
+def test_an_enrichment_job_read_from_another_pod_keeps_tumor_types_and_retractions(client, store):
+    """Without the tumor type the override would not be found, and the browser would
+    take the uncurated answer for a revert."""
+    store.overrides[("gene", "ALK", "luad")] = _override({"citations": ["333"]})
+    job = main.EnrichmentJobStatusResponse(
+        job_id="j", status="complete", annotations=[_pipeline_annotation(external_assessment=_REUSED)],
+        tumor_types={"ALK": "LUAD"}, retracted_pmids={"ALK": ["222"]},
+    )
+    loaded = main._enrichment_jobs._load(main._enrichment_jobs._dump(job))
+    main._enrichment_jobs.local["j"] = (loaded, float("inf"))
+    served = client.get("/v1/annotate/enrichment/jobs/j").json()
+    assert served["annotations"][0]["curated"] is True and served["annotations"][0]["citations"] == ["333"]
+    assert served["retracted_pmids"] == {"ALK": ["222"]} and "tumor_types" not in served

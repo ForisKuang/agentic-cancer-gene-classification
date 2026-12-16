@@ -226,10 +226,11 @@ function replaceCurationRecord(subject, next) {
   if (!findCurationRecord(subject, result)) return false;
   const id = curationSubjectId(subject);
   const field = curationRecordList(subject.type);
+  const record = subject.type === "gene" ? withoutKnownRetractions(next) : next;
   state.currentResult = {
     ...result,
     [field]: result[field].map((item) =>
-      curationSubjectId(curationRecordSubject(subject.type, item, result)) === id ? next : item
+      curationSubjectId(curationRecordSubject(subject.type, item, result)) === id ? record : item
     ),
   };
   return true;
@@ -305,7 +306,8 @@ function reconcileAnnotationResult(previous, next) {
     ...next,
     annotations: (next.annotations || []).map((annotation) => {
       const subject = geneCurationSubject(annotation, next);
-      return reconcileCuratedRecord(subject, findCurationRecord(subject, previous), annotation);
+      return withoutKnownRetractions(
+        reconcileCuratedRecord(subject, findCurationRecord(subject, previous), annotation));
     }),
     fusion_evidence: reconcileFusionEvidence(previous?.fusion_evidence, next.fusion_evidence),
   };

@@ -84,6 +84,8 @@ const state = {
     allowedDomains: [],
   },
   enrichmentByGene: new Map(),
+  // gene -> Set of PMIDs the server confirmed as retracted, for the displayed run.
+  retractedByGene: new Map(),
   // Breakpoint fields from the most recent submission, keyed by the exact
   // fusion string as submitted (matches GeneAnnotation.fusions entries) —
   // needed by the on-demand /v1/fusion-context lookup, since breakpoint
@@ -1131,6 +1133,9 @@ async function pollAnnotationJob(statusUrl) {
     // completed result is first rendered, so its timed-out/failed keys stay.
     if (status.result?.run_id) adoptOpenEvidenceRunId(status.job_id, status.result.run_id);
 
+    // Until now the previous run was still on screen and could be expanded.
+    if (firstStatus) invalidateEnrichments();
+    firstStatus = false;
     const partial = reconcileAnnotationResult(state.currentResult, status.result || {
       run_id: status.job_id,
       timestamp: "",
@@ -1143,9 +1148,6 @@ async function pollAnnotationJob(statusUrl) {
       fusion_evidence: state.currentResult?.fusion_evidence || [],
       timings_ms: status.timings_ms || {},
     });
-    // Until now the previous run was still on screen and could be expanded.
-    if (firstStatus) invalidateEnrichments();
-    firstStatus = false;
     state.currentResult = partial;
     renderAnnotationResult(partial);
     updateExportState({ annotationExportDisabled: status.status !== "complete" });
@@ -1703,7 +1705,7 @@ async function retryFailedAnnotations(kind) {
     });
     state.currentResult = {
       ...state.currentResult,
-      annotations: merged,
+      annotations: merged.map(withoutKnownRetractions),
       genes_annotated: merged.length,
     };
     state.annotationRetryStatus = null;
@@ -1843,8 +1845,8 @@ async function pollFusionEvidenceJob(
 // Enrichment adds to genes already shown; it never adds a gene. `polled` is the
 // curated version on screen when the response was asked for (shownCuratedVersion).
 function mergeAnnotations(existing, enriched, polled = null) {
-  const byGene = new Map((existing || []).map((annotation) => [annotation.gene, annotation]));
-  (enriched || []).forEach((annotation) => {
+  const byGene = new Map((existing || []).map((annotation) => [annotation.gene, withoutKnownRetractions(annotation)]));
+  (enriched || []).map(withoutKnownRetractions).forEach((annotation) => {
     const previous = byGene.get(annotation.gene);
     if (!previous) return;
     if (previous.external_assessment) {
@@ -1862,12 +1864,10 @@ function mergeAnnotations(existing, enriched, polled = null) {
 }
 
 // A reused OncoTagger verdict only gains the lazy fields still missing here;
-// nothing shown is replaced. The exception is a paper the server found retracted
-// (a confirmed curator revert is handled before this, in mergeAnnotations).
+// nothing shown is replaced. Retracted papers are already gone from both records,
+// and a confirmed curator revert is handled before this (see mergeAnnotations).
 function fillReusedVerdict(previous, incoming) {
-  const known = new Set(retractedPmids(previous.external_assessment));
-  const retracted = retractedPmids(incoming.external_assessment).filter((pmid) => !known.has(pmid));
-  const filled = retracted.length ? withoutRetractedPapers(previous, incoming, new Set(retracted)) : { ...previous };
+  const filled = { ...previous };
   const curated = new Set([...(previous.curated_fields || []), ...(incoming.curated_fields || [])]);
   ["supporting_quotes", "evidence_cards", ...lazyAnnotationFields].forEach((field) => {
     if (curated.has(field)) return;
@@ -1877,55 +1877,108 @@ function fillReusedVerdict(previous, incoming) {
   return filled;
 }
 
-function retractedPmids(record) {
-  return (record?.dropped_pmids || []).filter((item) => item.reason === "retracted").map((item) => item.pmid);
+// Adds an enrichment response's confirmed retractions ({ gene: [pmid] }) to those
+// already known for the displayed run. They are never forgotten while it is shown.
+function rememberRetractions(byGene) {
+  Object.entries(byGene || {}).forEach(([gene, pmids]) => {
+    state.retractedByGene.set(gene, new Set([...(state.retractedByGene.get(gene) || []), ...pmids]));
+  });
 }
 
-// Mirrors strip_retracted_pmids_from_annotation in src/pipeline/result_sanitizer.py:
-// every field that can list a paper.
-function withoutRetractedPapers(annotation, incoming, retracted) {
-  const next = {
-    ...annotation,
-    external_assessment: incoming.external_assessment,
-    clinical_actionability: actionabilityWithoutPapers(annotation.clinical_actionability, retracted),
+// Every gene record put on screen goes through this, so a response or a saved
+// run from before the retraction was known can't bring the paper back.
+function withoutKnownRetractions(annotation) {
+  return withoutRetractedPapers(annotation, state.retractedByGene.get(annotation?.gene) || new Set());
+}
+
+// The browser's strip_retracted_pmids_from_annotation (src/pipeline/result_sanitizer.py),
+// plus what apply_override (src/pipeline/curation.py) does for curated content. A new
+// field that lists papers belongs in both; tests/test_frontend_oncotagger_ui.py compares
+// them. Returns `annotation` itself when it lists none of the `retracted` papers.
+function withoutRetractedPapers(annotation, retracted) {
+  if (!annotation || !retracted.size) return annotation;
+  const gone = (pmid) => retracted.has(String(pmid));
+  const next = { ...annotation };
+  let changed = false;
+  const keep = (target, field, isGone) => {
+    if (!Array.isArray(target[field])) return;
+    const left = target[field].filter((item) => !isGone(item));
+    if (left.length === target[field].length) return;
+    target[field] = left;
+    changed = true;
   };
-  ["citations", "retrieved_pmids"].forEach((field) => {
-    next[field] = (annotation[field] || []).filter((pmid) => !retracted.has(pmid));
+  const byPmid = (item) => gone(item.pmid);
+  ["citations", "retrieved_pmids"].forEach((field) => keep(next, field, gone));
+  ["supporting_quotes", "evidence_cards", "retrieval_ranking"].forEach((field) => keep(next, field, byPmid));
+
+  if (annotation.clinical_actionability) {
+    const actionability = { ...annotation.clinical_actionability };
+    keep(actionability, "pmids", gone);
+    // A score component rests on all its papers, so it goes with any of them.
+    keep(actionability, "score_components", (component) => (component.pmids || []).some(gone));
+    keep(actionability, "evidence", byPmid);
+    // A curator's precedent is not shown once none of its papers is left.
+    next.clinical_actionability = actionability.curated && !actionability.pmids?.length ? null : actionability;
+  }
+
+  ["external_assessment", "external_evidence"].forEach((field) => {
+    if (!annotation[field]) return;
+    const record = { ...annotation[field] };
+    const obtained = uniqueValues([...(record.fetched_pmids || []), ...(record.papers || []).map((paper) => paper.pmid)]);
+    ["fetched_pmids", "unused_pmids"].forEach((list) => keep(record, list, gone));
+    keep(record, "papers", byPmid);
+    if (Array.isArray(record.levels)) {
+      record.levels = record.levels.map((item) => {
+        const level = { ...item };
+        keep(level, "supporting_ids", (source) => source.type === "pmid" && gone(source.id));
+        return level;
+      });
+    }
+    const dropped = obtained.filter(gone).map((pmid) => ({ pmid, reason: "retracted" }));
+    if (dropped.length) record.dropped_pmids = [...(record.dropped_pmids || []), ...dropped];
+    next[field] = record;
   });
-  ["supporting_quotes", "evidence_cards", "retrieval_ranking"].forEach((field) => {
-    next[field] = (annotation[field] || []).filter((item) => !retracted.has(item.pmid));
-  });
-  const codes = new Set((annotation.quality_flags || []).map((flag) => flag.code));
-  next.quality_flags = [
-    ...(annotation.quality_flags || []).map((flag) => newerEvidenceFlagWithoutPapers(flag, retracted)).filter(Boolean),
-    ...(incoming.quality_flags || []).filter((flag) =>
-      RETRACTION_FLAG_CODES.includes(flag.code) && !codes.has(flag.code)),
-  ];
-  if (!next.citations.length && incoming.insufficient_evidence) next.insufficient_evidence = true;
+
+  next.quality_flags = (annotation.quality_flags || [])
+    .map((flag) => newerEvidenceFlagWithoutPapers(flag, retracted)).filter(Boolean);
+  if (!changed && next.quality_flags.every((flag, index) => flag === annotation.quality_flags[index])
+    && next.quality_flags.length === (annotation.quality_flags || []).length) return annotation;
+  explainRetractions(annotation, next, gone);
   return next;
 }
 
-// The flags that say why papers are gone.
-const RETRACTION_FLAG_CODES = [
-  "retracted_citations_removed", "no_verified_citations", "curated_retracted_pmids_removed",
-];
-
-function actionabilityWithoutPapers(actionability, retracted) {
-  if (!actionability) return actionability;
-  const pmids = (actionability.pmids || []).filter((pmid) => !retracted.has(pmid));
-  // A curator-verified precedent is not shown once none of its papers is left.
-  if (actionability.curated && !pmids.length) return null;
-  return {
-    ...actionability,
-    pmids,
-    // A score component rests on all its papers, so it goes with any of them.
-    score_components: (actionability.score_components || []).filter(
-      (component) => !(component.pmids || []).some((pmid) => retracted.has(pmid))),
-    evidence: (actionability.evidence || []).filter((item) => !retracted.has(item.pmid)),
+// Adds the flags the server adds for papers missing from `next`.
+function explainRetractions(annotation, next, gone) {
+  const flag = (code, label, detail) => {
+    if (next.quality_flags.some((item) => item.code === code)) return;
+    next.quality_flags.push({ code, label, severity: "critical", detail });
   };
+  const cited = (annotation.citations || []).filter(gone).sort();
+  if (cited.length) {
+    flag("retracted_citations_removed", "Retracted citations removed", `Removed retracted PMID(s): ${cited.join(", ")}.`);
+  }
+  if (cited.length && !next.citations.length) {
+    next.insufficient_evidence = true;
+    flag("no_verified_citations", "No verified citations",
+      "All previously cited PMIDs were removed by the retraction guard.");
+  }
+  // A curator made the call, so it is not undetermined.
+  if (curatedCall(annotation) !== null) next.insufficient_evidence = false;
+  const sections = new Set(annotation.curated_fields || []);
+  const curated = uniqueValues([
+    ...(sections.has("citations") ? annotation.citations || [] : []),
+    ...["evidence_cards", "supporting_quotes"]
+      .flatMap((field) => (sections.has(field) ? annotation[field] || [] : [])).map((item) => item.pmid),
+    ...(sections.has("therapeutic_precedent") ? annotation.clinical_actionability?.pmids || [] : []),
+  ]).filter(gone).sort();
+  if (curated.length) {
+    flag("curated_retracted_pmids_removed", "Retracted PMIDs removed from curated content",
+      `Removed retracted PMID(s) from the curator's version: ${curated.join(", ")}.`);
+  }
 }
 
-// This flag links the PMIDs in its text. Null when none is left.
+// This flag's text lists papers, which the card links. Only papers already known
+// to be retracted are taken out of it. Null when none is left.
 function newerEvidenceFlagWithoutPapers(flag, retracted) {
   if (flag.code !== "newer_pipeline_evidence") return flag;
   const pmids = curationNewerPmids(flag);
@@ -1949,6 +2002,7 @@ function canEnrichAnnotation(annotation) {
 // response is about an annotation that is no longer shown, so it is dropped.
 function invalidateEnrichments() {
   state.enrichmentByGene = new Map();
+  state.retractedByGene = new Map();
 }
 
 async function enrichAnnotationOnDemand(annotation, label = "details") {
@@ -2022,6 +2076,7 @@ async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false)
       throw new Error(status.error || "Enrichment job failed");
     }
 
+    rememberRetractions(status.retracted_pmids);
     const annotations = status.annotations || [];
     if (annotations.length) {
       state.currentResult = {

@@ -330,7 +330,11 @@ assessment mode is on or off, they are left out of the OpenAPI schema. Their sha
 Lazy enrichment (`POST /v1/annotate/enrichment/jobs`) only fills the missing fields of a reused
 verdict, from the same papers; nothing already there is replaced. For both kinds of gene it fetches
 OncoTagger's papers again: one that is now retracted is removed as above, and if any other is missing
-the job fails, the annotation stays as it was and it can be retried. If the annotation sent carries
+the job fails, the annotation stays as it was and it can be retried. The job status also carries
+`retracted_pmids` (`{gene: [pmid]}`): every paper confirmed as retracted for that gene, whether it was
+OncoTagger's, ACGC's own or a curator's. It is left out when there is none. A failed lookup confirms
+nothing, so it removes nothing. A client that keeps an annotation across responses should remove these
+papers from everything it shows. If the annotation sent carries
 curated content, send the optional `run_id` of its saved run too, so the job can go back to the
 original. Without it the curated sections stay as sent, still marked as curated.
 
