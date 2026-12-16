@@ -140,12 +140,14 @@ SCORE_HEADER_VARIANTS: Tuple[Dict[str, str], ...] = (
         "central_score": "central_score_v10",
     },
 )
-# A score column of any version: a score stem, in any case, that ends there or goes on
-# with a separator, a digit or a "v" ("central_score-new", "s1_score.2", "centralVNext").
-# The bare stem "central" is also a plain word, so after a separator it needs the digit or
-# "v" too: "central_nervous_system" is unrelated. So is a longer word ("central_scorer").
+# A score column of any version, in any case. A *_score stem ends there or goes on with a
+# separator, a digit or a "v" ("central_score-new", "s1_score.2"). The bare stem "central" is
+# also a plain word, so after any separators only the end, a digit, or v / ver / version
+# followed by the end, a digit or a final "next" makes it one ("central.2", "centralVNext");
+# any other word is unrelated ("central_vein", "central_verified", "central_scorer").
 _SCORE_SHAPED_RE = re.compile(
-    r"(?:stream[12]|s[12]|central)[\W_]*score(?:$|[\W_0-9v])|central[\W_]*(?:$|[0-9v])",
+    r"(?:stream[12]|s[12]|central)[\W_]*score(?:$|[\W_0-9v])"
+    r"|central[\W_]*(?:$|[0-9]|v(?:er(?:sion)?)?[\W_]*(?:$|[0-9]|next$))",
     re.IGNORECASE,
 )
 _SCORE_NULLS = frozenset({"", "na", "nan"})
