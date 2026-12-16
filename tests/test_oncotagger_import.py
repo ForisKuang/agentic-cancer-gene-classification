@@ -1125,6 +1125,7 @@ V10_COLUMNS = "gene\tstream1_score_v10\tstream2_score_v10\tcentral_score_v10"
             for suffix in ("-v11", ".2", "VNext", "_vnext", " v11", "11", "__V11", "-2026")
         ),
         "Central", "S1_Score", "central-score-v11",
+        "central_", "central2", "central_V_11", "central_version_11", "central_ver.2", "central_v",
     ],
 )
 def test_a_score_column_of_another_version_is_rejected(tmp_path, extra):
@@ -1133,6 +1134,19 @@ def test_a_score_column_of_another_version_is_rejected(tmp_path, extra):
     with pytest.raises(oi.OncoTaggerExportError) as excinfo:
         _convert(build_tarball(tmp_path, mutate=change))
     assert f"unsupported score columns ({extra})" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "central_variant_count", "central_validation_status", "central_vein", "central_verified",
+        "central_versioned", "central_nervous_system", "central_scorer",
+    ],
+)
+def test_a_word_after_central_is_not_a_version(tmp_path, extra):
+    change = _scores_mutation(lambda data: _replace_header(data, f"{V10_COLUMNS}\t{extra}"))
+    scores = _scored(build_tarball(tmp_path, mutate=change))
+    assert scores["SYNTHOT1"] == oi.GeneScores(0.9123, 0.8876, 0.93456789)
 
 
 def test_unrelated_columns_beside_the_v10_scores_are_accepted(tmp_path):
