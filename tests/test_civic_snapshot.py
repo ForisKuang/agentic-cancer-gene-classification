@@ -397,11 +397,14 @@ def test_default_config_inert_and_app_does_not_import_civic_index():
     assert cfg.civic_evidence_enabled is False
     assert cfg.civic_index_path.endswith(".sqlite")
 
-    # Verify no application module under src/ imports civic_index
+    # Verify no application module under src/ imports civic_index (except src/pipeline/civic.py)
     src_dir = REPO_ROOT / "src"
     importers = []
     for py_file in src_dir.rglob("*.py"):
-        if py_file.name == "civic_index.py":
+        if py_file.relative_to(REPO_ROOT).as_posix() in {
+            "src/pipeline/civic_index.py",
+            "src/pipeline/civic.py",
+        }:
             continue
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
@@ -412,7 +415,7 @@ def test_default_config_inert_and_app_does_not_import_civic_index():
                 or any(a.name == "civic_index" for a in node.names)
             ):
                 importers.append(str(py_file.relative_to(REPO_ROOT)))
-    assert importers == [], f"Unexpected civic_index imports in PR 1: {importers}"
+    assert importers == [], f"Unexpected civic_index imports: {importers}"
 
     # Verify importing src.main in a fresh interpreter does not import src.pipeline.civic_index
     result = subprocess.run(
