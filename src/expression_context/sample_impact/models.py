@@ -89,7 +89,7 @@ class Mutation(SingleGene):
             "y": "Y",
             "chrx": "chrX",
             "chry": "chrY",
-        }.get(value, value)
+        }.get(value.lower(), value)
 
     vaf: Fraction | None = None
     chromosome: Text | None = None
@@ -220,10 +220,10 @@ class SV(Alteration):
         # supplied the higher-priority frame and the original no longer wins.
         self.frame_conflict = self.frame_conflict or len(evidence - {"unknown"}) > 1
         self.frame = max(evidence, key=FRAME_PRIORITY.index)
-        if unclear:
-            self.oncokb.caution = "frame_wording_unclear"
-        elif self.frame in ("out_of_frame", "antisense", "mid_exon"):
+        if self.frame in ("out_of_frame", "antisense", "mid_exon"):
             self.oncokb.caution = self.frame
+        elif unclear:
+            self.oncokb.caution = "frame_wording_unclear"
         else:
             self.oncokb.caution = None
         return self

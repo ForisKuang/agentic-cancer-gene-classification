@@ -828,7 +828,17 @@ def test_cdkn2a_allowlist(paired, outbound, monkeypatch):
 
     monkeypatch.setattr(paired.service, "gene_mapper", mapper)
     blocked = ["p14-ARF", "ARF", "CDKN2A-p14ARF", "p14", "p19ARF", "CDKN2A.p14ARF", "OTHER", "BRAF"]
-    allowed = ["", "CDKN2A", "p16", "INK4A", "p16INK4A", "CDKN2Ap16INK4A", "CDKN2", "MLM"]
+    allowed = [
+        "",
+        "CDKN2A",
+        "p16",
+        "INK4A",
+        "p16-INK4A",
+        "p16INK4A",
+        "CDKN2Ap16INK4A",
+        "CDKN2",
+        "MLM",
+    ]
     rows = [
         "Hugo_Symbol\tEntrez_Gene_Id\tTumor_Sample_Barcode\tHGVSp_Short\tVariant_Classification"
     ]
@@ -909,8 +919,66 @@ def test_retryable_failures(paired, outbound, monkeypatch, status):
 
 def test_missing_and_lowercase_chromosomes(paired, outbound):
     rows = [MAF.splitlines()[0]] + [
-        MAF.splitlines()[-1].replace("\t7\t", f"\t{v}\t") for v in ["NA", ".", "", "x", "y"]
+        MAF.splitlines()[-1].replace("\t7\t", f"\t{v}\t")
+        for v in ["NA", ".", "", "x", "y", "CHRX", "CHRY"]
     ]
     calls = put(paired, {"maf": ("x", "\n".join(rows))}).json()["mutations"]["findings"]
-    assert [c["chromosome"] for c in calls] == [None, None, None, "X", "Y"]
-    assert len(outbound[0]) == 5
+    assert [c["chromosome"] for c in calls] == [None, None, None, "X", "Y", "chrX", "chrY"]
+    assert len(outbound[0]) == 7
+
+
+@pytest.mark.parametrize(
+    "base,arf,p16,expected",
+    [
+        ("NA", -2, -2, "deletion"),
+        ("NA", 2, 2, "amplification"),
+        ("NA", -2, "NA", "p14arf_reading_frame"),
+        ("NA", -2, 0, "conflicting"),
+        (-2, -2, "NA", "deletion"),
+    ],
+)
+def test_cdkn2a_cna_contributors(paired, outbound, base, arf, p16, expected):
+    text = f"Hugo_Symbol\t{DNA}\nCDKN2A\t{base}\nCDKN2Ap14ARF\t{arf}\nCDKN2Ap16INK4A\t{p16}"
+    response = put(paired, {"cna": ("x", text)})
+    for r in (response, paired.client.get(paired.url)):
+        (call,) = r.json()["cnas"]["findings"]
+        assert call["gene"] == "CDKN2A"
+        if expected in ("deletion", "amplification"):
+            assert call["change"] == expected and call["oncokb"]["status"] == "annotated"
+            assert outbound == [
+                [
+                    dict(
+                        gene={"hugoSymbol": "CDKN2A"},
+                        copyNameAlterationType=expected.upper(),
+                        tumorType="BRCA",
+                    )
+                ]
+            ]
+        else:
+            assert not outbound and call["oncokb"]["reason"] == expected
+            if expected == "conflicting":
+                assert call["change"] == "conflicting"
+
+
+def test_strong_frame_caution(paired, outbound):
+    rows = [
+        ("out_of_frame", "In-frame fusion, no frameshift", "out_of_frame"),
+        ("unknown", "Antisense fusion, not predicted to be in frame", "antisense"),
+        ("unknown", "mid-exon, frame unclear", "mid_exon"),
+        ("in_frame", "frame unclear", "frame_wording_unclear"),
+    ]
+    svs = [dict(gene1="EML4", gene2="ALK", frame=f, description=d) for f, d, _ in rows]
+    response = put(paired, doc=DOC | dict(svs=dict(status="assessed", findings=svs)))
+    for r in (response, paired.client.get(paired.url)):
+        annotations = [s["oncokb"] for s in r.json()["svs"]["findings"]]
+        assert [a["caution"] for a in annotations] == [c for _, _, c in rows]
+        assert all(a["highest_sensitive_level"] == "LEVEL_1" for a in annotations)
+
+
+def test_retired_arf_names(paired, outbound):
+    rows = [MAF.splitlines()[0]] + [
+        MAF.splitlines()[-1].replace("BRAF", g) for g in ("NARFL", "ARF4L")
+    ]
+    calls = put(paired, {"maf": ("x", "\n".join(rows))}).json()["mutations"]["findings"]
+    assert [c["source_gene"] for c in calls] == ["NARFL", "ARF4L"]
+    assert [q["gene"]["hugoSymbol"] for q in outbound[0]] == ["CIAO3", "ARL4D"]

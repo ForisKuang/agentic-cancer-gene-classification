@@ -38,11 +38,12 @@ def cdkn2a_reason(source: str, target: str | None) -> str | None:
     if (
         not key
         or key == "CDKN2A"
-        or key in P16 | {"P16", "INK4A"}
+        or key in P16 | {"P16", "INK4A", "P16-INK4A"}
         or (target == "CDKN2A" and _previous().get(key) == "CDKN2A")
     ):
         return None
-    if target == "CDKN2A" or key not in GENES:
+    resolved = canonical(key)
+    if target == "CDKN2A" or resolved == "CDKN2A" or resolved not in GENES:
         if "ARF" in key or "P14" in key:
             return "p14arf_reading_frame"
         if target == "CDKN2A":

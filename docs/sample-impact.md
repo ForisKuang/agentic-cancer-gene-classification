@@ -49,7 +49,7 @@ empty list is negative. Missing metrics are never zero.
   `protein_change`, `vaf` (0–1), `chromosome`, `genome_build`, `start` and `end`
   (positive integers). Origin is somatic, germline or unknown. The count of
   excluded Wildtype, LOH and None MAF rows is `mutations.excluded_count`.
-  Chromosomes 23 and 24 and lowercase x and y normalize to X and Y. Empty, NA and dot mean missing. NCBI_Build supplies genome_build.
+  Chromosomes 23 and 24 and lowercase x and y normalize to X and Y. CHRX and CHRY normalize to chrX and chrY. Empty, NA and dot mean missing. NCBI_Build supplies genome_build.
   Empty and NA protein changes are missing. For TERT MAF rows classified
   as `5'Flank`, a missing change becomes `Promoter`. The OncoKB query uses
   [the annotator’s exact TERT alteration, `Promoter Mutation`](https://github.com/oncokb/oncokb-annotator/blob/77521cd2fc568422d87d84b73c24ca65b670a8e4/test_Annotation.py).
@@ -58,6 +58,8 @@ empty list is negative. Missing metrics are never zero.
   and `deletion`. A discrete −1.5 also means deletion and retains its value.
   A numeric value must agree with its call. Zero (`neutral`) establishes
   coverage. Ignore NA (`not_assessed`) rows. All NA leaves coverage unknown.
+  A CDKN2A CNA supported only by p14ARF stays local. A matching CDKN2A
+  or p16 call allows annotation of the merged call. NA rows do not count.
   Repeated literal symbols are errors. Different symbols for one gene merge
   independently of order. Equal calls collapse, including −1.5 and −2.
   One alteration takes precedence over placeholder zeros. The Samples tab
@@ -80,7 +82,8 @@ empty list is negative. Missing metrics are never zero.
   “not in frame” and “non in-frame” mean out of frame. Mixed or otherwise
   negated wording adds a visible `frame_wording_unclear` caution without
   conflicting with a structured frame. With no other evidence the frame is unknown.
-  Display that caution with any level. Same-gene SVs retain their reported
+  An effective out_of_frame, antisense or mid_exon caution takes precedence
+  over unclear wording. Display that caution with any level. Same-gene SVs retain their reported
   type locally and use DELETION with functionalFusion false in OncoKB, per
   [the official annotator](https://github.com/oncokb/oncokb-annotator/blob/77521cd2fc568422d87d84b73c24ca65b670a8e4/AnnotatorCore.py#L2017).
   For other reported types, `queried_as_deletion` adds a caution beside the level.
@@ -107,9 +110,9 @@ rejected with the line number. Mapped symbols retain `source_gene`,
 `source_gene1` or `source_gene2`, or `coverage_sources` for mapped zeros.
 An approved symbol with a contradictory resolved Entrez ID stays local
 (`gene_id_mismatch`). For mutations and either SV partner, Entrez 1029
-accepts only a missing symbol, CDKN2A, explicit p16/INK4A names or recorded
+accepts only a missing symbol, CDKN2A, explicit p16/INK4A names (including p16-INK4A) or recorded
 HGNC previous symbols. Other names remain local with `gene_id_mismatch`
-or `p14arf_reading_frame` for ARF or p14 names. A single such partner
+or `p14arf_reading_frame` for ARF or p14 names. Retired symbols resolving to other genes, such as NARFL and ARF4L, retain their HGNC mapping. A single such partner
 prevents annotation of the entire SV.
 Unsupported symbols, chromosomes and protein changes
 remain local with a reason. The protein field accepts up to 16,384 characters
