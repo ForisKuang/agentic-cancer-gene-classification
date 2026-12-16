@@ -1,4 +1,4 @@
-"""Upload flow, retention purge and the (later) analysis hook for sample runs."""
+"""Upload flow, retention purge and the analysis hook for sample runs."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Protocol, Tuple
 
 from src.expression_context.sample_runs.cancer_types import cancer_type_names, resolve_cancer_type
 from src.expression_context.sample_runs.gene_map import GeneMapper
@@ -27,6 +27,9 @@ from src.expression_context.sample_runs.parser import (
 )
 from src.expression_context.sample_runs.storage import SampleStorage, sha256_hex
 from src.expression_context.sample_runs.store import COLUMN_LIMITS, PageKey, SampleRunStore
+
+if TYPE_CHECKING:
+    from src.expression_context.sample_analysis.runner import SampleAnalysisRunner
 
 logger = logging.getLogger(__name__)
 
@@ -54,11 +57,11 @@ def _now() -> datetime:
 
 
 async def enqueue_analysis(run_id: str) -> None:
-    """Hook for sample analysis (a later change).
+    """The analysis hook of a service built without an analysis runner.
 
-    Called once a run is stored with status ``uploaded``. Deliberately a no-op
-    today: the run stays ``uploaded``. The analysis change will move the run to
-    ``analyzing`` and then ``done``/``failed`` (``SampleRunStore.set_status``).
+    Called once a run is stored with status ``uploaded``; the run stays so.
+    With a runner the hook is ``SampleAnalysisRunner.enqueue``, which moves the
+    run to ``analyzing`` and then ``done``/``failed``.
     """
     return None
 
@@ -117,7 +120,8 @@ class SampleRunService:
         retention_days: int = 0,
         min_genes: Optional[int] = None,
         min_mapped_genes: int = MIN_MAPPED_GENES,
-        analysis_hook: Callable[[str], Awaitable[None]] = enqueue_analysis,
+        analysis: Optional[SampleAnalysisRunner] = None,
+        analysis_hook: Optional[Callable[[str], Awaitable[None]]] = None,
         clock: Callable[[], datetime] = _now,
         purge_interval_seconds: float = PURGE_INTERVAL_SECONDS,
         purge_page_size: int = PURGE_PAGE_SIZE,
@@ -132,7 +136,9 @@ class SampleRunService:
         self.retention_days = retention_days
         self.min_genes = min_genes
         self.min_mapped_genes = min_mapped_genes
-        self.analysis_hook = analysis_hook
+        # Started and closed with this service.
+        self.analysis = analysis
+        self.analysis_hook = analysis_hook or (analysis.enqueue if analysis else enqueue_analysis)
         self.clock = clock
         self.purge_interval_seconds = purge_interval_seconds
         self.purge_page_size = purge_page_size
@@ -151,8 +157,12 @@ class SampleRunService:
         # purges expired runs.
         if self._purge_task is None:
             self._purge_task = asyncio.get_running_loop().create_task(self._purge_forever())
+        if self.analysis is not None:
+            self.analysis.start()
 
     async def aclose(self) -> None:
+        if self.analysis is not None:
+            await self.analysis.aclose()
         if self._purge_task is not None:
             self._purge_task.cancel()
             await asyncio.gather(self._purge_task, return_exceptions=True)

@@ -84,6 +84,9 @@ async def _default_service_factory(app: Any, settings: ExpressionContextSettings
 
 
 async def _default_samples_factory(app: Any, settings: ExpressionContextSettings, service: Any) -> Any:
+    from src.expression_context.sample_analysis.reference import ReferenceProvider
+    from src.expression_context.sample_analysis.runner import SampleAnalysisRunner
+    from src.expression_context.sample_analysis.store import MySQLAnalysisStore
     from src.expression_context.sample_runs.gene_map import MySQLGeneMapSource
     from src.expression_context.sample_runs.service import SampleRunService
     from src.expression_context.sample_runs.storage import SampleStorage
@@ -92,9 +95,17 @@ async def _default_samples_factory(app: Any, settings: ExpressionContextSettings
     pool = service.store.pool  # the module's pool; owned and closed by the service
     store = MySQLSampleRunStore(pool)
     await store.ensure_schema()
+    storage = SampleStorage(settings.samples_dir)
     return SampleRunService(
         store=store,
-        storage=SampleStorage(settings.samples_dir),
+        storage=storage,
+        analysis=SampleAnalysisRunner(
+            runs=store,
+            store=MySQLAnalysisStore(pool),
+            storage=storage,
+            reference=ReferenceProvider(settings.samples_reference_dir),
+            concurrency=settings.samples_analysis_concurrency,
+        ),
         catalog=service.catalog,
         gene_maps=MySQLGeneMapSource(pool),
         max_upload_bytes=settings.samples_max_upload_bytes,
@@ -123,6 +134,7 @@ def register_expression_context(
     app.include_router(router)
     app.include_router(page_router)
     if settings.samples_enabled:
+        from src.expression_context.sample_analysis.router import router as analysis_router
         from src.expression_context.sample_runs.router import router as samples_router
 
         from src.expression_context.sample_impact.router import router as impact_router
@@ -130,6 +142,7 @@ def register_expression_context(
         app.state.impact_oncokb_enabled = settings.impact_oncokb_enabled
         app.include_router(impact_router)
         app.include_router(samples_router)
+        app.include_router(analysis_router)
     app.add_middleware(NavLinkMiddleware, nav_tab_enabled=settings.nav_tab_enabled)
 
     inner_lifespan = app.router.lifespan_context

@@ -429,11 +429,15 @@ All created by the module, only when enabled; dropped on removal.
   `report_json`, `status` (`uploaded|analyzing|done|failed`; analysis only),
   `original_filename`, `original_path`, `normalized_path`, `sha256`,
   `normalized_sha256`, `size_bytes`, `created_at`, `updated_at`,
-  `deletion_requested_at` (pending-deletion marker, separate from `status`).
+  `deletion_requested_at` (pending-deletion marker, separate from `status`),
+  and for the analysis `analysis_attempt` (the attempt that owns an
+  `analyzing` run), `analysis_lease_at` (its last heartbeat) and
+  `analysis_result` (the published result's generation).
   `MySQLSampleRunStore.ensure_schema` runs at startup and is idempotent: it
-  creates the table, adds `deletion_requested_at` and the paging indexes to a
-  table created by an earlier version, and turns legacy `status='deleting'`
-  rows into pending deletions (marker set, status reset to `uploaded`).
+  creates the table, adds `deletion_requested_at`, the paging indexes and the
+  `analysis_*` columns to a table created by an earlier version, and turns
+  legacy `status='deleting'` rows into pending deletions (marker set, status
+  reset to `uploaded`).
 
 ## Settings
 
@@ -469,10 +473,10 @@ storage at that path** (e.g. one ReadWriteMany volume): a run's row and its
 files must be visible to whichever pod serves a download or a delete, and a
 pod that can't see a run's directory would treat it as already removed. Code: `src/expression_context/sample_runs/`.
 Curators and admins upload one sample's gene-level RNA-seq expression; the
-file is validated, normalized to `{HGNC symbol → TPM}` and stored. **Analysis
-is a later change**: runs stay `uploaded`, and
-`sample_runs.service.enqueue_analysis(run_id)` is a documented no-op hook the
-analysis change will implement (moving runs to `analyzing` → `done|failed`).
+file is validated, normalized to `{HGNC symbol → TPM}` and stored, then analyzed
+in the background (`uploaded` → `analyzing` → `done|failed`) if
+`EXPRESSION_CONTEXT_SAMPLES_REFERENCE_DIR` names a valid reference bundle; without
+one, runs stay `uploaded`. See `rna-sample-analysis.md`.
 
 API (all routes need application auth **on** and a signed-in, active curator or
 admin — `require_sample_curator`; with `AUTH_ENABLED=false` ACGC hands every
@@ -493,7 +497,7 @@ are `Cache-Control: no-store`):
 
 Browser (cookie) writes need same-origin evidence (`Sec-Fetch-Site` or a
 matching `Origin`/`Referer`), as the batch endpoints do; API keys are exempt.
-The module adds no dependency: the multipart body is read by a small
+Uploading adds no dependency (the analysis needs NumPy): the multipart body is read by a small
 stdlib reader with a hard size cap (chunked bodies included); a part ends only
 at a complete delimiter line (`--boundary`, optional padding, CRLF) and the
 body closes only at `--boundary--` followed by optional padding and CRLF or
