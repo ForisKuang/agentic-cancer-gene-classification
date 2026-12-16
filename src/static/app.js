@@ -524,6 +524,7 @@ function clearQueue() {
 function clearResults() {
   invalidateFusionEvidenceJobs();
   invalidateEnrichments();
+  forgetRetractions();
   invalidateAnnotationRetryJobs();
   resetFusionEvidenceSections();
   resetGeneIndexFilters();
@@ -1134,7 +1135,10 @@ async function pollAnnotationJob(statusUrl) {
     if (status.result?.run_id) adoptOpenEvidenceRunId(status.job_id, status.result.run_id);
 
     // Until now the previous run was still on screen and could be expanded.
-    if (firstStatus) invalidateEnrichments();
+    if (firstStatus) {
+      invalidateEnrichments();
+      forgetRetractions();
+    }
     firstStatus = false;
     const partial = reconcileAnnotationResult(state.currentResult, status.result || {
       run_id: status.job_id,
@@ -2002,6 +2006,11 @@ function canEnrichAnnotation(annotation) {
 // response is about an annotation that is no longer shown, so it is dropped.
 function invalidateEnrichments() {
   state.enrichmentByGene = new Map();
+}
+
+// The known retractions belong to the run on screen. Called only where another
+// run (or none) actually takes its place, never for a submission that may fail.
+function forgetRetractions() {
   state.retractedByGene = new Map();
 }
 
@@ -2173,6 +2182,7 @@ async function loadSharedRun() {
     }
     invalidateFusionEvidenceJobs();
     invalidateEnrichments();
+    forgetRetractions();
     invalidateAnnotationRetryJobs();
     resetFusionEvidenceSections();
     resetGeneIndexFilters();
@@ -2259,6 +2269,7 @@ async function rerunSavedRun(runId, forceRefresh = false) {
     });
     state.currentRunInputs = inputs.map((item) => ({ ...item }));
     state.fusionEvidenceStatus = null;
+    forgetRetractions();
     state.currentResult = null;
     const result = await pollAnnotationJob(job.status_url);
     state.openedRunId = result?.run_id || null;

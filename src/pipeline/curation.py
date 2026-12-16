@@ -478,6 +478,12 @@ def _gene_key(annotation: GeneAnnotation, tumor_type: Optional[str]) -> Optional
         return None
 
 
+def flag_curation_unavailable(annotation: GeneAnnotation) -> GeneAnnotation:
+    """`annotation`, a pipeline original, shown without its override because that
+    could not be looked up."""
+    return _flag_gene_unavailable(annotation)
+
+
 def _flag_gene_unavailable(annotation: GeneAnnotation) -> GeneAnnotation:
     flagged = annotation.model_copy(deep=True)
     _add_flag(flagged.quality_flags, _curation_unavailable_flag())

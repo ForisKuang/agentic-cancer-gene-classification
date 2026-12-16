@@ -4,6 +4,7 @@ results are served (cache reuse, fresh runs, shared run links, fusion jobs)."""
 from __future__ import annotations
 
 import copy
+import json
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -1632,3 +1633,31 @@ def test_an_enrichment_job_read_from_another_pod_keeps_tumor_types_and_retractio
     served = client.get("/v1/annotate/enrichment/jobs/j").json()
     assert served["annotations"][0]["curated"] is True and served["annotations"][0]["citations"] == ["333"]
     assert served["retracted_pmids"] == {"ALK": ["222"]} and "tumor_types" not in served
+
+
+def test_an_enrichment_job_stored_without_its_tumor_context_never_shows_a_revert(client, store):
+    """A job stored before the job kept its tumor types: the poll can't tell which
+    override the gene has, so a reused verdict is marked as such, not as reverted.
+    Genes without an external record are looked up as before."""
+    store.overrides[("gene", "ALK", "luad")] = _override({"citations": ["222"]})
+    store.overrides[("gene", "BRAF", "")] = _override({"citations": ["333"]}, key="BRAF", tumor_type="")
+    job = main.EnrichmentJobStatusResponse(
+        job_id="legacy", status="complete", tumor_types={},
+        annotations=[_pipeline_annotation(external_assessment=_REUSED), _pipeline_annotation(gene="BRAF")],
+    )
+    snapshot = json.loads(main._enrichment_jobs._dump(job))
+    del snapshot["tumor_types"]
+    legacy = main._enrichment_jobs._load(json.dumps(snapshot))
+    assert legacy.tumor_types is None
+    main._enrichment_jobs.local["legacy"] = (legacy, float("inf"))
+    alk, braf = client.get("/v1/annotate/enrichment/jobs/legacy").json()["annotations"]
+    assert alk["curated"] is False and alk["citations"] == ["111"]
+    assert CURATION_UNAVAILABLE_FLAG in [flag["code"] for flag in alk["quality_flags"]]
+    assert braf["curated"] is True and braf["citations"] == ["333"]
+    assert CURATION_UNAVAILABLE_FLAG not in [flag["code"] for flag in braf["quality_flags"]]
+
+    # Known to have no tumor type: the untyped lookup is the right one, and a revert is real.
+    main._enrichment_jobs.local["legacy"] = (job, float("inf"))
+    alk, braf = client.get("/v1/annotate/enrichment/jobs/legacy").json()["annotations"]
+    assert alk["curated"] is False and not alk["quality_flags"]
+    assert braf["curated"] is True

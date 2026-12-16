@@ -118,6 +118,7 @@ from src.pipeline.cache import cached_call
 from src.pipeline.curation import (
     apply_current_fusion_overrides,
     apply_current_gene_overrides,
+    flag_curation_unavailable,
     apply_current_partner_override,
     carry_tumor_context,
     ensure_annotation_tumor_types,
@@ -476,8 +477,9 @@ class EnrichmentJobStatusResponse(BaseModel):
     # _job_retractions for when it is sent).
     retracted_pmids: SkipJsonSchema[Dict[str, List[str]]] = Field(default_factory=dict)
     # The request's tumor_types, kept here because GeneAnnotation's own tumor context
-    # is lost when another pod reads the job from Redis.
-    tumor_types: Dict[str, Optional[str]] = Field(default_factory=dict, exclude=True)
+    # is lost when another pod reads the job from Redis. None: a job stored before
+    # this field existed, whose tumor context is unknown (not known to be untyped).
+    tumor_types: Optional[Dict[str, Optional[str]]] = Field(default=None, exclude=True)
     owner: Optional[str] = Field(default=None, exclude=True)
 
     @model_serializer(mode="wrap")
@@ -2794,10 +2796,22 @@ async def get_enrichment_job(
     current_user: AuthenticatedUser = Depends(require_auth),
 ) -> EnrichmentJobStatusResponse:
     job = await _get_enrichment_job(job_id, viewer=current_user)
-    tumor_types = [job.tumor_types.get(a.gene) for a in job.annotations]
+    known = job.tumor_types is not None
+    tumor_types = [
+        job.tumor_types.get(a.gene) if known else pipeline_original(a).analysis_tumor_type
+        for a in job.annotations
+    ]
     annotations = await apply_current_gene_overrides(
         job.annotations, http_request.app.state.run_store, tumor_types
     )
+    if not known:
+        # Its override may be saved under a tumor type this job no longer knows, so
+        # an uncurated reused verdict here proves no revert: the browser keeps the
+        # curator's version (see curationRevertConfirmed in curation.js).
+        annotations = [
+            flag_curation_unavailable(pipeline_original(a)) if a.external_assessment else a
+            for a in annotations
+        ]
     return job.model_copy(
         update={
             "annotations": annotations,

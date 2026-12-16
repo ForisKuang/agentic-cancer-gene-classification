@@ -431,9 +431,63 @@ async function test_a_retracted_paper_never_comes_back() {
     ...app.state.currentResult, annotations: [stale],
   });
   assert.ok(!listed(), "back through the run's own job");
-  // Another run starts without this knowledge.
-  app.invalidateEnrichments();
+  // Another run starts without this knowledge (see test_retractions_do_not_leak_into_the_next_run).
+  app.forgetRetractions();
   assert.strictEqual(app.state.retractedByGene.size, 0);
+}
+
+// The retractions known for the run on screen stay while it is on screen.
+async function test_a_failed_submission_keeps_the_retractions_of_the_run_on_screen() {
+  const gone = "90000001";
+  const app = enrichmentApp();
+  let submitted = 0;
+  const routes = app.fetch;
+  app.fetch = (url, options) => {
+    if (url !== "/v1/annotate/jobs") return routes(url, options);
+    submitted += 1;
+    return Promise.resolve({ ok: false, status: 503, statusText: "Unavailable", text: async () => "Down" });
+  };
+  const record = { ...STATES.reuse, citations: [gone, "90000002"] };
+  app.show("run-a", record);
+  app.rememberRetractions({ SYNREUSE: [gone] });
+  app.state.inputMode = "single";
+  app.state.queue = [{ fusion: "SYNREUSE" }];
+  await app.runAnnotation();
+  assert.strictEqual(submitted, 1);
+  assert.strictEqual(app.state.currentResult.run_id, "run-a", "run A is still on screen");
+  // A later refresh of the saved record must not bring the paper back.
+  app.replaceCurationRecord(app.geneCurationSubject(record), record);
+  assert.deepStrictEqual(Array.from(app.state.currentResult.annotations[0].citations), ["90000002"]);
+}
+
+// ...and none of them carries over to a run that replaces it.
+async function test_retractions_do_not_leak_into_the_next_run() {
+  const gone = "90000001";
+  const record = { ...STATES.reuse, citations: [gone, "90000002"] };
+  const runB = { run_id: "run-b", annotations: [record], fusion_evidence: [], genes_annotated: 1 };
+  const app = enrichmentApp();
+  const routes = app.fetch;
+  app.fetch = (url, options) => {
+    const reply = (body) => Promise.resolve({ ok: true, status: 200, json: async () => body });
+    if (url === "/v1/annotate/jobs") return reply({ job_id: "j", status_url: "/v1/annotate/jobs/j" });
+    if (url === "/v1/annotate/jobs/j") {
+      return reply({ job_id: "j", status: "complete", fusions_processed: 1, genes_completed: 1, result: runB });
+    }
+    if (url === "/v1/annotate/run-b") return reply(runB);
+    return routes(url, options);
+  };
+  app.startFusionEvidenceJob = async () => {};
+  for (const open of [
+    async () => { app.state.inputMode = "single"; app.state.queue = [{ fusion: "SYNREUSE" }]; await app.runAnnotation(); },
+    async () => { app.location.search = "?run=run-b"; app.window.location.search = "?run=run-b"; await app.loadSharedRun(); },
+  ]) {
+    app.show("run-a", record);
+    app.rememberRetractions({ SYNREUSE: [gone] });
+    await open();
+    assert.strictEqual(app.state.currentResult.run_id, "run-b");
+    assert.deepStrictEqual(Array.from(app.state.currentResult.annotations[0].citations), [gone, "90000002"]);
+    assert.strictEqual(app.state.retractedByGene.size, 0);
+  }
 }
 
 async function test_a_confirmed_revert_shows_the_saved_original() {
@@ -678,6 +732,8 @@ runTests("OncoTagger UI", [
   test_a_retracted_paper_the_curator_added_is_removed,
   test_a_retraction_is_the_only_change_to_a_newer_edit,
   test_a_retracted_paper_never_comes_back,
+  test_a_failed_submission_keeps_the_retractions_of_the_run_on_screen,
+  test_retractions_do_not_leak_into_the_next_run,
   test_a_confirmed_revert_shows_the_saved_original,
   test_a_confirmed_revert_of_an_edit_saved_here,
   test_a_revert_made_here_whose_reload_failed_is_completed,
