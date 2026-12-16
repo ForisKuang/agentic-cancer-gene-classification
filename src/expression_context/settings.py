@@ -152,6 +152,12 @@ class ExpressionContextSettings(BaseSettings):
     # Runs (rows and files) older than this many days are purged hourly;
     # 0 keeps everything.
     samples_retention_days: int = Field(default=0, ge=0)
+    # Local directory of a sample_reference bundle (manifest.json + .npz files,
+    # expression_stats/docs/sample-reference.md), verified once per process.
+    # Unset or invalid: uploads work, but runs are not analyzed.
+    samples_reference_dir: Optional[str] = None
+    # Sample analyses running at once in this process.
+    samples_analysis_concurrency: int = Field(default=1, ge=1, le=8)
 
     @field_validator("releases_repo")
     @classmethod
@@ -188,7 +194,7 @@ class ExpressionContextSettings(BaseSettings):
             raise ValueError("EXPRESSION_CONTEXT_GITHUB_API_URL must be an https:// URL")
         return value
 
-    @field_validator("samples_dir")
+    @field_validator("samples_dir", "samples_reference_dir")
     @classmethod
     def _blank_samples_dir_is_none(cls, value: Optional[str]) -> Optional[str]:
         return value.strip() if value and value.strip() else None

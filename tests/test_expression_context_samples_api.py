@@ -384,7 +384,9 @@ def test_samples_routes_absent_unless_enabled(tmp_path):
 
     assert paths(make_settings()) == []
     assert sorted(paths(make_settings(samples_enabled=True, samples_dir=str(tmp_path)))) == [
-        URL, f"{URL}/cancer-types", f"{URL}/{{run_id}}", f"{URL}/{{run_id}}/normalized.tsv.gz",
+        URL, f"{URL}/cancer-types", f"{URL}/{{run_id}}",
+        f"{URL}/{{run_id}}/analysis",
+        f"{URL}/{{run_id}}/normalized.tsv.gz",
     ]
 
 
@@ -1038,7 +1040,7 @@ async def test_schema_upgrade_adds_missing_column_indexes_and_backfills():
     cursor = _FakeCursor(present=set())  # a table from before the marker
     await MySQLSampleRunStore(_FakePool(cursor)).ensure_schema()
     alters = [sql for sql in cursor.sql if sql.startswith("ALTER")]
-    assert len(alters) == 3 and "ADD COLUMN deletion_requested_at" in alters[0]
+    assert len(alters) == 6 and "ADD COLUMN deletion_requested_at" in alters[0]
     backfill = cursor.sql[-1]
     assert backfill.startswith("UPDATE") and "WHERE status = 'deleting'" in backfill
     assert "COALESCE(deletion_requested_at, updated_at)" in backfill and "status = 'uploaded'" in backfill
@@ -1048,7 +1050,8 @@ async def test_schema_upgrade_is_idempotent_and_tolerates_concurrent_upgrade():
     from src.expression_context.sample_runs.store import MySQLSampleRunStore
 
     names = {"deletion_requested_at", "idx_expression_context_sample_runs_created",
-             "idx_expression_context_sample_runs_deletion"}
+             "idx_expression_context_sample_runs_deletion",
+             "analysis_attempt", "analysis_lease_at", "analysis_result"}
     cursor = _FakeCursor(present=names)  # already current
     await MySQLSampleRunStore(_FakePool(cursor)).ensure_schema()
     assert not any(sql.startswith("ALTER") for sql in cursor.sql)
@@ -1073,10 +1076,13 @@ async def test_mysql_legacy_table_upgraded(mysql_sample_store):
     store = mysql_sample_store
     legacy = (CREATE_SAMPLE_RUNS_SQL
               .replace("    deletion_requested_at DATETIME(6) NULL,\n", "")
+              .replace("    analysis_attempt CHAR(32) NULL,\n", "")
+              .replace("    analysis_lease_at DATETIME(6) NULL,\n", "")
+              .replace("    analysis_result CHAR(32) NULL,\n", "")
               .replace(",\n    INDEX idx_expression_context_sample_runs_created (created_at, id)", "")
               .replace(",\n    INDEX idx_expression_context_sample_runs_deletion "
                        "(deletion_requested_at, created_at, id)", ""))
-    assert "deletion_requested_at" not in legacy
+    assert "deletion_requested_at" not in legacy and "analysis_" not in legacy
     record = _record()
     async with store._pool.acquire() as conn:
         async with conn.cursor() as cursor:
