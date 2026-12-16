@@ -58,8 +58,11 @@ empty list is negative. Missing metrics are never zero.
   and `deletion`. A discrete −1.5 also means deletion and retains its value.
   A numeric value must agree with its call. Zero (`neutral`) establishes
   coverage. Ignore NA (`not_assessed`) rows. All NA leaves coverage unknown.
-  A CDKN2A CNA supported only by p14ARF stays local. A matching CDKN2A
-  or p16 call allows annotation of the merged call. NA rows do not count.
+  For CDKN2A, any p14ARF or p16/INK4A transcript row requires all non-NA
+  calls to agree, including zero. A disagreement is `conflicting` and stays
+  local. Only a gene-level or p16 call matching the merged change supports
+  annotation. A p14ARF-only call stays local. JSON considers both
+  `source_gene` and the entries in `sources`.
   Repeated literal symbols are errors. Different symbols for one gene merge
   independently of order. Equal calls collapse, including −1.5 and −2.
   One alteration takes precedence over placeholder zeros. The Samples tab

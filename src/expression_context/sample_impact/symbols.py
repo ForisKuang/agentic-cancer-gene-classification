@@ -3,6 +3,7 @@
 import re
 from functools import cache
 from pathlib import Path
+from typing import Literal
 
 from ..sample_runs.gene_map import ensembl_table
 
@@ -28,26 +29,26 @@ def canonical(symbol: str) -> str:
     return _previous().get(symbol, symbol)
 
 
-P14 = {"CDKN2AP14ARF", "P14ARF"}
-P16 = {"CDKN2AP16INK4A", "P16INK4A"}
+def cdkn2a_source(source: str) -> Literal["p14arf", "p16", "gene"]:
+    """Classify a source in the context of a CDKN2A call."""
+    key = source.upper()
+    if key in {"CDKN2AP16INK4A", "P16INK4A", "P16", "INK4A", "P16-INK4A"}:
+        return "p16"
+    if "ARF" in key or "P14" in key:
+        return "p14arf"
+    return "gene"
 
 
 def cdkn2a_reason(source: str, target: str | None) -> str | None:
     """Only allow known CDKN2A names to inherit its reading frame."""
-    key = source.upper()
-    if (
-        not key
-        or key == "CDKN2A"
-        or key in P16 | {"P16", "INK4A", "P16-INK4A"}
-        or (target == "CDKN2A" and _previous().get(key) == "CDKN2A")
-    ):
+    resolved = canonical(source)
+    if target != "CDKN2A" and resolved in GENES and resolved != "CDKN2A":
         return None
-    resolved = canonical(key)
-    if target == "CDKN2A" or resolved == "CDKN2A" or resolved not in GENES:
-        if "ARF" in key or "P14" in key:
-            return "p14arf_reading_frame"
-        if target == "CDKN2A":
-            return "gene_id_mismatch"
+    kind = cdkn2a_source(source)
+    if kind == "p14arf":
+        return "p14arf_reading_frame"
+    if target == "CDKN2A" and source and kind == "gene" and resolved != "CDKN2A":
+        return "gene_id_mismatch"
     return None
 
 
@@ -56,9 +57,13 @@ def resolve(symbol: str, *, sequence: bool = False, mapped: str | None = None) -
     key = symbol.upper()
     if sequence and cdkn2a_reason(symbol, mapped):
         return symbol
-    if key in P14:
-        return "CDKN2A"
-    if key in P16:
+    kind = cdkn2a_source(key)
+    if kind == "p16" or (
+        kind == "p14arf"
+        and not sequence
+        and mapped in (None, "CDKN2A")
+        and canonical(key) not in GENES
+    ):
         return "CDKN2A"
     if key in GENES:
         return key

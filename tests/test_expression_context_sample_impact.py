@@ -982,3 +982,86 @@ def test_retired_arf_names(paired, outbound):
     calls = put(paired, {"maf": ("x", "\n".join(rows))}).json()["mutations"]["findings"]
     assert [c["source_gene"] for c in calls] == ["NARFL", "ARF4L"]
     assert [q["gene"]["hugoSymbol"] for q in outbound[0]] == ["CIAO3", "ARL4D"]
+
+
+@pytest.mark.parametrize("layout", ["table", "json"])
+@pytest.mark.parametrize(
+    "source,arf",
+    [
+        (name, True)
+        for name in (
+            "CDKN2Ap14ARF",
+            "p14ARF",
+            "p14-ARF",
+            "ARF",
+            "CDKN2A-p14ARF",
+            "p14",
+            "p19ARF",
+            "CDKN2A.p14ARF",
+        )
+    ]
+    + [(name, False) for name in ("CDKN2Ap16INK4A", "p16INK4A", "p16", "INK4A", "p16-INK4A")],
+)
+def test_cdkn2a_transcript_sources(paired, outbound, layout, source, arf, monkeypatch):
+    from src.expression_context.sample_runs.gene_map import GeneMapper
+
+    async def mapper():
+        return GeneMapper.build("test", [("CDKN2A", 1029)])
+
+    monkeypatch.setattr(paired.service, "gene_mapper", mapper)
+    changes = {-2: "deletion", 0: "neutral", None: "not_assessed"}
+    for other in ("CDKN2A", "p16" if source != "p16" else "p16INK4A"):
+        for value in (0, None, -2):
+            outbound.clear()
+            if layout == "table":
+                text = (
+                    f"Hugo_Symbol\tEntrez_Gene_Id\t{DNA}\n{other}\t1029\t"
+                    f"{'NA' if value is None else value}\n{source}\t1029\t-2"
+                )
+                response = put(paired, {"cna": ("x", text)})
+            else:
+                rows = [
+                    dict(gene=g, change=changes[v], value=v)
+                    for g, v in [(source, -2), (other, value)]
+                ]
+                response = put(paired, doc=DOC | dict(cnas=dict(status="assessed", findings=rows)))
+            assert response.status_code == 200, response.text
+            for r in (response, paired.client.get(paired.url)):
+                (call,) = r.json()["cnas"]["findings"]
+                assert call["gene"] == "CDKN2A"
+                assert call["change"] == ("conflicting" if value == 0 else "deletion")
+                if value == 0 or (arf and value is None):
+                    assert not outbound
+                    assert call["oncokb"]["reason"] == (
+                        "conflicting" if value == 0 else "p14arf_reading_frame"
+                    )
+                else:
+                    assert call["oncokb"]["status"] == "annotated"
+                    assert outbound == [
+                        [
+                            dict(
+                                gene={"hugoSymbol": "CDKN2A"},
+                                copyNameAlterationType="DELETION",
+                                tumorType="BRCA",
+                            )
+                        ]
+                    ]
+
+
+@pytest.mark.parametrize("support", ["p19ARF", "p16-INK4A", "CDKN2A"])
+def test_cdkn2a_json_source_and_sources(paired, outbound, support):
+    call = dict(
+        gene="CDKN2A",
+        source_gene="p14-ARF",
+        change="deletion",
+        sources=[dict(gene=support, change="deletion")],
+    )
+    response = put(paired, doc=DOC | dict(cnas=dict(status="assessed", findings=[call])))
+    for r in (response, paired.client.get(paired.url)):
+        (stored,) = r.json()["cnas"]["findings"]
+        assert stored["source_gene"] == "p14-ARF"
+        assert {s["gene"] for s in stored["sources"]} == {"p14-ARF", support}
+        if support == "p19ARF":
+            assert not outbound and stored["oncokb"]["reason"] == "p14arf_reading_frame"
+        else:
+            assert len(outbound) == 1 and stored["oncokb"]["status"] == "annotated"

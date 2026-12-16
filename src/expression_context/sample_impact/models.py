@@ -11,7 +11,7 @@ from pydantic import (
     model_validator,
 )
 
-from .symbols import P14, P16, cdkn2a_reason, resolve
+from .symbols import cdkn2a_reason, cdkn2a_source, resolve
 
 Gene = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 Text = Annotated[str, StringConstraints(min_length=1, max_length=2048)]
@@ -254,7 +254,15 @@ def merge_gene(gene: str, calls: list[CNA]) -> CNA:
     for call in calls:
         if call.sources:
             sources.extend(call.sources)
-        elif call.change != "conflicting" and call.change != "not_assessed":
+            # A JSON row can carry its own source as well as a merged source list.
+            if (
+                gene != "CDKN2A"
+                or not call.source_gene
+                or any(s.gene == call.source_gene for s in call.sources)
+                or call.change == "conflicting"
+            ):
+                continue
+        if call.change != "conflicting" and call.change != "not_assessed":
             sources.append(
                 CNASource(gene=call.source_gene or call.gene, change=call.change, value=call.value)
             )
@@ -266,7 +274,7 @@ def merge_gene(gene: str, calls: list[CNA]) -> CNA:
     if len({s.gene for s in sources}) != len(sources):
         raise ValueError("Duplicate CNA source")
     changes = {s.change for s in sources}
-    transcript = any(s.gene.upper() in P14 | P16 for s in sources)
+    transcript = gene == "CDKN2A" and any(cdkn2a_source(s.gene) != "gene" for s in sources)
     if not transcript and len(changes) > 1:
         changes.discard("neutral")
     change = next(iter(changes)) if len(changes) == 1 else "conflicting"

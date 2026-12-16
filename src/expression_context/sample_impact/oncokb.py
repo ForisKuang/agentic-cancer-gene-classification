@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 
 from .models import CNA, SV, Annotation, ImpactRecord, Mutation
-from .symbols import GENES, cdkn2a_reason
+from .symbols import GENES, cdkn2a_reason, cdkn2a_source
 
 BASE = "https://www.oncokb.org/api/v1/annotate/"
 DEADLINE = 30
@@ -49,15 +49,16 @@ def _skip_reason(item, tumour):
         return "conflicting"
     if isinstance(item, SV):
         pairs = [(item.gene1, item.source_gene1), (item.gene2, item.source_gene2)]
-    elif isinstance(item, CNA) and item.sources:
-        # Merged sources exclude NA rows. Only an ARF-only call needs the frame guard.
-        pairs = [
-            (item.gene, s.gene)
-            for s in item.sources
-            if cdkn2a_reason(s.gene, item.gene) != "p14arf_reading_frame"
-        ]
+    elif isinstance(item, CNA) and item.gene == "CDKN2A":
+        # A merged target is not itself evidence for the call.
+        names = [s.gene for s in item.sources if s.change == item.change]
+        if not item.sources:
+            names = [item.source_gene or item.gene]
+        pairs = [(item.gene, name) for name in names if cdkn2a_source(name) != "p14arf"]
         if not pairs:
             return "p14arf_reading_frame"
+    elif isinstance(item, CNA) and item.sources:
+        pairs = [(item.gene, s.gene) for s in item.sources]
     else:
         pairs = [(item.gene, item.source_gene)]
     for gene, source in pairs:
