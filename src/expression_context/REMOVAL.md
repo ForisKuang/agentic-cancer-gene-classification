@@ -20,6 +20,11 @@ own removal notes in that directory.
    `/v1/expression-context/batches/{id}/golden-set.csv`,
    `/v1/expression-context/batches/{id}/curator-sheet.csv`):
    `git rm -r src/expression_context/`
+   This includes the sample uploads (`src/expression_context/sample_runs/`,
+   including its shipped Ensembl → HGNC table `ensembl_hgnc.tsv.gz`,
+   the page's "Samples" tab and `/v1/expression-context/samples*`) and their
+   analysis (`src/expression_context/sample_analysis/`; then also drop `numpy`
+   from `pyproject.toml`, which nothing else uses).
    This includes `dmt_adc_index.json`, its read-only loader, and the page's
    DMT index and alteration-PMID controls. Also remove the standalone
    scripts: `git rm scripts/generate_dmt_adc_index.py scripts/expression_context_batch.py`.
@@ -29,7 +34,8 @@ own removal notes in that directory.
 3. **Delete the tests and their fixtures**:
    ```sh
    git rm tests/test_expression_context_*.py tests/expression_context_helpers.py
-   git rm tests/frontend/test_expression_context_page.js
+   git rm tests/expression_context_analysis_helpers.py
+   git rm tests/frontend/test_expression_context_page.js tests/frontend/test_expression_context_samples.js
    git rm -r tests/fixtures/expression_context/
    ```
    (`test_expression_context_api.py`, `..._boundary.py`, `..._bundle.py`,
@@ -37,7 +43,8 @@ own removal notes in that directory.
    `..._m3.py`, `..._nullable.py`, `..._releases.py`, `..._store_gate.py`,
    `..._tumor_gate.py`, `..._web.py`; the fixtures folder includes the
    method-m3 set in `tests/fixtures/expression_context/m3/`.)
-4. **Delete the design doc** (optional): `git rm docs/expression-context.md`
+4. **Delete the design docs** (optional):
+   `git rm docs/expression-context.md docs/rna-sample-analysis.md`
 5. **Drop the tables** (they only exist where the flag was ever enabled; the
    single-loader lease lives in a column of `expression_context_state`, and
    verdicts of the retired v1 literature gate are just rows of
@@ -51,7 +58,10 @@ own removal notes in that directory.
    DROP TABLE IF EXISTS expression_context_aliases;
    DROP TABLE IF EXISTS expression_context_bundles;
    DROP TABLE IF EXISTS expression_context_state;
+   DROP TABLE IF EXISTS expression_context_sample_runs;
    ```
+   If sample uploads were enabled, also delete the `EXPRESSION_SAMPLES_DIR`
+   directory (uploaded and normalized sample files).
 6. **Remove the env** from the ArgoCD-managed k8s manifests / Helm values /
    `.env`: every `EXPRESSION_CONTEXT_*` variable — at least
    `EXPRESSION_CONTEXT_ENABLED`, `EXPRESSION_CONTEXT_NAV_TAB_ENABLED`, and any
@@ -62,7 +72,15 @@ own removal notes in that directory.
    `EXPRESSION_CONTEXT_BUNDLE_PRUNE_GRACE`, `EXPRESSION_CONTEXT_REDIS_URL`,
    `EXPRESSION_CONTEXT_JUDGE_MODEL`, `EXPRESSION_CONTEXT_JUDGE_MAX_PAPERS`,
    `EXPRESSION_CONTEXT_JUDGE_ABSTRACT_CHARS` that were set.
-   This includes `EXPRESSION_CONTEXT_VERDICT_TTL_DAYS` if configured.
+   This includes `EXPRESSION_CONTEXT_VERDICT_TTL_DAYS` if configured, and the
+   sample-upload settings `EXPRESSION_CONTEXT_SAMPLES_ENABLED`,
+   `EXPRESSION_SAMPLES_DIR` (or `EXPRESSION_CONTEXT_SAMPLES_DIR`),
+   `EXPRESSION_CONTEXT_SAMPLES_MAX_UPLOAD_BYTES`,
+   `EXPRESSION_CONTEXT_SAMPLES_MAX_DECOMPRESSED_BYTES`,
+   `EXPRESSION_CONTEXT_SAMPLES_MIN_MAPPED_GENES`,
+   `EXPRESSION_CONTEXT_SAMPLES_RETENTION_DAYS`,
+   `EXPRESSION_CONTEXT_SAMPLES_REFERENCE_DIR`,
+   `EXPRESSION_CONTEXT_SAMPLES_ANALYSIS_CONCURRENCY`, and the volume mounted there.
 7. Optional Redis cleanup (entries expire on their own TTLs):
    `expression_context:lease:*` keys and `job:expression_context:*` job
    snapshots.

@@ -1457,7 +1457,8 @@ class UserStoreMixin:
         Uses a dedicated connection (see _ACTIVE_GRANTS_SQL), closed on every
         exit; cancelling this coroutine is safe and never touches the pool.
         The connection has the pool's settings, TLS policy included: with
-        MYSQL_SSL_CA set it is TLS-only (mysql_tls.connect_mysql), as the
+        MySQL TLS on (MYSQL_SSL_CA or DB_URL sslMode) it is TLS-only
+        (mysql_tls.connect_mysql), as the
         pool's are."""
         from src.config import settings
         from src.mysql_tls import connect_mysql

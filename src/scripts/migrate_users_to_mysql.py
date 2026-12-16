@@ -513,7 +513,7 @@ async def _run(args: argparse.Namespace) -> int:
     import redis.asyncio as redis_asyncio
 
     from src.config import settings
-    from src.mysql_tls import create_mysql_pool
+    from src.mysql_tls import MySQLTLSError, MySQLURLError, create_mysql_pool, verify_pool_tls
     from src.pipeline.run_store import RunStore, _mysql_connection_kwargs
 
     redis_url = (args.redis_url or settings.redis_url).strip()
@@ -529,11 +529,29 @@ async def _run(args: argparse.Namespace) -> int:
     try:
         # A pool on the existing schema, not RunStore.create(): the app has
         # already created the user tables, and this script runs no DDL.
-        pool = await create_mysql_pool(**_mysql_connection_kwargs(), autocommit=True, minsize=1, maxsize=2)
+        # Same TLS policy as the app (MYSQL_SSL_CA or DB_URL sslMode).
+        connection_kwargs = _mysql_connection_kwargs()
+        pool = await create_mysql_pool(**connection_kwargs, autocommit=True, minsize=1, maxsize=2)
+    except (MySQLTLSError, MySQLURLError) as exc:
+        # Configuration errors: their messages name the CA path / parameter
+        # names and how to fix them, never the URL, values or credentials.
+        await client.aclose()
+        print(f"Cannot connect to MySQL: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:
         await client.aclose()
         print(f"Cannot connect to MySQL: {type(exc).__name__}", file=sys.stderr)
         return 2
+    if connection_kwargs.get("ssl"):
+        try:
+            await verify_pool_tls(pool)
+        except Exception as exc:
+            pool.close()
+            await pool.wait_closed()
+            await client.aclose()
+            detail = str(exc) if isinstance(exc, MySQLTLSError) else type(exc).__name__
+            print(f"MySQL TLS check failed: {detail}", file=sys.stderr)
+            return 2
     store = RunStore(pool)
     try:
         return await migrate(

@@ -11,7 +11,8 @@ ACGC uses exactly one entry point, from ``src/main.py``::
 
 With ``EXPRESSION_CONTEXT_ENABLED`` unset/false this is a no-op: no routes,
 no page or nav entry, no tables, no outbound calls (GitHub included), no
-startup work, and the rest of the module is not even imported. See
+startup work, and the rest of the module is not even imported. Curator sample
+uploads (``sample_runs/``) additionally need ``EXPRESSION_CONTEXT_SAMPLES_ENABLED``. See
 ``REMOVAL.md`` to delete the feature and ``docs/expression-context.md`` for the
 design.
 """
@@ -27,6 +28,8 @@ from src.expression_context.settings import ExpressionContextSettings
 logger = logging.getLogger(__name__)
 
 ServiceFactory = Callable[[Any, ExpressionContextSettings], Awaitable[Any]]
+# (app, settings, the module's service) -> the sample-runs service.
+SamplesFactory = Callable[[Any, ExpressionContextSettings, Any], Awaitable[Any]]
 
 __all__ = ["ExpressionContextSettings", "register_expression_context"]
 
@@ -80,11 +83,44 @@ async def _default_service_factory(app: Any, settings: ExpressionContextSettings
     )
 
 
+async def _default_samples_factory(app: Any, settings: ExpressionContextSettings, service: Any) -> Any:
+    from src.expression_context.sample_analysis.reference import ReferenceProvider
+    from src.expression_context.sample_analysis.runner import SampleAnalysisRunner
+    from src.expression_context.sample_analysis.store import MySQLAnalysisStore
+    from src.expression_context.sample_runs.gene_map import MySQLGeneMapSource
+    from src.expression_context.sample_runs.service import SampleRunService
+    from src.expression_context.sample_runs.storage import SampleStorage
+    from src.expression_context.sample_runs.store import MySQLSampleRunStore
+
+    pool = service.store.pool  # the module's pool; owned and closed by the service
+    store = MySQLSampleRunStore(pool)
+    await store.ensure_schema()
+    storage = SampleStorage(settings.samples_dir)
+    return SampleRunService(
+        store=store,
+        storage=storage,
+        analysis=SampleAnalysisRunner(
+            runs=store,
+            store=MySQLAnalysisStore(pool),
+            storage=storage,
+            reference=ReferenceProvider(settings.samples_reference_dir),
+            concurrency=settings.samples_analysis_concurrency,
+        ),
+        catalog=service.catalog,
+        gene_maps=MySQLGeneMapSource(pool),
+        max_upload_bytes=settings.samples_max_upload_bytes,
+        max_decompressed_bytes=settings.samples_max_expanded_bytes,
+        min_mapped_genes=settings.samples_min_mapped_genes,
+        retention_days=settings.samples_retention_days,
+    )
+
+
 def register_expression_context(
     app: Any,
     *,
     settings: Optional[ExpressionContextSettings] = None,
     service_factory: Optional[ServiceFactory] = None,
+    samples_factory: Optional[SamplesFactory] = None,
 ) -> bool:
     """Mount the module on ``app`` if enabled. Returns whether it was mounted."""
     settings = settings or ExpressionContextSettings()
@@ -97,6 +133,12 @@ def register_expression_context(
     factory = service_factory or _default_service_factory
     app.include_router(router)
     app.include_router(page_router)
+    if settings.samples_enabled:
+        from src.expression_context.sample_analysis.router import router as analysis_router
+        from src.expression_context.sample_runs.router import router as samples_router
+
+        app.include_router(samples_router)
+        app.include_router(analysis_router)
     app.add_middleware(NavLinkMiddleware, nav_tab_enabled=settings.nav_tab_enabled)
 
     inner_lifespan = app.router.lifespan_context
@@ -106,6 +148,20 @@ def register_expression_context(
         async with inner_lifespan(app_) as state:
             service = await factory(app_, settings)
             setattr(app_.state, STATE_ATTR, service)
+            samples = None
+            if settings.samples_enabled:
+                from src.expression_context.sample_runs import SAMPLES_STATE_ATTR
+
+                try:
+                    samples = await (samples_factory or _default_samples_factory)(
+                        app_, settings, service
+                    )
+                except BaseException:
+                    setattr(app_.state, STATE_ATTR, None)
+                    await service.aclose()
+                    raise
+                setattr(app_.state, SAMPLES_STATE_ATTR, samples)
+                samples.start()  # retention purge, when configured
             start = getattr(service, "start", None)
             if callable(start):
                 start()  # background bundle refresher; first check runs now
@@ -118,6 +174,9 @@ def register_expression_context(
                 yield state
             finally:
                 setattr(app_.state, STATE_ATTR, None)
+                if samples is not None:
+                    setattr(app_.state, SAMPLES_STATE_ATTR, None)
+                    await samples.aclose()
                 await service.aclose()
 
     app.router.lifespan_context = lifespan
