@@ -201,6 +201,8 @@ function curationUrl(subject, suffix = "", params = {}) {
 
 // The record in `result` with exactly this subject identity, or null (e.g.
 // the same gene shown under another tumor context).
+// The record as kept in state: for merges, reconciliation and saves. What the
+// editor shows comes from shownCurationRecord.
 function findCurationRecord(subject, result = state.currentResult) {
   if (subject.type === "fusion_partner") {
     return curationState.partnerViews.get(curationSubjectId(subject))?.record || null;
@@ -210,6 +212,11 @@ function findCurationRecord(subject, result = state.currentResult) {
   return (result[curationRecordList(subject.type)] || []).find(
     (item) => curationSubjectId(curationRecordSubject(subject.type, item, result)) === id
   ) || null;
+}
+
+// The record as shown on the card (shownResult): what the editor starts from.
+function shownCurationRecord(subject) {
+  return findCurationRecord(subject, shownResult());
 }
 
 // Replaces the displayed record for exactly this subject. Returns false (and
@@ -226,11 +233,10 @@ function replaceCurationRecord(subject, next) {
   if (!findCurationRecord(subject, result)) return false;
   const id = curationSubjectId(subject);
   const field = curationRecordList(subject.type);
-  const record = subject.type === "gene" ? withoutKnownRetractions(next, runKey(result)) : next;
   state.currentResult = {
     ...result,
     [field]: result[field].map((item) =>
-      curationSubjectId(curationRecordSubject(subject.type, item, result)) === id ? record : item
+      curationSubjectId(curationRecordSubject(subject.type, item, result)) === id ? next : item
     ),
   };
   return true;
@@ -306,8 +312,7 @@ function reconcileAnnotationResult(previous, next) {
     ...next,
     annotations: (next.annotations || []).map((annotation) => {
       const subject = geneCurationSubject(annotation, next);
-      return withoutKnownRetractions(
-        reconcileCuratedRecord(subject, findCurationRecord(subject, previous), annotation), runKey(next));
+      return reconcileCuratedRecord(subject, findCurationRecord(subject, previous), annotation);
     }),
     fusion_evidence: reconcileFusionEvidence(previous?.fusion_evidence, next.fusion_evidence),
   };
@@ -537,7 +542,7 @@ function getCurationSession(subject, focus) {
   const id = curationSubjectId(subject);
   let session = curationState.sessions.get(id);
   if (!session) {
-    session = createCurationSession(subject, findCurationRecord(subject), focus);
+    session = createCurationSession(subject, shownCurationRecord(subject), focus);
     curationState.sessions.set(id, session);
   } else if (!session.job && !session.draft) {
     // Reopening an untouched session from the other control widens it; once a
@@ -866,7 +871,7 @@ function curationOrderCards(cards, pmids) {
 // rule. Left untouched, the stored text is what gets saved.
 function curationRationaleDraft(session, stored) {
   const text = stored || "";
-  const shown = rationaleForDisplay(findCurationRecord(session.subject), text);
+  const shown = rationaleForDisplay(shownCurationRecord(session.subject), text);
   return { rationale: shown, rationaleShown: shown, rationaleStored: text };
 }
 
@@ -888,7 +893,7 @@ function curationDraftFromJob(session, snapshot, draft) {
     wellSupported: curationDraftSupported(session.subject, draft),
     // Starts at the current call and is saved only if the curator changes it;
     // the re-evaluation's suggested call is offered one click away.
-    ...curationCallDraft(findCurationRecord(session.subject)),
+    ...curationCallDraft(shownCurationRecord(session.subject)),
     suggestedCall,
     cards,
     quotes: (draft.supporting_quotes || []).map((quote) => ({ pmid: quote.pmid, quote: quote.quote || "" })),
@@ -897,7 +902,7 @@ function curationDraftFromJob(session, snapshot, draft) {
 }
 
 function curationDraftFromRecord(session) {
-  const record = findCurationRecord(session.subject) || {};
+  const record = shownCurationRecord(session.subject) || {};
   const isGene = session.subject.type === "gene";
   return {
     ...(isGene
@@ -1383,7 +1388,7 @@ function curationCallEditButton(subject, record) {
 
 function openCurationCallEditor(subject) {
   if (!curationWriteAllowed()) return;
-  const record = findCurationRecord(subject);
+  const record = shownCurationRecord(subject);
   if (!record || curationTumorContextUnresolved(subject, record)) return;
   const initial = curatedCall(record);
   const id = curationSubjectId(subject);
@@ -2022,7 +2027,7 @@ function renderCurationStatus(session, node) {
     }
     if (session.message.preview) {
       const { version, override } = session.message.preview;
-      parts.push(renderCurationOverridePreview(override, version, findCurationRecord(session.subject)));
+      parts.push(renderCurationOverridePreview(override, version, shownCurationRecord(session.subject)));
       parts.push(curationButton(`I've reviewed v${version} — keep my draft`, () => {
         session.baseVersion = version;
         session.message = {

@@ -9,6 +9,8 @@ const { STATES, RULE, XSS, reused } = require("./fixtures/oncotagger_states");
 
 // Plain copies: deepStrictEqual tells the app's own (vm) arrays and objects apart.
 const plain = (value) => JSON.parse(JSON.stringify(value));
+// What run `run` shows for `annotation`, a record as kept in state.
+const shownIn = (app, run, annotation) => app.shownResult({ run_id: run, annotations: [annotation] }).annotations[0];
 const DISAGREES = "ACGC's reading disagrees";
 const NOT_CHECKED = "Not checked by ACGC";
 const GENERIC_BADGES = [
@@ -235,10 +237,10 @@ function test_enrichment_merge_removes_a_paper_the_server_found_retracted() {
     dropped_pmids: [{ pmid: "90000001", reason: "retracted" }],
   };
   app.rememberRetractions("r", { SYNREUSE: ["90000001"] });
-  const [merged] = app.mergeAnnotations([before], [{
+  const merged = shownIn(app, "r", app.mergeAnnotations([before], [{
     ...before, external_assessment: record, cancer_association_rationale: "Other.", citations: [],
     insufficient_evidence: true, quality_flags: [{ code: "retracted_citations_removed", label: "Retracted" }],
-  }], null, "r");
+  }])[0]);
   assert.deepStrictEqual(plain(merged.external_assessment), record);
   assert.strictEqual(merged.citations.length, 0);
   assert.deepStrictEqual(Array.from(merged.evidence_cards, (c) => c.pmid), ["90000002"]);
@@ -277,7 +279,7 @@ function test_a_retracted_paper_leaves_every_field_that_lists_it() {
     ...extra,
   });
   app.rememberRetractions("r", { SYNREUSE: [gone] });
-  const [merged] = app.mergeAnnotations([before], [response()], null, "r");
+  const merged = shownIn(app, "r", app.mergeAnnotations([before], [response()])[0]);
   const {
     external_assessment: { supplied_pmids: _audit, dropped_pmids, ...record }, quality_flags: _why, ...fields
   } = merged;
@@ -297,7 +299,8 @@ function test_a_retracted_paper_leaves_every_field_that_lists_it() {
     clinical_actionability: actionability([gone], { curated: true }),
     quality_flags: [{ code: "newer_pipeline_evidence", label: "Newer", detail: `Not seen: ${gone}. Review.` }],
   };
-  const [empty] = app.mergeAnnotations([curated], [response({ curated: true, curation_version: 1, quality_flags: [why] })]);
+  const empty = shownIn(app, "r",
+    app.mergeAnnotations([curated], [response({ curated: true, curation_version: 1, quality_flags: [why] })])[0]);
   assert.strictEqual(empty.clinical_actionability, null);
   assert.deepStrictEqual(Array.from(empty.quality_flags, (f) => f.code), ["retracted_citations_removed", why.code]);
 }
@@ -351,7 +354,7 @@ async function enrichWhile(shown, response, meanwhile = () => {}, retracted_pmid
   meanwhile(app);
   app.jobs[0].finish({ ...complete(response), retracted_pmids });
   await request;
-  return { app, shown: app.state.currentResult.annotations[0] };
+  return { app, shown: app.shownResult().annotations[0] };
 }
 
 // A paper only the curator added: no external record ever lists it.
@@ -409,7 +412,7 @@ async function test_a_retracted_paper_never_comes_back() {
   };
   const listed = () => {
     const { external_assessment: { supplied_pmids: _audit, dropped_pmids: _dropped, ...record }, quality_flags: _f, ...rest } =
-      app.state.currentResult.annotations[0];
+      app.shownResult().annotations[0];
     return JSON.stringify([record, rest]).includes(gone);
   };
   const record = {
@@ -461,7 +464,7 @@ async function test_a_failed_submission_keeps_the_retractions_of_the_run_on_scre
   assert.strictEqual(app.state.currentResult.run_id, "run-a", "run A is still on screen");
   // A later refresh of the saved record must not bring the paper back.
   app.replaceCurationRecord(app.geneCurationSubject(record), record);
-  assert.deepStrictEqual(Array.from(app.state.currentResult.annotations[0].citations), ["90000002"]);
+  assert.deepStrictEqual(Array.from(app.shownResult().annotations[0].citations), ["90000002"]);
 }
 
 // ...and none of them carries over to a run that replaces it.
@@ -489,7 +492,7 @@ async function test_retractions_do_not_leak_into_the_next_run() {
     app.rememberRetractions("run-a", { SYNREUSE: [gone] });
     await open();
     assert.strictEqual(app.state.currentResult.run_id, "run-b");
-    assert.deepStrictEqual(Array.from(app.state.currentResult.annotations[0].citations), [gone, "90000002"]);
+    assert.deepStrictEqual(Array.from(app.shownResult().annotations[0].citations), [gone, "90000002"]);
     assert.strictEqual(app.knownRetractions("run-b", "SYNREUSE").size, 0);
     assert.ok(app.knownRetractions("run-a", "SYNREUSE").has(gone), "run A keeps them");
   }
@@ -497,16 +500,33 @@ async function test_retractions_do_not_leak_into_the_next_run() {
 
 // An app whose annotation jobs answer from `statuses[job]` one poll at a time, and
 // whose saved runs come from `runs`. pollAnnotationJob's pause waits for app.resume().
-function runningApp({ statuses = {}, runs = {}, rerun = null } = {}) {
+function runningApp({ statuses = {}, runs = {}, rerun = null, slowEnrich = false, failSubmit = false } = {}) {
   const app = enrichmentApp();
   const routes = app.fetch;
   const reply = (status, body) => Promise.resolve({
     ok: status < 300, status, statusText: String(status), json: async () => body, text: async () => JSON.stringify(body),
   });
   app.polled = [];
+  // With slowEnrich, an enrichment status arrives on app.enrichPolls[n].deliver(body)
+  // and its body is decoded on .decode().
+  app.enrichPolls = [];
   app.fetch = (url, options) => {
     const job = url.match(/^\/v1\/annotate\/jobs\/(.+)$/);
-    if (url === "/v1/annotate/jobs") return reply(200, { job_id: "job-b", status_url: "/v1/annotate/jobs/job-b" });
+    if (slowEnrich && url.startsWith("/enrich/")) {
+      const poll = {};
+      app.enrichPolls.push(poll);
+      return new Promise((resolve) => {
+        poll.deliver = (body) => {
+          const decoded = new Promise((done) => { poll.decode = () => done(body); });
+          resolve({ ok: true, status: 200, json: () => decoded });
+        };
+      });
+    }
+    if (url === "/v1/annotate/jobs") {
+      return failSubmit
+        ? Promise.resolve({ ok: false, status: 503, statusText: "Unavailable", text: async () => "Down" })
+        : reply(200, { job_id: "job-b", status_url: "/v1/annotate/jobs/job-b" });
+    }
     if (job) {
       app.polled.push(job[1]);
       const next = statuses[job[1]].shift();
@@ -534,11 +554,36 @@ function runningApp({ statuses = {}, runs = {}, rerun = null } = {}) {
 }
 
 const GONE = "90000001";
+
+// The PMIDs each rendered card links, by gene: what the user sees.
+function linkedByCard(app) {
+  const linked = {};
+  app.root("results-window").querySelectorAll(".annotation-card").forEach((card) => {
+    const text = `${card.allText} ${card.querySelectorAll("a").map((a) => a.href || "").join(" ")}`;
+    const gene = ["SYNREUSE", "SYNPLAIN"].find((name) => card.allText.includes(name));
+    linked[gene] = new Set([...text.matchAll(/pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)/g)].map((m) => m[1]));
+  });
+  return linked;
+}
+
+// A gene with no external record, as kept for run `run_id`.
+const { external_assessment: _noRecord, ...PLAIN_BASE } = STATES.reuse;
+const plainGene = (extra = {}) => ({
+  ...PLAIN_BASE, gene: "SYNPLAIN", quality_flags: [], citations: ["90000003"], retrieved_pmids: ["90000003"], ...extra,
+});
+const curatedPlain = (version, citations) => plainGene({
+  citations, curated: true, curated_by: "c@example.org", curated_at: `2026-01-0${version}T00:00:00Z`,
+  curation_version: version, curated_fields: ["citations"],
+});
+const plainListing = (run_id, annotation) => ({
+  run_id, annotations: [annotation], annotation_tumor_types: { SYNPLAIN: null }, fusion_evidence: [], genes_annotated: 1,
+});
 const listing = (run_id) => ({
   run_id, annotations: [{ ...STATES.reuse, citations: [GONE, "90000002"] }],
   annotation_tumor_types: { SYNREUSE: null }, fusion_evidence: [], genes_annotated: 1,
 });
-const cites = (app) => Array.from(app.state.currentResult.annotations[0].citations);
+// The citations shown for the run on screen. (Before shownResult, state held them.)
+const cites = (app) => Array.from((app.shownResult ? app.shownResult() : app.state.currentResult).annotations[0].citations);
 const retracting = (extra = {}) => ({
   ...complete({ ...STATES.reuse, citations: ["90000002"], ...extra }), retracted_pmids: { SYNREUSE: [GONE] },
 });
@@ -607,6 +652,102 @@ async function test_a_rerun_whose_first_status_fails_keeps_the_run_on_screen() {
   assert.deepStrictEqual(cites(app), ["90000002"]);
 }
 
+// Finding: run B's result has curator version 1 and its last status is on its way.
+// Saved run A is opened, the curator saves version 2 there, and A learns that one
+// of its papers is retracted. B's status then takes the screen back and keeps the
+// newer edit, which must come with all its papers: B never learned of a retraction.
+async function test_a_newer_edit_carried_into_another_run_keeps_the_papers_only_its_own_run_lost() {
+  const v1 = curatedPlain(1, [GONE, "90000076"]);
+  const app = runningApp({
+    statuses: {
+      "job-b": [
+        { job_id: "job-b", status: "running", fusions_processed: 1, genes_completed: 1, annotations: [v1] },
+        { job_id: "job-b", status: "complete", fusions_processed: 1, genes_completed: 1, result: plainListing("run-b", v1) },
+      ],
+    },
+    runs: { "run-a": plainListing("run-a", v1) },
+  });
+  app.state.inputMode = "single";
+  app.state.queue = [{ fusion: "SYNPLAIN" }];
+  const submitted = app.runAnnotation();
+  await waitFor(() => app.state.currentResult?.run_id === "job-b" && app.resume, "B's first status");
+  await app.open("run-a");
+
+  const v2 = curatedPlain(2, [GONE, "90000078"]);
+  const subject = app.geneCurationSubject(v2);
+  app.curationState.localVersions.set(app.curationSubjectId(subject), { version: 2, revertedFrom: 0 });
+  app.replaceCurationRecord(subject, v2);
+  app.renderAnnotationResult(app.state.currentResult);
+  const learned = await app.expand();
+  learned.answer({ ...complete(curatedPlain(2, ["90000078"])), retracted_pmids: { SYNPLAIN: [GONE] } });
+  await learned.request;
+  assert.ok(!linkedByCard(app).SYNPLAIN.has(GONE), "A no longer links it");
+
+  app.resume();
+  await submitted;
+  assert.strictEqual(app.state.currentResult.run_id, "run-b");
+  const linked = linkedByCard(app).SYNPLAIN;
+  assert.ok(linked.has(GONE) && linked.has("90000078"), `B links the edit's papers: ${[...linked]}`);
+  assert.strictEqual(app.state.currentResult.annotations[0].curation_version, 2, "the newer edit is kept");
+}
+
+// Finding: A -> B -> A while A's enrichment status is on its way. Whenever its body
+// is read, the retraction counts for A, and A's card drops the paper.
+async function test_a_retraction_read_after_leaving_and_reopening_its_run_still_reaches_its_card() {
+  const failures = [];
+  for (const timing of ["arrives before leaving, read after coming back", "arrives and is read while away"]) {
+    try {
+      await aBARetraction(timing);
+    } catch (error) {
+      failures.push(error.message);
+    }
+  }
+  assert.deepStrictEqual(failures, []);
+}
+
+async function aBARetraction(timing) {
+  {
+    const app = runningApp({ runs: { "run-a": listing("run-a"), "run-b": listing("run-b") }, slowEnrich: true });
+    await app.open("run-a");
+    assert.ok(linkedByCard(app).SYNREUSE.has(GONE));
+    app.enrichAnnotationOnDemand(app.state.currentResult.annotations[0]);
+    await waitFor(() => app.enrichPolls.length === 1, `${timing}: status requested`);
+    const [poll] = app.enrichPolls;
+    const answer = retracting();
+    if (timing.startsWith("arrives before")) {
+      poll.deliver(answer);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await app.open("run-b");
+      await app.open("run-a");
+      poll.decode();
+    } else {
+      await app.open("run-b");
+      poll.deliver(answer);
+      poll.decode();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.ok(linkedByCard(app).SYNREUSE.has(GONE), `${timing}: B keeps it`);
+      await app.open("run-a");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.strictEqual(app.state.currentResult.run_id, "run-a");
+    assert.ok(!linkedByCard(app).SYNREUSE.has(GONE), `${timing}: A's card drops it`);
+  }
+}
+
+// Finding: a new submission that fails leaves the opened saved run on screen, and
+// that run can still be rerun.
+async function test_a_failed_submission_keeps_the_opened_run_rerunnable() {
+  const app = runningApp({ runs: { "run-a": listing("run-a") }, failSubmit: true });
+  await app.open("run-a");
+  assert.strictEqual(app.elements.rerunRun.disabled, false);
+  app.state.inputMode = "single";
+  app.state.queue = [{ fusion: "SYNREUSE" }];
+  await app.runAnnotation();
+  assert.strictEqual(app.state.currentResult.run_id, "run-a");
+  assert.strictEqual(app.elements.rerunRun.disabled, false, "Rerun is still offered");
+  assert.strictEqual(app.state.openedRunId, "run-a");
+}
+
 // A job's progress renders carry its job_id, its result the run_id: one run.
 async function test_a_retraction_learned_while_a_job_runs_stays_with_its_result() {
   const progress = listing(undefined).annotations;
@@ -642,7 +783,6 @@ async function test_a_retraction_learned_while_a_job_runs_stays_with_its_result(
   await pending.request;
   assert.strictEqual(app.state.currentResult.annotations[0].gene_class, "Kinase", "still this run's response");
   assert.deepStrictEqual(cites(app), []);
-  assert.ok(app.knownRetractions("run-b", "SYNREUSE").has("90000002"));
 }
 
 async function test_a_confirmed_revert_shows_the_saved_original() {
@@ -892,6 +1032,9 @@ runTests("OncoTagger UI", [
   test_a_retraction_learned_in_a_saved_run_never_filters_the_job_that_takes_the_screen_back,
   test_a_rerun_whose_first_status_fails_keeps_the_run_on_screen,
   test_a_retraction_learned_while_a_job_runs_stays_with_its_result,
+  test_a_newer_edit_carried_into_another_run_keeps_the_papers_only_its_own_run_lost,
+  test_a_retraction_read_after_leaving_and_reopening_its_run_still_reaches_its_card,
+  test_a_failed_submission_keeps_the_opened_run_rerunnable,
   test_a_confirmed_revert_shows_the_saved_original,
   test_a_confirmed_revert_of_an_edit_saved_here,
   test_a_revert_made_here_whose_reload_failed_is_completed,
