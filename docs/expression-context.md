@@ -611,6 +611,11 @@ number, for files whose columns can't be detected — validation report, list of
 tab only appears when `GET /samples` answers 200, i.e. the feature is on and
 the user is a curator or admin. `?tab=samples` opens it directly.
 
+### Paired IMPACT DNA
+
+See [IMPACT DNA attachments](sample-impact.md) for the Samples tab workflow,
+versioned JSON schema, cBioPortal formats, privacy and optional OncoKB settings.
+
 ## Later
 
 - Swap `LiteratureGate` to LRAS when `/lras/v1/retrieve` ships.

@@ -385,7 +385,7 @@ def test_samples_routes_absent_unless_enabled(tmp_path):
     assert paths(make_settings()) == []
     assert sorted(paths(make_settings(samples_enabled=True, samples_dir=str(tmp_path)))) == [
         URL, f"{URL}/cancer-types", f"{URL}/{{run_id}}",
-        f"{URL}/{{run_id}}/analysis",
+        f"{URL}/{{run_id}}/analysis", f"{URL}/{{run_id}}/impact",
         f"{URL}/{{run_id}}/normalized.tsv.gz",
     ]
 
@@ -886,17 +886,34 @@ async def test_concurrent_delete_and_purge_one_remover_fails_midway(tmp_path, mo
 
 
 async def test_cross_process_removers_never_drop_row_before_files(tmp_path, monkeypatch):
-    """Two services (no shared lock, as on two pods) sharing store and disk:
-    whatever interleaving, the row is gone only if the directory is gone."""
+    """Two services sharing store and disk, with separate in-process locks."""
     import asyncio
+    import threading
 
     store = InMemorySampleRunStore()
     first, second = _service(tmp_path, store=store), _service(tmp_path, store=store)
     run = await _stored_run(first)
     flaky, _ = _fail_after_removing_one_entry(first.storage)
-    monkeypatch.setattr(first.storage, "delete", flaky)
-    results = await asyncio.gather(first.delete(run.run_id), second.delete(run.run_id),
-                                   return_exceptions=True)
+    # The healthy remover can otherwise win the directory lock and finish
+    # before the injected failure runs. Exercise the partial removal first.
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def fail_under_lock(run_id):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(10)
+        flaky(run_id)
+
+    monkeypatch.setattr(first.storage, "delete", fail_under_lock)
+    first_task = asyncio.create_task(first.delete(run.run_id))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        second_task = asyncio.create_task(second.delete(run.run_id))
+        await asyncio.sleep(0)  # let the second service start its delete
+    finally:
+        release.set()
+    results = await asyncio.gather(first_task, second_task, return_exceptions=True)
     from src.expression_context.sample_runs.service import SampleDeleteFailed
 
     assert isinstance(results[0], SampleDeleteFailed)

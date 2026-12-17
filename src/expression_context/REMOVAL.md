@@ -43,8 +43,8 @@ own removal notes in that directory.
    `..._m3.py`, `..._nullable.py`, `..._releases.py`, `..._store_gate.py`,
    `..._tumor_gate.py`, `..._web.py`; the fixtures folder includes the
    method-m3 set in `tests/fixtures/expression_context/m3/`.)
-4. **Delete the design docs** (optional):
-   `git rm docs/expression-context.md docs/rna-sample-analysis.md`
+4. **Delete the design and attachment docs** (optional):
+   `git rm docs/expression-context.md docs/rna-sample-analysis.md docs/sample-impact.md`
 5. **Drop the tables** (they only exist where the flag was ever enabled; the
    single-loader lease lives in a column of `expression_context_state`, and
    verdicts of the retired v1 literature gate are just rows of
@@ -75,6 +75,7 @@ own removal notes in that directory.
    This includes `EXPRESSION_CONTEXT_VERDICT_TTL_DAYS` if configured, and the
    sample-upload settings `EXPRESSION_CONTEXT_SAMPLES_ENABLED`,
    `EXPRESSION_SAMPLES_DIR` (or `EXPRESSION_CONTEXT_SAMPLES_DIR`),
+   `EXPRESSION_CONTEXT_IMPACT_ONCOKB_ENABLED`,
    `EXPRESSION_CONTEXT_SAMPLES_MAX_UPLOAD_BYTES`,
    `EXPRESSION_CONTEXT_SAMPLES_MAX_DECOMPRESSED_BYTES`,
    `EXPRESSION_CONTEXT_SAMPLES_MIN_MAPPED_GENES`,

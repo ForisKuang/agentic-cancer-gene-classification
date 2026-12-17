@@ -136,6 +136,7 @@ class ExpressionContextSettings(BaseSettings):
     # Curator upload of per-sample RNA-seq expression (sample_runs/). Off by
     # default; needs EXPRESSION_CONTEXT_ENABLED too.
     samples_enabled: bool = False
+    impact_oncokb_enabled: bool = False
     # Private directory for uploaded and normalized files (required when
     # samples are enabled; never served statically). EXPRESSION_SAMPLES_DIR,
     # or EXPRESSION_CONTEXT_SAMPLES_DIR.

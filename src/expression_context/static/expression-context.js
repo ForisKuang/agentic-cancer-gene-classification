@@ -1481,6 +1481,141 @@
       return { status: response.status, body };
     }
 
+    function impactPanel(run) {
+      const url = SAMPLES_API + "/" + run.run_id + "/impact";
+      const details = node("details", null, "ec-impact");
+      details.appendChild(node("summary", "IMPACT DNA", "ec-button"));
+      const form = node("form", null, "ec-samples-form ec-samples-report");
+      form.setAttribute("method", "post");
+      form.setAttribute("action", url);
+      form.setAttribute("enctype", "multipart/form-data");
+      const state = form.appendChild(node("strong", "Loading…"));
+      const summary = form.appendChild(node("div"));
+      function showRecord(d) {
+        summary.replaceChildren();
+        const line = text => summary.appendChild(node("div", text));
+        line(`Confirmed by ${d.confirmed_by} · ${d.confirmed_at}`);
+        const sections = [];
+        if (d.oncokb_tumor_type && d.oncokb_tumor_type !== d.oncotree_code) {
+          line(`OncoKB tumour code: ${d.oncotree_code} → ${d.oncokb_tumor_type}`);
+        } else if (d.oncokb_tumor_type === null) {
+          line(`Unknown OncoTree code: ${d.oncotree_code}. No alterations sent.`);
+        }
+        const reasons = new Map();
+        const cautions = [];
+        let failed = 0;
+        let pending = 0;
+        let skipped = 0;
+        for (const [key, label] of [["mutations", "Mutations"], ["cnas", "CNAs"], ["svs", "SVs"],
+          ["msi", "MSI"], ["tmb", "TMB"], ["tumour_purity", "Tumour purity"], ["coverage_qc", "Coverage QC"]]) {
+          const section = d[key];
+          const assessed = section?.status === "assessed";
+          sections.push(label + (assessed ? ": assessed" : ": not assessed"));
+          for (const item of section?.findings || []) {
+            const ann = item.oncokb;
+            if (ann?.status === "failed") {
+              failed++;
+              if (ann.retryable) {
+                const reason = (ann.reason || "failed") + " (retryable)";
+                reasons.set(reason, (reasons.get(reason) || 0) + 1);
+              }
+            }
+            if (key === "cnas" && (item.sources?.length || item.change === "conflicting")) {
+              const sources = (item.sources || []).map(s => s.gene + "=" + (s.value ?? s.change));
+              line(item.gene + ": " + item.change + (sources.length ? " (" + sources.join(", ") + ")" : ""));
+            }
+            if (ann?.queried_as_deletion) {
+              cautions.push(item.gene1 + " " + item.sv_type.toLowerCase() + " queried as a deletion");
+            }
+            if (ann?.status === "not_annotated") {
+              if (ann.reason === "pending") pending++;
+              else {
+                skipped++;
+                const reason = ann.reason || "unspecified";
+                reasons.set(reason, (reasons.get(reason) || 0) + 1);
+              }
+            }
+            if (ann?.caution) {
+              const partners = [item.gene1, item.gene2].filter(Boolean).join("–");
+              const conflict = item.frame_conflict ? " (conflicting frame information)" : "";
+              cautions.push(partners + ": " + ann.caution.replaceAll("_", " ") + conflict);
+            }
+          }
+        }
+        line(sections.join(" · "));
+        if (d.mutations?.excluded_count) line(`Mutation rows: ${d.mutations.excluded_count} excluded`);
+        line(["ERBB2", "EGFR", "MET"].map(gene =>
+          gene + ": " + (d.amplification?.[gene] || "not_assessed").replaceAll("_", " ")).join(" · "));
+        line(`OncoKB: ${failed} failed · ${skipped} not annotated · ${pending} pending`);
+        for (const [reason, count] of reasons) line(`${count} × ${reason.replaceAll("_", " ")}`);
+        for (const caution of new Set(cautions)) line("Caution — " + caution);
+      }
+      const error = form.appendChild(node("div"));
+      error.setAttribute("role", "alert");
+      const fields = form.appendChild(node("div", null, "ec-samples-grid"));
+      function field(label, name, type, required = false) {
+        const wrapper = fields.appendChild(node("label", label));
+        const input = wrapper.appendChild(node(type === "select" ? "select" : "input"));
+        if (type !== "select") input.setAttribute("type", type);
+        input.setAttribute("name", name);
+        input.required = required;
+        return input;
+      }
+      field("IMPACT sample ID", "impact_sample_id", "text", true);
+      field("OncoTree code", "oncotree_code", "text", true);
+      const pairing = field("Specimen pairing", "pairing", "select", true);
+      for (const [value, label] of [
+        ["", "Choose pairing…"],
+        ["same_specimen_confirmed", "Same specimen confirmed"],
+        ["same_patient_specimen_unconfirmed", "Same patient, specimen pairing unconfirmed"],
+      ]) pairing.appendChild(node("option", label)).setAttribute("value", value);
+      field("Assay (optional)", "assay", "text");
+      field("Panel version (optional)", "panel_version", "text");
+      fields.appendChild(node("p", "Choose JSON or one or more cBioPortal files. Saving replaces the entire DNA record."));
+      for (const [name, label] of [["json", "IMPACT JSON"], ["maf", "Mutation MAF"],
+        ["cna", "Discrete CNA"], ["sv", "Structural variants"]]) field(label, name, "file");
+      const save = form.appendChild(node("button", "Attach or replace DNA", "ec-button"));
+      save.setAttribute("type", "submit");
+      const remove = form.appendChild(node("button", "Remove DNA", "ec-button"));
+      remove.setAttribute("type", "button");
+      let busy = false;
+      let attached = false;
+      async function update(method, body) {
+        if (busy) return;
+        busy = save.disabled = remove.disabled = true;
+        error.textContent = "";
+        const result = await request(url, { method, body });
+        if (result.status === 200 && result.body) {
+          const d = result.body;
+          attached = true;
+          state.textContent = [d.impact_sample_id, d.oncotree_code, d.assay, d.panel_version,
+            d.pairing === "same_specimen_confirmed" ? "Same specimen confirmed" :
+              "Same patient, specimen pairing unconfirmed"].filter(Boolean).join(" · ");
+          showRecord(d);
+          if (method === "PUT") form.reset();
+        } else if (result.status === 204 || (method === "GET" && result.status === 404)) {
+          attached = false;
+          summary.replaceChildren();
+          state.textContent = "No DNA record attached";
+        } else {
+          if (method === "GET") state.textContent = "DNA status unavailable";
+          error.textContent = result.body?.detail || "Could not complete the DNA request. Try again.";
+        }
+        busy = save.disabled = false;
+        remove.disabled = !attached;
+      }
+      details.addEventListener("toggle", () => { if (details.open) return update("GET"); });
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        return update("PUT", new win.FormData(form));
+      });
+      remove.addEventListener("click", () => {
+        if (win.confirm("Remove the attached IMPACT DNA record?")) return update("DELETE");
+      });
+      details.appendChild(form);
+      return details;
+    }
+
     function renderReport(report, heading) {
       const box = el["ec-samples-report"];
       if (!box) return;
@@ -1533,6 +1668,7 @@
           remove.setAttribute("type", "button");
           remove.addEventListener("click", () => deleteRun(run));
           actions.appendChild(remove);
+          actions.appendChild(impactPanel(run));
         }
         row.appendChild(actions);
         tbody.appendChild(row);

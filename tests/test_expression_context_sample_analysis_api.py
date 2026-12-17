@@ -1112,3 +1112,55 @@ async def test_default_wiring(tmp_path, monkeypatch):
     assert runner.runs is service.store and runner.storage is service.storage
     assert isinstance(runner.store, MySQLAnalysisStore) and runner.store._pool is pool
     assert runner.concurrency == 3 and runner.reference._directory == str(tmp_path)
+
+
+def _attach_dna(client, url, sample="SYN-DNA-1"):
+    doc = {"schema_version": 1, "impact_sample_id": sample}
+    response = client.put(
+        f"{url}/impact", headers=SAME_ORIGIN, files={"json": ("dna.json", json.dumps(doc))},
+        data={"impact_sample_id": sample, "oncotree_code": "BLCA", "pairing": "same_specimen_confirmed"})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_dna_preserves_finished_analysis(tmp_path, monkeypatch, bundle_dir):
+    from dataclasses import replace
+
+    harness = Harness(tmp_path, monkeypatch, bundle_dir)
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        url = f"{URL}/{run_id}"
+        result = wait_for(client, run_id, "done").json()
+        store = harness.app.state.expression_context_samples.analysis.store
+        before = replace(store._analyses[run_id])
+        for sample in ("SYN-DNA-1", "SYN-DNA-2", None):
+            if sample:
+                _attach_dna(client, url, sample)
+            else:
+                assert client.delete(f"{url}/impact", headers=SAME_ORIGIN).status_code == 204
+            assert store._analyses[run_id] == before  # attempt, lease and result generation
+            assert client.get(f"{url}/analysis").json() == result
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_delete_analysis_and_dna(tmp_path, monkeypatch, bundle_dir, retry):
+    from tests.test_expression_context_samples_api import _break_storage
+
+    harness = Harness(tmp_path, monkeypatch, bundle_dir)
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        url = f"{URL}/{run_id}"
+        wait_for(client, run_id, "done")
+        dna = _attach_dna(client, url)
+        assert client.post(f"{url}/analysis", headers=SAME_ORIGIN).status_code == 202
+        wait_for(client, run_id, "done")
+        assert client.get(f"{url}/impact").json() == dna
+        directory = harness.dir / run_id
+        assert (directory / "impact.json").is_file() and list(directory.glob("analysis.*.json"))
+        if retry:
+            with monkeypatch.context() as patch:
+                _break_storage(patch, harness.app.state.expression_context_samples)
+                assert client.delete(url, headers=SAME_ORIGIN).status_code == 503
+                assert harness.store.runs[run_id].pending_deletion and directory.exists()
+        assert client.delete(url, headers=SAME_ORIGIN).status_code == 204
+        assert not directory.exists() and run_id not in harness.store.runs
