@@ -748,6 +748,39 @@ async function test_a_failed_submission_keeps_the_opened_run_rerunnable() {
   assert.strictEqual(app.state.openedRunId, "run-a");
 }
 
+// A curated ordinary gene (assessment mode off, no external record) coming back in
+// the same curator version: the card and the CSV export follow the server's lists.
+async function curatedEdit(before, after, retracted_pmids) {
+  const { app } = await enrichWhile(curatedPlain(1, before), curatedPlain(1, after), () => {}, retracted_pmids);
+  const csv = app.annotationResultToCsv(app.shownResult());
+  return { linked: linkedByCard(app).SYNPLAIN, csv };
+}
+
+// The server removed one of the curator's papers without reporting it retracted
+// (a gene without an external record, before the server reported those): it
+// stays removed, on the card and in the export.
+async function test_a_paper_the_server_removed_from_a_curated_edit_stays_removed() {
+  const { linked, csv } = await curatedEdit(["90000071", "90000072"], ["90000072"]);
+  assert.ok(!linked.has("90000071"), `the card links ${[...linked]}`);
+  assert.ok(linked.has("90000072"));
+  assert.ok(!csv.includes("90000071") && csv.includes("90000072"), "the CSV export");
+}
+
+// The server now lists a paper the stored copy of the same curator version lacks,
+// and reports nothing as retracted: the paper is shown.
+async function test_a_paper_the_server_supplies_for_a_curated_edit_is_shown() {
+  const { linked, csv } = await curatedEdit(["90000072"], ["90000071", "90000072"]);
+  assert.ok(linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000071"), "the CSV export");
+}
+
+// Reported retracted: left out on this run's card, but kept in the stored edit
+// (see test_a_newer_edit_carried_into_another_run_keeps_the_papers_only_its_own_run_lost).
+async function test_a_paper_reported_retracted_leaves_the_card_but_not_the_stored_edit() {
+  const { linked } = await curatedEdit(["90000071", "90000072"], ["90000072"], { SYNPLAIN: ["90000071"] });
+  assert.ok(!linked.has("90000071") && linked.has("90000072"));
+}
+
 // A job's progress renders carry its job_id, its result the run_id: one run.
 async function test_a_retraction_learned_while_a_job_runs_stays_with_its_result() {
   const progress = listing(undefined).annotations;
@@ -1035,6 +1068,9 @@ runTests("OncoTagger UI", [
   test_a_newer_edit_carried_into_another_run_keeps_the_papers_only_its_own_run_lost,
   test_a_retraction_read_after_leaving_and_reopening_its_run_still_reaches_its_card,
   test_a_failed_submission_keeps_the_opened_run_rerunnable,
+  test_a_paper_the_server_removed_from_a_curated_edit_stays_removed,
+  test_a_paper_the_server_supplies_for_a_curated_edit_is_shown,
+  test_a_paper_reported_retracted_leaves_the_card_but_not_the_stored_edit,
   test_a_confirmed_revert_shows_the_saved_original,
   test_a_confirmed_revert_of_an_edit_saved_here,
   test_a_revert_made_here_whose_reload_failed_is_completed,

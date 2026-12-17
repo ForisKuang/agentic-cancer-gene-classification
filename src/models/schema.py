@@ -559,6 +559,9 @@ class GeneAnnotation(BaseModel):
     # Papers PubMed confirmed as retracted while this annotation was enriched or
     # its curator override applied. Sent by the enrichment job, not from here.
     _retracted_pmids: Set[str] = PrivateAttr(default_factory=set)
+    # Those of them the curator override's retraction check confirmed and removed
+    # from this record (curated content or not). Sent by the enrichment job.
+    _curated_retracted_pmids: Set[str] = PrivateAttr(default_factory=set)
     # The pre-override pipeline annotation when a curator override was applied,
     # so runs are persisted pipeline-pure (see curation.result_payload_for_storage).
     _pipeline_annotation: Optional["GeneAnnotation"] = PrivateAttr(default=None)
@@ -598,6 +601,15 @@ class GeneAnnotation(BaseModel):
     @retracted_pmids.setter
     def retracted_pmids(self, value: Set[str]) -> None:
         self._retracted_pmids = set(value)
+
+    @property
+    def curated_retracted_pmids(self) -> Set[str]:
+        """Papers applying the curator override removed as confirmed retracted."""
+        return self._curated_retracted_pmids
+
+    @curated_retracted_pmids.setter
+    def curated_retracted_pmids(self, value: Set[str]) -> None:
+        self._curated_retracted_pmids = set(value)
 
     @property
     def extra_pmids_added(self) -> Optional[List[str]]:

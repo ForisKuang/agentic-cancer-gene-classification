@@ -2825,13 +2825,16 @@ def _job_retractions(
     job: EnrichmentJobStatusResponse, annotations: List[GeneAnnotation]
 ) -> Dict[str, List[str]]:
     """Confirmed retractions per gene: those enrichment found and those found now in
-    the live override. With assessment mode off, only for genes that carry an
-    external record, so every other response is what it was before this field."""
-    found = {
-        annotation.gene: sorted({*job.retracted_pmids.get(annotation.gene, ()), *annotation.retracted_pmids})
-        for annotation in annotations
-        if settings.assessment_mode_enabled or annotation.external_assessment or annotation.external_evidence
-    }
+    the live override. With assessment mode off, a gene without an external record
+    reports only what its curator override removed as retracted, so the browser
+    knows why that record lost a paper; otherwise such a response is unchanged."""
+
+    def reported(annotation: GeneAnnotation) -> set:
+        if settings.assessment_mode_enabled or annotation.external_assessment or annotation.external_evidence:
+            return {*job.retracted_pmids.get(annotation.gene, ()), *annotation.retracted_pmids}
+        return set(annotation.curated_retracted_pmids)
+
+    found = {annotation.gene: sorted(reported(annotation)) for annotation in annotations}
     return {gene: pmids for gene, pmids in found.items() if pmids}
 
 

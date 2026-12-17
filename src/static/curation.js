@@ -2004,8 +2004,36 @@ function renderCurationDialog({ focusFirst = false } = {}) {
   }
 }
 
+// PMIDs the gene editor still lists (in its PMID lists, submitted lists or draft)
+// that are confirmed retracted for the run on screen. The draft is the curator's:
+// it is never changed for them, the editor names them instead.
+function retractedInCurationSession(session) {
+  if (session.subject.type !== "gene") return [];
+  const retracted = knownRetractions(currentRunKey(), session.subject.key);
+  if (!retracted.size) return [];
+  const found = new Set();
+  const walk = (value, key) => {
+    if (Array.isArray(value)) value.forEach((item) => walk(item, key));
+    else if (value && typeof value === "object") Object.entries(value).forEach(([name, item]) => walk(item, name));
+    else if (CURATION_PMID_KEYS.has(key) && retracted.has(String(value))) found.add(String(value));
+  };
+  walk({ lists: session.lists, submitted: session.submitted, draft: session.draft });
+  return [...found].sort();
+}
+const CURATION_PMID_KEYS = new Set(["evidence", "precedent", "pmid", "pmids", "citations"]);
+
 function renderCurationStatus(session, node) {
   const parts = [];
+  const retracted = retractedInCurationSession(session);
+  if (retracted.length) {
+    const several = retracted.length > 1;
+    parts.push(curationEl("p", {
+      className: "curation-error",
+      dataset: { curation: "retracted-in-draft" },
+      text: `PMID${several ? "s" : ""} ${retracted.join(", ")} ${several ? "have" : "has"} been confirmed as retracted ` +
+        `and ${several ? "are" : "is"} still in this draft. Remove ${several ? "them" : "it"} before saving.`,
+    }));
+  }
   const job = session.job;
   if (job && curationJobRunning(session)) {
     parts.push(curationEl("p", { className: "curation-progress", text: CURATION_SUBMITTED_MESSAGE }));
@@ -2027,7 +2055,7 @@ function renderCurationStatus(session, node) {
     }
     if (session.message.preview) {
       const { version, override } = session.message.preview;
-      parts.push(renderCurationOverridePreview(override, version, shownCurationRecord(session.subject)));
+      parts.push(renderCurationOverridePreview(override, version, shownCurationRecord(session.subject), session.subject));
       parts.push(curationButton(`I've reviewed v${version} — keep my draft`, () => {
         session.baseVersion = version;
         session.message = {
@@ -2047,9 +2075,36 @@ function renderCurationStatus(session, node) {
   curationShow(node, parts.length > 0);
 }
 
-// Text-only rendering of another curator's override payload (no HTML).
-function renderCurationOverridePreview(override, version, record) {
-  const payload = override.payload || {};
+// `payload` without the papers in `retracted`, and the PMIDs that left out.
+function curationPayloadWithout(payload, retracted) {
+  if (!retracted.size) return { payload, removed: [] };
+  const removed = new Set();
+  const kept = (pmid) => {
+    if (!retracted.has(String(pmid))) return true;
+    removed.add(String(pmid));
+    return false;
+  };
+  const next = { ...payload };
+  ["citations", "pmids"].forEach((field) => {
+    if (Array.isArray(payload[field])) next[field] = payload[field].filter(kept);
+  });
+  ["evidence_cards", "supporting_quotes"].forEach((field) => {
+    if (Array.isArray(payload[field])) next[field] = payload[field].filter((item) => kept(item.pmid));
+  });
+  if (payload.therapeutic_precedent) {
+    next.therapeutic_precedent = {
+      ...payload.therapeutic_precedent,
+      precedents: (payload.therapeutic_precedent.precedents || []).filter((item) => kept(item.pmid)),
+    };
+  }
+  return { payload: next, removed: [...removed].sort() };
+}
+
+// Text-only rendering of another curator's override payload (no HTML), without
+// the papers confirmed retracted for the run on screen, as its cards show it.
+function renderCurationOverridePreview(override, version, record, subject = null) {
+  const retracted = subject?.type === "gene" ? knownRetractions(currentRunKey(), subject.key) : new Set();
+  const { payload, removed } = curationPayloadWithout(override.payload || {}, retracted);
   const list = curationEl("dl", { className: "curation-override-preview" });
   const add = (label, value) => {
     if (value === undefined || value === null || value === "") return;
@@ -2069,11 +2124,13 @@ function renderCurationOverridePreview(override, version, record) {
   const precedent = payload.therapeutic_precedent;
   if (precedent) {
     add("Precedent summary", precedent.summary || "(none)");
-    if (!(precedent.precedents || []).length) add("Precedent", "Cleared (no therapeutic precedent)");
+    const cleared = !(override.payload.therapeutic_precedent.precedents || []).length;
+    if (cleared) add("Precedent", "Cleared (no therapeutic precedent)");
     (precedent.precedents || []).forEach((item) => add("Precedent", [
       `PMID ${item.pmid}`, (item.therapies || []).join(", "), item.quote ? `“${item.quote}”` : "",
     ].filter(Boolean).join(" — ")));
   }
+  if (removed.length) add("Not shown", `Retracted: PMID ${removed.join(", PMID ")}`);
   return curationEl("section", {
     className: "curation-override-preview-section",
     attrs: { "aria-label": `Content of v${version}` },

@@ -1603,21 +1603,36 @@ def test_enrichment_job_reports_a_retraction_only_the_curator_content_has(
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_retractions_of_a_plain_gene_are_reported_only_in_assessment_mode(
+def test_a_retraction_removed_from_a_curated_plain_gene_is_reported_in_either_mode(
     client, store, monkeypatch, fake_enrichment, enabled
 ):
-    """With assessment mode off the response is exactly what it was before."""
+    """The browser keeps a curator's paper lists as stored unless the response says
+    why one is missing, so whatever the override's retraction check removes is
+    reported, assessment mode or not. A gene without an override is reported only
+    in assessment mode, and a failed check removes and reports nothing."""
+    lookup = {"down": False}
+
     async def find_retracted(pmids):
+        if lookup["down"]:
+            raise ConnectionError("PubMed is down")
         return {"222"} & set(pmids)
 
     monkeypatch.setattr(main.settings, "assessment_mode_enabled", enabled)
     monkeypatch.setattr(curation, "find_retracted_pmids", find_retracted)
-    store.overrides[("gene", "ALK", "")] = _override({"citations": ["222"]}, tumor_type="")
-    url = client.post("/v1/annotate/enrichment/jobs", json={
-        "annotations": [GeneAnnotation(gene="ALK", in_oncokb=True).model_dump()]}).json()["status_url"]
+    store.overrides[("gene", "ALK", "")] = _override({"citations": ["222", "444"]}, tumor_type="")
+    url = client.post("/v1/annotate/enrichment/jobs", json={"annotations": [
+        GeneAnnotation(gene="ALK", in_oncokb=True).model_dump(),
+        GeneAnnotation(gene="BRAF", in_oncokb=True).model_dump(),
+    ]}).json()["status_url"]
     job = _poll(client, url)
-    assert job["annotations"][0]["citations"] == []
-    assert job.get("retracted_pmids") == ({"ALK": ["222"]} if enabled else None)
+    alk, braf = job["annotations"]
+    assert alk["citations"] == ["444"] and braf["curated"] is False
+    assert job["retracted_pmids"] == {"ALK": ["222"]}
+
+    lookup["down"] = True
+    job = client.get(url).json()
+    assert job["annotations"][0]["citations"] == ["222", "444"]
+    assert "retracted_pmids" not in job
 
 
 def test_an_enrichment_job_read_from_another_pod_keeps_tumor_types_and_retractions(client, store):

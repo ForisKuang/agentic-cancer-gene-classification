@@ -544,8 +544,46 @@ async function testCountsAndSidebarFilterUpdate() {
   assert.deepStrictEqual(shown(), ["BRAF", "TP53"], "the Results tab has its own filter");
 }
 
+// ALK is a no-result only because of a retraction the browser learned for this
+// run; the server checks the run's stored row and would reject a re-check of it.
+// Whatever "Re-check" offers is what clicking it sends.
+async function testARecheckOfferedIsARecheckSent() {
+  const posts = [];
+  const sandbox = app(async (url, options = {}) => {
+    if (url === "/v1/runs/run-1/retry" && options.method === "POST") {
+      posts.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ job_id: "job-2", status_url: "/v1/annotate/jobs/job-2" }), text: async () => "" };
+    }
+    if (url === "/v1/annotate/jobs/job-2") {
+      return { ok: true, status: 200, json: async () => ({ status: "complete", annotations: [] }), text: async () => "" };
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const retractedOnly = { gene: "ALK", cancer_associated: true, insufficient_evidence: false, citations: ["90000001"] };
+  sandbox.rememberRetractions("run-1", { ALK: ["90000001"] });
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  renderNoResult(sandbox, [retractedOnly]);
+  sandbox.state.currentRunInputs = [];
+  assert.strictEqual(sandbox.state.resultsViewMode, "noresult", "ALK shows as a no-result");
+  const offered = recheckButton(sandbox);
+  if (offered) {
+    offered.click();
+    await tick();
+    assert.strictEqual(posts.length, 1, "the re-check offered was sent");
+  }
+
+  posts.length = 0;
+  renderNoResult(sandbox, [retractedOnly, noResult]);
+  sandbox.state.currentRunInputs = [];
+  recheckButton(sandbox).click();
+  await tick();
+  assert.deepStrictEqual(posts.map((post) => post.inputs), [[{ fusion: "BRAF" }]]);
+}
+
 const tests = [
   testButtonsGateOnPermissionAndKind,
+  testARecheckOfferedIsARecheckSent,
   testRetryErrorsPostsGenesAndMergesInPlace,
   testRecheckNoResultForcesRefreshAndFallsBackToGeneInput,
   testFusionWithPermanentlyRejectedPartnerSendsOnlyTheGene,
