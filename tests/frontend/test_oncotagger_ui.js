@@ -206,6 +206,18 @@ function test_inserted_text_never_becomes_markup() {
 
 function test_enrichment_merge_keeps_a_reused_verdict() {
   const app = loadCurationApp({ auth: { can_curate: false } });
+  const curated = { ...STATES.reuse, curated: true, curation_version: 3,
+    curated_fields: ["citations"], citations: ["90000001"] };
+  const incoming = { ...curated, citations: ["90000002"] };
+  assert.deepStrictEqual([...app.mergeAnnotations([curated], [incoming])[0].citations], ["90000002"]);
+  assert.deepStrictEqual([...app.mergeAnnotations([curated], [incoming], null,
+    { [curated.gene]: ["90000001"] })[0].citations], ["90000001", "90000002"]);
+  for (const record of [curated, (({ external_assessment, ...plain }) => plain)(curated)]) {
+    for (const missing of [null, undefined]) {
+      const partial = { ...record, citations: missing };
+      assert.deepStrictEqual([...app.mergeAnnotations([record], [partial])[0].citations], ["90000001"]);
+    }
+  }
   const before = { ...STATES.reuse, gene_class: "Kinase" };
   // What a server that re-ran its own pipeline would return.
   const { external_assessment: _none, ...rerun } = reused("SYNREUSE", {}, {
@@ -300,7 +312,9 @@ function test_a_retracted_paper_leaves_every_field_that_lists_it() {
     quality_flags: [{ code: "newer_pipeline_evidence", label: "Newer", detail: `Not seen: ${gone}. Review.` }],
   };
   const empty = shownIn(app, "r",
-    app.mergeAnnotations([curated], [response({ curated: true, curation_version: 1, quality_flags: [why] })])[0]);
+    app.mergeAnnotations([curated], [response({ curated: true, curation_version: 1,
+      curated_fields: ["therapeutic_precedent"], clinical_actionability: null, quality_flags: [why] })],
+      null, { SYNREUSE: [gone] })[0]);
   assert.strictEqual(empty.clinical_actionability, null);
   assert.deepStrictEqual(Array.from(empty.quality_flags, (f) => f.code), ["retracted_citations_removed", why.code]);
 }

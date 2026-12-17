@@ -2567,6 +2567,53 @@ def _run_retry_request(
     return request
 
 
+async def _retry_preflight(
+    store: Any, run_id: str, stored: Dict[str, Any], inputs: List[FusionInput],
+    kind: RunRetryKind, *, persist: bool = False,
+) -> Tuple[List[FusionInput], Dict[str, str]]:
+    """Validate against requested genes only; optionally persist after acceptance.
+
+    A revision conflict reloads and revalidates the entire request. No fusion
+    evidence or unrelated gene is included in the PubMed lookup or write changes.
+    """
+    get_revision = getattr(store, "get_run_with_revision", None)
+    for _ in range(_SANITIZE_WRITE_ATTEMPTS):
+        revision = None
+        if persist and get_revision is not None:
+            loaded = await get_revision(run_id)
+            if loaded is None:
+                raise HTTPException(status_code=404, detail="Run not found")
+            stored, revision = loaded
+        if kind != "no_result" or not _names_a_cited_row(stored, inputs):
+            return _validate_retry_inputs(stored, inputs, kind)
+        tokens = {_normalized_retry_token(item.fusion) for item in inputs}
+        rows = stored.get("annotations") or []
+        indexes = [index for index, row in enumerate(rows) if tokens & _annotation_match_keys(row)]
+        subset = AnnotationResult(**{**stored, "annotations": [rows[index] for index in indexes],
+                                     "fusion_evidence": []})
+        try:
+            subset, changed = await sanitize_annotation_result(subset)
+        except Exception:
+            logger.exception("Failed to check retry citations for run %s", run_id)
+            changed = False
+        candidate = dict(stored)
+        if changed:
+            candidate["annotations"] = list(rows)
+            # sanitize_annotation_result mutates each annotation in place and
+            # never adds, removes, or reorders annotations.
+            for index, annotation in zip(indexes, subset.annotations, strict=True):
+                candidate["annotations"][index] = annotation.model_dump(mode="json")
+        validated = _validate_retry_inputs(candidate, inputs, kind)
+        if not persist or not changed:
+            return validated
+        if get_revision is None:
+            await store.update_run_result(run_id, candidate)
+            return validated
+        if await store.update_run_result_if_unchanged(run_id, candidate, revision):
+            return validated
+    raise HTTPException(status_code=409, detail="Run changed during retry; please retry.")
+
+
 async def _launch_run_retry_job(
     run_id: str,
     request: AnnotateRequest,
@@ -2574,6 +2621,7 @@ async def _launch_run_retry_job(
     targets: Dict[str, str],
     http_request: Request,
     current_user: Optional[AuthenticatedUser],
+    *, sanitize_preflight: bool = False,
 ) -> str:
     """Re-annotate only `request.fusions` in the background, then merge the
     completed annotations into the existing run under its row lock. Nothing is
@@ -2607,6 +2655,17 @@ async def _launch_run_retry_job(
         current.phase = "annotation"
         await _store_annotation_job(current)
         try:
+            # The request has already been accepted. Recheck under revision
+            # protection before persisting the preflight's targeted changes.
+            current_targets = targets
+            if sanitize_preflight:
+                store = http_request.app.state.run_store
+                stored = await store.get_run(run_id)
+                if stored is None:
+                    raise RuntimeError("Run not found")
+                _, current_targets = await _retry_preflight(
+                    store, run_id, stored, request.fusions, kind, persist=True,
+                )
             result = await run_pipeline(
                 request.fusions,
                 local_backend=request.local_backend,
@@ -2619,7 +2678,7 @@ async def _launch_run_retry_job(
             )
             result.run_id = run_id
             outcomes = await _persist_retried_annotations(
-                http_request, run_id, result, targets, kind,
+                http_request, run_id, result, current_targets, kind,
             )
             # Jobs hold pipeline output only; polls overlay the current overrides.
             stored = pipeline_result(result)
@@ -2690,13 +2749,9 @@ async def retry_run_annotations(
     stored = await store.get_run(run_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Run not found")
-    if request.kind == "no_result" and _names_a_cited_row(stored, request.inputs):
-        # The browser may show the gene as a no-result because enrichment found its
-        # citations retracted since the run was saved. Strip them from the saved run
-        # as opening it does, so the rows checked here are those on screen.
-        await _load_sanitized_run(store, run_id, stored)
-        stored = await store.get_run(run_id) or stored
-    retry_inputs, targets = _validate_retry_inputs(stored, request.inputs, request.kind)
+    retry_inputs, targets = await _retry_preflight(
+        store, run_id, stored, request.inputs, request.kind,
+    )
     force_refresh = (
         request.force_refresh if request.force_refresh is not None
         else request.kind == "no_result"
@@ -2706,6 +2761,7 @@ async def retry_run_annotations(
     _record_annotation_request_metrics(annotate_request, http_request, current_user)
     job_id = await _launch_run_retry_job(
         run_id, annotate_request, request.kind, targets, http_request, current_user,
+        sanitize_preflight=request.kind == "no_result" and _names_a_cited_row(stored, request.inputs),
     )
     return AnnotationJobCreateResponse(
         job_id=job_id,

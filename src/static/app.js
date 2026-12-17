@@ -1871,26 +1871,45 @@ function mergeAnnotations(existing, enriched, polled = null, retracted = {}) {
   (enriched || []).forEach((annotation) => {
     const previous = byGene.get(annotation.gene);
     if (!previous) return;
+    const reported = new Set((retracted[annotation.gene] || []).map(String));
+    annotation = completeCuratedPaperFields(previous, annotation, reported);
     if (previous.external_assessment) {
       const subject = geneCurationSubject(annotation);
       byGene.set(annotation.gene, curationRevertConfirmed(subject, previous, annotation, polled)
         ? restoredPipelineRecord(subject, previous, annotation)
-        : fillReusedVerdict(previous, annotation));
+        : fillReusedVerdict(previous, annotation, reported));
       return;
     }
     const merged = keepReportedCuratedPapers(
       previous, keepExternalEvidence(previous, { ...previous, ...annotation }, annotation),
-      new Set((retracted[annotation.gene] || []).map(String)));
+      reported);
     // A response computed before a curator save here must not undo it.
     byGene.set(annotation.gene, reconcileCuratedRecord(geneCurationSubject(annotation), previous, merged));
   });
   return Array.from(byGene.values()).sort((a, b) => a.gene.localeCompare(b.gene));
 }
 
+// A partial response must not erase a curated field. A null precedent is
+// authoritative only when the server reports every previous paper retracted.
+function completeCuratedPaperFields(previous, incoming, retracted) {
+  if (!previous.curated || !incoming.curated ||
+      (previous.curation_version || 0) !== (incoming.curation_version || 0)) return incoming;
+  const completed = { ...incoming };
+  (previous.curated_fields || []).forEach((section) => {
+    const field = CURATED_PAPER_FIELDS[section];
+    if (!field || incoming[field] != null) return;
+    const pmids = previous.clinical_actionability?.pmids || [];
+    const confirmedEmpty = field === "clinical_actionability" && incoming[field] === null &&
+      pmids.length > 0 && pmids.every((pmid) => retracted.has(String(pmid)));
+    if (!confirmedEmpty) completed[field] = previous[field];
+  });
+  return completed;
+}
+
 // A reused OncoTagger verdict only gains the lazy fields still missing here;
 // nothing shown is replaced. Retracted papers are left out by shownResult(), and a
 // confirmed curator revert is handled before this (see mergeAnnotations).
-function fillReusedVerdict(previous, incoming) {
+function fillReusedVerdict(previous, incoming, retracted = new Set()) {
   const filled = { ...previous };
   const curated = new Set([...(previous.curated_fields || []), ...(incoming.curated_fields || [])]);
   ["supporting_quotes", "evidence_cards", ...lazyAnnotationFields].forEach((field) => {
@@ -1898,6 +1917,14 @@ function fillReusedVerdict(previous, incoming) {
     const missing = Array.isArray(filled[field]) ? !filled[field].length : !hasFieldValue(filled, field);
     if (missing && incoming[field] !== undefined) filled[field] = incoming[field];
   });
+  if (previous.curated && incoming.curated &&
+      (previous.curation_version || 0) === (incoming.curation_version || 0)) {
+    (previous.curated_fields || []).forEach((section) => {
+      const field = CURATED_PAPER_FIELDS[section];
+      if (field && field in incoming) filled[field] = incoming[field];
+    });
+    return keepReportedCuratedPapers(previous, filled, retracted);
+  }
   return filled;
 }
 
@@ -2197,7 +2224,8 @@ async function enrichAnnotationOnDemand(annotation, label = "details") {
 // learned for that run.
 function showLearnedRetractions() {
   renderAnnotationResult(state.currentResult);
-  renderCurationDialog();
+  const session = openCuratedSession();
+  if (session) renderCurationStatus(session, curationById("curation-status"));
 }
 
 // Resolves to null, changing nothing, once `stale()`.

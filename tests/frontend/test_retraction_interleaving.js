@@ -5,9 +5,8 @@
 // checks the run on screen against a model of what the fake server supplied:
 // its card, its shown record and its CSV/JSON exports list no paper confirmed
 // retracted for that run, list every other paper the server supplied for it, and
-// keep the latest curator version. Half the seeds model assessment mode off for
-// SYNPLAIN, an ordinary gene: the server then removes its retracted papers without
-// reporting them, and what it removed must stay removed. SYNTHETIC genes and PMIDs only.
+// keep the latest curator version. Half the seeds also model a silent removal from an uncurated ordinary gene.
+// Curated retractions are always reported, including with assessment mode off. SYNTHETIC genes and PMIDs only.
 // Run via tests/test_frontend_retraction_interleaving.py.
 "use strict";
 
@@ -52,8 +51,7 @@ const listing = (run_id, run, version) => ({
 });
 
 // An enrichment status as the server answers it: retracted papers left out, and
-// reported unless `silent` (SYNPLAIN with assessment mode off, before the server
-// reported a curator's retractions). `marker` tells the oracle the response was merged.
+// reported except for the separate silent uncurated ordinary-gene case.
 function enrichmentStatus(run, gene, version, silent, marker) {
   const record = served(run, gene, version);
   const listed = new Set([...record.citations, ...(record.retrieved_pmids || []),
@@ -72,7 +70,7 @@ function enrichmentStatus(run, gene, version, silent, marker) {
       dropped_pmids: gone.map((pmid) => ({ pmid, reason: "retracted" })),
     };
   }
-  const reported = gone.length && !(silent && gene === PLAIN);
+  const reported = gone.length && !(silent && gene === PLAIN && !version);
   return { status: "complete", annotations: [answer], ...(reported ? { retracted_pmids: { [gene]: gone } } : {}) };
 }
 
@@ -113,7 +111,7 @@ function world(silent) {
     removedSilently: [],
     version: 0, // the server's curator version of PLAIN
     learned: { A: {}, B: {} }, // logical run -> gene -> PMIDs reported retracted for it
-    bStarted: false, bPolls: 0, failNextSubmit: false,
+    bStarted: false, bPolls: 0, failNextSubmit: false, epoch: 0, currentRun: null, bShown: false,
     bPending: [], enrich: [], exported: {},
   };
   const logical = (id) => ({ "run-a": "A", "job-b": "B", "run-b": "B" })[id] || null;
@@ -139,7 +137,7 @@ function world(silent) {
     if (url === "/v1/annotate/run-a") return ok(listing("run-a", "A", model.version));
     if (url === "/v1/annotate/enrichment/jobs") {
       const gene = JSON.parse(options.body).annotations[0].gene;
-      const request = { gene, run: logical(app.state.currentResult?.run_id), state: "posted" };
+      const request = { gene, run: model.currentRun, epoch: model.epoch, state: "posted" };
       model.enrich.push(request);
       return ok({ job_id: "e", status_url: `/enrich/${model.enrich.length - 1}` });
     }
@@ -176,11 +174,14 @@ function world(silent) {
 const ACTIONS = [
   ["open saved run A", () => true, async ({ app, model }) => {
     model.removedSilently = [];
+    model.epoch += 1;
+    model.currentRun = "A";
     app.location.search = "?run=run-a";
     await app.loadSharedRun();
   }],
   ["submit job B", ({ app, model }) => !model.bStarted && !app.state.isRunning, async ({ app, model }) => {
     model.bStarted = true;
+    model.epoch += 1;
     app.state.inputMode = "single";
     app.state.queue = [{ fusion: REUSE }, { fusion: PLAIN }];
     app.runAnnotation();
@@ -195,6 +196,11 @@ const ACTIONS = [
     // the latest save is kept from the record on screen (reconcileCuratedRecord),
     // with whatever the server removed from it there.
     const next = model.bPending.shift();
+    if (!model.bShown) {
+      model.bShown = true;
+      model.epoch += 1;
+    }
+    model.currentRun = "B";
     const onScreen = logical(app.state.currentResult?.run_id);
     const carried = next.version < model.version
       ? model.removedSilently.filter((removed) => removed.run === onScreen && removed.gene === PLAIN)
@@ -235,6 +241,7 @@ const ACTIONS = [
   }],
   ["a new submission fails", ({ app }) => !app.state.isRunning, async ({ app, model }) => {
     model.failNextSubmit = true;
+    model.epoch += 1;
     app.state.inputMode = "single";
     app.state.queue = [{ fusion: REUSE }];
     await app.runAnnotation();
@@ -313,14 +320,13 @@ function check({ app, model, logical }) {
   });
 }
 
-// After a step: a status read in it and merged (its marker is on the run's record)
-// removed, without reporting them, whatever papers it lacks.
+// A decoded response counts if its request has not been invalidated and its
+// run is still on screen. This is determined from modeled actions, not output.
 function noteSilentRemovals({ app, model, logical }) {
-  const run = logical(app.state.currentResult?.run_id);
+  const run = model.currentRun;
   model.enrich.filter((request) => request.state === "decoded" && !request.noted).forEach((request) => {
     request.noted = true;
-    const raw = app.state.currentResult?.annotations?.find((annotation) => annotation.gene === request.gene);
-    if (!run || request.run !== run || raw?.gene_summary !== request.marker || request.version !== model.version) return;
+    if (!run || request.run !== run || request.epoch !== model.epoch || request.version !== model.version) return;
     if (request.body.retracted_pmids) return;
     const supplied = new Set(request.body.annotations[0].citations);
     const before = expectedBase(run, request.gene, model.version);

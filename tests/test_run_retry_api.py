@@ -376,6 +376,103 @@ def test_a_gene_whose_last_citation_is_now_retracted_can_be_rechecked(
         assert store.updated_runs == []
 
 
+
+def test_rejected_retry_does_not_sanitize_unrelated_rows(monkeypatch, fresh_jobs):
+    async def find_retracted(pmids):
+        return {"222"} & set(pmids)
+
+    monkeypatch.setattr(result_sanitizer, "find_retracted_pmids", find_retracted)
+    stored = _stored_run(annotations=[
+        {"gene": "BRAF", "insufficient_evidence": False, "citations": ["111"]},
+        {"gene": "TP53", "insufficient_evidence": False, "citations": ["222"]},
+    ])
+    store = _FakeRunStore(stored)
+    _use_store(monkeypatch, store)
+    response = TestClient(main.app).post(
+        "/v1/runs/run-1/retry", json={"kind": "no_result", "inputs": ["BRAF"]})
+    assert response.status_code == 422
+    assert store.updated_runs == []
+    assert store.stored == stored
+
+
+def test_accepted_retry_preflight_only_changes_requested_gene(monkeypatch, fresh_jobs):
+    looked_up = []
+    async def find_retracted(pmids):
+        looked_up.extend(pmids)
+        return {"111", "222", "333"} & set(pmids)
+
+    monkeypatch.setattr(result_sanitizer, "find_retracted_pmids", find_retracted)
+    stored = _stored_run(annotations=[
+        {"gene": "BRAF", "insufficient_evidence": False, "citations": ["111"]},
+        {"gene": "TP53", "insufficient_evidence": False, "citations": ["222"]},
+    ], fusion_evidence=[{"fusion": "EML4::ALK", "pmids": ["333"]}])
+    store = _FakeRunStore(copy.deepcopy(stored))
+    _use_store(monkeypatch, store)
+    async def pipeline(fusions, **kwargs):
+        assert store.stored["annotations"][0]["citations"] == []
+        assert store.stored["annotations"][1] == stored["annotations"][1]
+        assert store.stored["fusion_evidence"] == stored["fusion_evidence"]
+        return _result([_annotation("BRAF", insufficient_evidence=True)])
+
+    monkeypatch.setattr(main, "run_pipeline", pipeline)
+    client = TestClient(main.app)
+    response = client.post("/v1/runs/run-1/retry", json={"kind": "no_result", "inputs": ["BRAF"]})
+    assert response.status_code == 200
+    assert _poll(client, response.json()["status_url"])["status"] == "complete"
+    assert set(looked_up) == {"111"}
+    assert store.stored["annotations"][1] == stored["annotations"][1]
+    assert store.stored["fusion_evidence"] == stored["fusion_evidence"]
+
+
+@pytest.mark.parametrize("still_eligible", [True, False])
+def test_retry_preflight_reloads_and_revalidates_on_revision_conflict(monkeypatch, still_eligible):
+    async def find_retracted(pmids):
+        return {"111"} & set(pmids)
+
+    monkeypatch.setattr(result_sanitizer, "find_retracted_pmids", find_retracted)
+    stored = _stored_run(annotations=[
+        {"gene": "BRAF", "insufficient_evidence": False, "citations": ["111"]},
+        {"gene": "TP53", "citations": ["222"]},
+    ])
+    class ConflictingStore(_FakeRunStore):
+        def __init__(self, result):
+            super().__init__(result)
+            self.revision = 0
+            self.attempts = 0
+
+        async def get_run_with_revision(self, run_id):
+            return copy.deepcopy(self.stored), self.revision
+
+        async def update_run_result_if_unchanged(self, run_id, result, revision):
+            self.attempts += 1
+            if self.attempts == 1:
+                self.stored["annotations"][1]["citations"] = ["999"]
+                if not still_eligible:
+                    self.stored["annotations"][0]["citations"] = ["444"]
+                self.revision += 1
+                return False
+            assert revision == self.revision
+            self.stored = result
+            return True
+
+    store = ConflictingStore(copy.deepcopy(stored))
+    inputs = [main.FusionInput(fusion="BRAF")]
+    async def run():
+        return await main._retry_preflight(store, "run-1", stored, inputs, "no_result", persist=True)
+
+    if still_eligible:
+        asyncio.run(run())
+        assert store.stored["annotations"][0]["citations"] == []
+        assert store.attempts == 2
+    else:
+        with pytest.raises(main.HTTPException) as exc:
+            asyncio.run(run())
+        assert exc.value.status_code == 422
+        assert store.stored["annotations"][0]["citations"] == ["444"]
+        assert store.attempts == 1
+    assert store.stored["annotations"][1]["citations"] == ["999"]
+    assert store.stored["fusion_evidence"] == stored["fusion_evidence"]
+
 def test_failed_retry_job_leaves_the_run_unchanged(monkeypatch, fresh_jobs):
     async def failing_pipeline(fusions, **kwargs):
         await kwargs["on_annotation"](_annotation("ALK", gene_summary="partial"))

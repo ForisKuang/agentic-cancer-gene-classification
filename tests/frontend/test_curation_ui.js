@@ -877,7 +877,6 @@ async function test_a_conflict_preview_leaves_out_papers_retracted_for_the_run()
     }),
   });
   render(app, geneResult());
-  app.rememberRetractions("run-1", { ALK: ["9"] });
   await toDraft(app);
   current = {
     version: 4,
@@ -896,6 +895,8 @@ async function test_a_conflict_preview_leaves_out_papers_retracted_for_the_run()
   await waitFor(() => byData(app.root("curation-status"), "curation", "reload-conflict").length, "conflict");
   oneByData(app.root("curation-status"), "curation", "reload-conflict").click();
   await waitFor(() => byData(app.root("curation-status"), "curation", "conflict-preview").length, "preview");
+  app.rememberRetractions("run-1", { ALK: ["9"] });
+  app.showLearnedRetractions();
   const shown = oneByData(app.root("curation-status"), "curation", "conflict-preview").querySelectorAll("dd")
     .map((dd) => dd.textContent);
   assert.deepStrictEqual(shown.filter((text) => /\b9\b/.test(text)), ["Retracted: PMID 9"], `preview: ${shown.join(" | ")}`);
@@ -926,7 +927,20 @@ async function test_an_open_editor_names_a_retracted_pmid_still_in_its_draft() {
   assert.deepStrictEqual([...session.lists.evidence], ["111", "222"]);
   assert.strictEqual(byData(app.root("curation-status"), "curation", "retracted-in-draft").length, 0);
 
+  const input = byData(app.root("curation-body"), "curation", "evidence-input")[0];
+  input.value = "987654";
+  const precedentInput = byData(app.root("curation-body"), "curation", "precedent-input")[0];
+  precedentInput.value = "123456";
+  input.focus();
+  input.selectionStart = 2;
+  input.selectionEnd = 5;
   await app.enrichAnnotationOnDemand(app.state.currentResult.annotations[0]);
+  assert.strictEqual(byData(app.root("curation-body"), "curation", "evidence-input")[0], input);
+  assert.strictEqual(input.value, "987654");
+  assert.strictEqual(precedentInput.value, "123456");
+  assert.strictEqual(app.document.activeElement, input);
+  assert.strictEqual(input.selectionStart, 2);
+  assert.strictEqual(input.selectionEnd, 5);
   const notice = () => byData(app.root("curation-status"), "curation", "retracted-in-draft")[0]?.textContent || "";
   await waitFor(() => notice(), "notice");
   assert.match(notice(), /PMID 111 has been confirmed as retracted and is still in this draft/);
