@@ -545,9 +545,8 @@ async function testCountsAndSidebarFilterUpdate() {
 }
 
 // ALK is a no-result only because of a retraction the browser learned for this
-// run; the server checks the run's stored row and would reject a re-check of it.
-// Whatever "Re-check" offers is what clicking it sends.
-async function testARecheckOfferedIsARecheckSent() {
+// run. Re-check is offered for it, sends it, and writes what comes back.
+async function testAGeneHiddenByARetractionCanBeRechecked() {
   const posts = [];
   const sandbox = app(async (url, options = {}) => {
     if (url === "/v1/runs/run-1/retry" && options.method === "POST") {
@@ -555,35 +554,32 @@ async function testARecheckOfferedIsARecheckSent() {
       return { ok: true, status: 200, json: async () => ({ job_id: "job-2", status_url: "/v1/annotate/jobs/job-2" }), text: async () => "" };
     }
     if (url === "/v1/annotate/jobs/job-2") {
-      return { ok: true, status: 200, json: async () => ({ status: "complete", annotations: [] }), text: async () => "" };
+      const annotations = [{ gene: "ALK", cancer_associated: true, insufficient_evidence: true, citations: [], gene_summary: "Re-checked" }];
+      return { ok: true, status: 200, json: async () => ({ status: "complete", result: { annotations } }), text: async () => "" };
     }
     throw new Error(`unexpected fetch ${url}`);
   });
-  const retractedOnly = { gene: "ALK", cancer_associated: true, insufficient_evidence: false, citations: ["90000001"] };
-  sandbox.rememberRetractions("run-1", { ALK: ["90000001"] });
+  const hidden = { gene: "ALK", cancer_associated: true, insufficient_evidence: false, citations: ["90000001"] };
   const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+  sandbox.rememberRetractions("run-1", { ALK: ["90000001"] });
 
-  renderNoResult(sandbox, [retractedOnly]);
-  sandbox.state.currentRunInputs = [];
-  assert.strictEqual(sandbox.state.resultsViewMode, "noresult", "ALK shows as a no-result");
-  const offered = recheckButton(sandbox);
-  if (offered) {
-    offered.click();
-    await tick();
-    assert.strictEqual(posts.length, 1, "the re-check offered was sent");
-  }
-
-  posts.length = 0;
-  renderNoResult(sandbox, [retractedOnly, noResult]);
+  renderNoResult(sandbox, [hidden, noResult]);
   sandbox.state.currentRunInputs = [];
   recheckButton(sandbox).click();
   await tick();
-  assert.deepStrictEqual(posts.map((post) => post.inputs), [[{ fusion: "BRAF" }]]);
+  assert.deepStrictEqual(posts.map((post) => post.inputs), [[{ fusion: "ALK" }, { fusion: "BRAF" }]]);
+  assert.strictEqual(sandbox.state.currentResult.annotations[0].gene_summary, "Re-checked");
+
+  // Hidden because a curator's own list was retracted: a re-check can't change it.
+  const curated = { ...hidden, curated: true, curation_version: 1, curated_fields: ["citations"] };
+  renderNoResult(sandbox, [curated]);
+  assert.strictEqual(sandbox.state.resultsViewMode, "noresult");
+  assert.strictEqual(recheckButton(sandbox), undefined);
 }
 
 const tests = [
   testButtonsGateOnPermissionAndKind,
-  testARecheckOfferedIsARecheckSent,
+  testAGeneHiddenByARetractionCanBeRechecked,
   testRetryErrorsPostsGenesAndMergesInPlace,
   testRecheckNoResultForcesRefreshAndFallsBackToGeneInput,
   testFusionWithPermanentlyRejectedPartnerSendsOnlyTheGene,

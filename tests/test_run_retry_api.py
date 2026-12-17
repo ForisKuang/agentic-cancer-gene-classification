@@ -17,6 +17,7 @@ from src.api_keys import ApiKeyRecord, InMemoryRateLimiter, generate_api_key, ha
 from src.auth import AuthenticatedUser
 from src.config import settings
 from src.models.schema import AnnotationResult, FusionEvidenceResult, GeneAnnotation
+from src.pipeline import result_sanitizer
 from tests.auth_helpers import session_token_for
 
 
@@ -340,6 +341,39 @@ def test_no_result_retry_defaults_to_force_refresh(monkeypatch, fresh_jobs, over
 
     assert _poll(client, response.json()["status_url"])["status"] == "complete"
     assert seen[0]["force_refresh"] is expected
+
+
+@pytest.mark.parametrize("retracted,status", [({"111"}, 200), (set(), 422), (None, 422)])
+def test_a_gene_whose_last_citation_is_now_retracted_can_be_rechecked(
+    monkeypatch, fresh_jobs, retracted, status
+):
+    """The browser shows it as a no-result; the saved run still has the citation.
+    A failed retraction check (None) removes nothing."""
+    async def find_retracted(pmids):
+        if retracted is None:
+            raise ConnectionError("PubMed is down")
+        return retracted & set(pmids)
+
+    monkeypatch.setattr(result_sanitizer, "find_retracted_pmids", find_retracted)
+    _ok_pipeline(monkeypatch, annotations=[
+        _annotation("BRAF", insufficient_evidence=True, gene_summary="Re-checked")])
+    stored = _stored_run(fusion_evidence=[], annotations=[
+        {"gene": "BRAF", "insufficient_evidence": False, "citations": ["111"]},
+        {"gene": "TP53", "insufficient_evidence": False, "citations": ["222"]},
+    ])
+    store = _FakeRunStore(stored)
+    _use_store(monkeypatch, store)
+    client = TestClient(main.app)
+
+    response = client.post("/v1/runs/run-1/retry", json={"kind": "no_result", "inputs": ["BRAF"]})
+
+    assert response.status_code == status
+    if status == 200:
+        assert _poll(client, response.json()["status_url"])["status"] == "complete"
+        assert store.stored["annotations"][0]["gene_summary"] == "Re-checked"
+        assert store.stored["annotations"][1]["citations"] == ["222"]
+    else:
+        assert store.updated_runs == []
 
 
 def test_failed_retry_job_leaves_the_run_unchanged(monkeypatch, fresh_jobs):

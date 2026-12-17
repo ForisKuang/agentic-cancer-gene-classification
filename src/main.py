@@ -1321,6 +1321,16 @@ def _annotation_match_keys(annotation: Dict[str, Any]) -> set[str]:
     return keys
 
 
+def _names_a_cited_row(stored_result: Dict[str, Any], inputs: List[FusionInput]) -> bool:
+    """Whether an input names a row that cites papers, so is not a no-result as saved."""
+    tokens = {_normalized_retry_token(item.fusion) for item in inputs}
+    return any(
+        row.get("citations") and not row.get("error") and not row.get("insufficient_evidence")
+        and tokens & _annotation_match_keys(row)
+        for row in stored_result.get("annotations") or []
+    )
+
+
 def _validate_retry_inputs(
     stored_result: Dict[str, Any], inputs: List[FusionInput], kind: RunRetryKind,
 ) -> Tuple[List[FusionInput], Dict[str, str]]:
@@ -2680,6 +2690,12 @@ async def retry_run_annotations(
     stored = await store.get_run(run_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Run not found")
+    if request.kind == "no_result" and _names_a_cited_row(stored, request.inputs):
+        # The browser may show the gene as a no-result because enrichment found its
+        # citations retracted since the run was saved. Strip them from the saved run
+        # as opening it does, so the rows checked here are those on screen.
+        await _load_sanitized_run(store, run_id, stored)
+        stored = await store.get_run(run_id) or stored
     retry_inputs, targets = _validate_retry_inputs(stored, request.inputs, request.kind)
     force_refresh = (
         request.force_refresh if request.force_refresh is not None
@@ -3015,6 +3031,21 @@ async def _sanitize_stored_run(run_store: Any, run_id: str, result: AnnotationRe
     return result
 
 
+async def _load_sanitized_run(run_store: Any, run_id: str, stored: Dict[str, Any]) -> AnnotationResult:
+    """A stored run's pipeline result with its tumor context resolved and its
+    retracted papers stripped, both persisted."""
+    result = AnnotationResult(**stored)
+    confirmed = await ensure_annotation_tumor_types(result, run_store, run_id)
+    if confirmed and hasattr(run_store, "set_run_annotation_tumor_types"):
+        # Only the confirmed map entries, atomically, so a slow reconstruction
+        # never overwrites concurrent sanitizer or fusion-evidence writes.
+        try:
+            await run_store.set_run_annotation_tumor_types(run_id, confirmed)
+        except Exception:
+            logger.exception("Failed to persist tumor context for run %s", run_id)
+    return await _sanitize_stored_run(run_store, run_id, result)
+
+
 @app.get("/v1/annotate/{run_id}", response_model=AnnotationResult)
 async def get_annotation_run(
     run_id: str,
@@ -3026,16 +3057,7 @@ async def get_annotation_run(
     if stored is None:
         raise HTTPException(status_code=404, detail="Run not found")
     run_store = http_request.app.state.run_store
-    result = AnnotationResult(**stored)
-    confirmed = await ensure_annotation_tumor_types(result, run_store, run_id)
-    if confirmed and hasattr(run_store, "set_run_annotation_tumor_types"):
-        # Only the confirmed map entries, atomically, so a slow reconstruction
-        # never overwrites concurrent sanitizer or fusion-evidence writes.
-        try:
-            await run_store.set_run_annotation_tumor_types(run_id, confirmed)
-        except Exception:
-            logger.exception("Failed to persist tumor context for run %s", run_id)
-    result = await _sanitize_stored_run(run_store, run_id, result)
+    result = await _load_sanitized_run(run_store, run_id, stored)
     # Runs are stored pipeline-pure; overlay the CURRENT curator overrides so
     # old shared links follow later curator edits and reverts.
     return await overlay_annotation_result(result, run_store)

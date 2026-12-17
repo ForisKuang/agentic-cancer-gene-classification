@@ -1483,13 +1483,15 @@ function retryableErrorAnnotations(annotations) {
 // "No result" rows without an error are genes the pipeline could not ground.
 // Re-check them with force_refresh, since a cached low-evidence result would
 // just repeat itself.
-// `annotations`: as shown (shownResult). A gene that is a no-result only there,
-// because of a retraction the browser learned, is not offered: the server checks
-// the run's stored row and would reject the whole re-check.
+// `annotations`: as shown (shownResult), so a gene whose last citation a learned
+// retraction hid is included; the server strips it from the saved run too. Not
+// when that citation was a curator's: the list is the curator's to change, the
+// saved pipeline row still has a result, and the server would reject the re-check.
 function recheckNoResultAnnotations(annotations) {
   const stored = new Map((state.currentResult?.annotations || []).map((annotation) => [annotation.gene, annotation]));
-  const noResult = (annotation) => annotation?.insufficient_evidence && !annotation.error;
-  return (annotations || []).filter((annotation) => noResult(annotation) && noResult(stored.get(annotation.gene) || annotation));
+  return (annotations || []).filter((annotation) => isRetryEligible(annotation, "noresult") &&
+    (!annotation.curated_fields?.includes("citations") ||
+      (stored.get(annotation.gene) || annotation).insufficient_evidence));
 }
 
 // Same normalization as the server's _normalized_retry_token.
@@ -1565,8 +1567,10 @@ function rowHasGeneIdentity(row) {
 
 // `mismatches` collects { rowGene, message } for target rows left unchanged:
 // the retried input now resolves to a different gene, to none, or no usable
-// result came back for it.
-function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches = []) {
+// result came back for it. Rows are judged as shown in `run`, the server's as
+// stored without their retracted papers.
+function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches = [], run = currentRunKey()) {
+  const eligible = (row) => isRetryEligible(shownAnnotation(row, run), kind);
   const merged = [...(existing || [])];
   const updated = new Set();
   (incoming || []).forEach((annotation) => {
@@ -1576,7 +1580,7 @@ function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches =
     if (blank && !keys.size && targets.size === 1) keys = new Set(targets);
     const matches = [];
     merged.forEach((row, index) => {
-      if (keys.has(normalizedRetryToken(row.gene)) && isRetryEligible(row, kind)) matches.push(index);
+      if (keys.has(normalizedRetryToken(row.gene)) && eligible(row)) matches.push(index);
     });
     if (!matches.length) return;
     const [first, ...rest] = matches;
@@ -1599,14 +1603,14 @@ function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches =
       });
       return;
     }
-    if (annotationRank(annotation) < annotationRank(merged[first])) return;
+    if (annotationRank(annotation) < annotationRank(shownAnnotation(merged[first], run))) return;
     const resolvedInputs = mergedResolvedInputs(merged[first], annotation);
     merged[first] = resolvedInputs.length
       ? { ...annotation, resolved_inputs: resolvedInputs }
       : annotation;
     updated.add(normalizedRetryToken(rowGene));
     rest.reverse().forEach((index) => {
-      if (annotationRank(merged[index]) <= annotationRank(annotation)) merged.splice(index, 1);
+      if (annotationRank(shownAnnotation(merged[index], run)) <= annotationRank(annotation)) merged.splice(index, 1);
     });
   });
   // Every target row still waiting for a result says why it wasn't updated,
@@ -1614,7 +1618,7 @@ function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches =
   const reported = new Set(mismatches.map(({ rowGene }) => normalizedRetryToken(rowGene)));
   merged.forEach((row) => {
     const key = normalizedRetryToken(row.gene);
-    if (!targets.has(key) || updated.has(key) || reported.has(key) || !isRetryEligible(row, kind)) return;
+    if (!targets.has(key) || updated.has(key) || reported.has(key) || !eligible(row)) return;
     mismatches.push({
       rowGene: row.gene,
       message: `${row.gene}: no usable result was returned; not updated`,
