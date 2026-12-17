@@ -1,0 +1,178 @@
+{
+ "_synthetic": "SYNTHETIC test fixture: invented gene, not OncoTagger output",
+ "basis": {
+  "F3": [
+   "PMID:91000011"
+  ],
+  "Px3": [
+   "PMID:91000012"
+  ]
+ },
+ "basis_detail": {},
+ "bucket": "III",
+ "cancer_codes_level1": [
+  "BOWEL"
+ ],
+ "cancer_codes_unmapped": [],
+ "cancer_type_tiers": {},
+ "cost": {
+  "usd": 0.0
+ },
+ "evidence_filters": {},
+ "features": {
+  "synthetic_feature": 1
+ },
+ "four_class": {
+  "basis": {
+   "functional": [
+    "PMID:91000011",
+    "PMID:91000012",
+    "GL:synthetic_guideline:1"
+   ]
+  },
+  "class": "III",
+  "class_i_ii_subtypes": [],
+  "class_iii_subtype": "IIIa",
+  "label": "SYNTHETIC functional",
+  "rule": "SYNTHETIC: >=2 relevant cancer abstracts"
+ },
+ "gene": "SYNTHOT2",
+ "hgnc_id": "HGNC:999102",
+ "items": {
+  "abstracts": [
+   {
+    "extraction": {
+     "roles": [
+      {
+       "alteration": "mutation",
+       "analysis_type": "synthetic",
+       "biomarker_context": null,
+       "cancer_types": [
+        "LUNG"
+       ],
+       "diagnosis_defining": false,
+       "drugs": [],
+       "effect": "synthetic",
+       "guideline_quote": null,
+       "guideline_statement": false,
+       "resistance_kind": null,
+       "result_strength": "moderate",
+       "role": "biomarker",
+       "selected_by_biomarker": false
+      }
+     ]
+    },
+    "pmid": "91000011",
+    "title": "SYNTHETIC study eleven"
+   },
+   {
+    "extraction": {
+     "roles": [
+      {
+       "alteration": "mutation",
+       "analysis_type": "synthetic",
+       "biomarker_context": null,
+       "cancer_types": [
+        "LUNG"
+       ],
+       "diagnosis_defining": false,
+       "drugs": [],
+       "effect": "synthetic",
+       "guideline_quote": null,
+       "guideline_statement": false,
+       "resistance_kind": null,
+       "result_strength": "moderate",
+       "role": "biomarker",
+       "selected_by_biomarker": false
+      }
+     ]
+    },
+    "pmid": "91000012",
+    "title": "SYNTHETIC study twelve"
+   },
+   {
+    "extraction": {
+     "roles": [
+      {
+       "alteration": "mutation",
+       "analysis_type": "synthetic",
+       "biomarker_context": null,
+       "cancer_types": [
+        "LUNG"
+       ],
+       "diagnosis_defining": false,
+       "drugs": [],
+       "effect": "synthetic",
+       "guideline_quote": null,
+       "guideline_statement": false,
+       "resistance_kind": null,
+       "result_strength": "moderate",
+       "role": "biomarker",
+       "selected_by_biomarker": false
+      }
+     ]
+    },
+    "pmid": "91000013",
+    "title": "SYNTHETIC alias-noise study"
+   }
+  ],
+  "fda_cdx": [],
+  "fda_pgx_toxicity": [],
+  "trials": [],
+  "web": []
+ },
+ "levels": {
+  "flags": [],
+  "functional_direction": {
+   "oncogenic": 0,
+   "tumor_suppressive": 1
+  },
+  "functional_level": "F3",
+  "gate_pass": true,
+  "headline_level": "F3",
+  "highest_diagnostic_level": null,
+  "highest_prognostic_level": "Px3",
+  "highest_resistance_level": null,
+  "highest_sensitive_level": null
+ },
+ "model_id": "synthetic-extractor-model",
+ "n_items": 0,
+ "n_reviewed": 0,
+ "n_usable_abstracts": 0,
+ "per_cancer_type_level1": {
+  "BOWEL": [
+   "F3"
+  ]
+ },
+ "per_cancer_type_unresolved": [],
+ "retrieval": {
+  "aliases": [],
+  "counts": {},
+  "queries": [
+   "SYNTHETIC query"
+  ]
+ },
+ "reviewed": [
+  {
+   "id": "PMID:91000013",
+   "quality": "low",
+   "review": {
+    "design_fit": "poor",
+    "directness": "indirect",
+    "independence": "yes",
+    "note": "SYNTHETIC: alias collision, abstract is about an unrelated protein",
+    "overstatement": "no"
+   },
+   "source": "abstract",
+   "title": "SYNTHETIC alias-noise study",
+   "weight": 0.1
+  }
+ ],
+ "run_id": "synthetic_run_a",
+ "s2": {},
+ "seconds": 1.0,
+ "source_scores": {
+  "synthetic": 0.5
+ },
+ "vocabulary": "oncotree_level1"
+}

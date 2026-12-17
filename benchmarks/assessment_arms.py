@@ -1,20 +1,43 @@
 """Holdout benchmark for assessment mode, three arms side by side.
 
   (a) normal            - the independent ACGC pipeline (assessment mode off)
-  (b) assessment-haiku  - assessment mode, rationale by SYNTHESIS_FAST_MODEL (Haiku)
-  (c) assessment-opus   - assessment mode, rationale by SYNTHESIS_MODEL (Opus)
+  (b) assessment-haiku  - routed assessment mode, rationale by SYNTHESIS_FAST_MODEL (Haiku)
+  (c) assessment-opus   - routed assessment mode, rationale by SYNTHESIS_MODEL (Opus)
+
+"Routed": OncoTagger records go through the class policy the pipeline uses
+(src/pipeline/oncotagger_policy.py, with the configured ONCOTAGGER_* floors).
+Each holdout gene has one route, fixed before the run and recorded with its
+OncoTagger class (report["gene_routes"], and per arm in per_gene_report):
+
+  verdict_reuse  - the verdict is adopted; the arm's model writes the rationale
+  evidence_only  - the normal pipeline decides, with OncoTagger's papers added
+  ignored        - weak/unknown class, score filter or blinding: normal pipeline
+  not_in_export  - no record for the gene: normal pipeline
+
+Every arm, the normal one included, is also scored per route over the same genes
+(by_route). Only verdict_reuse genes can differ between Haiku and Opus by
+design: the other routes run the same normal pipeline in both arms, so
+differences there are run-to-run noise. ``ignored`` and ``not_in_export`` genes
+are the normal pipeline in all three arms.
+
+Results are EXPLORATORY: OncoTagger's export does not record its blinding, so
+its verdicts may reflect curated (e.g. OncoKB) answers. Production ignores such
+records unless ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS lists the
+producer; that default is unchanged. The assessment arms set it to admit
+"oncotagger" for their own run only, and the report and the printed output say so.
 
 Each arm runs the same holdout genes through run_pipeline with no run store
 (no gene-annotation cache, so every arm computes fresh) and reports wall-clock
 and per-gene latency next to ACGC's usual metrics (cancer_associated
-accuracy / kappa, citation P/R/F1, optional LLM judge).
+accuracy / kappa, citation P/R/F1, optional LLM judge). Only arms (b) and (c)
+read the assessment file (always the file, whatever ASSESSMENT_MODE_SOURCE says).
 
-Normal mode stays the independent benchmark: only arms (b) and (c) read the
-assessment file, and holdout genes without a usable assessment fall back to
-the normal pipeline inside those arms too (reported as `assessed_genes`).
+Check coverage, routes and planned paid calls first. This resolves genes
+(HGNC/Ensembl/NCBI) but makes no LLM call:
 
-This makes live NCBI and Anthropic/Bedrock calls; run it only with keys
-configured:
+  python -m benchmarks.run_benchmark --assessment-file <file> --assessment-preflight
+
+The run itself makes live NCBI and paid Anthropic/Bedrock calls:
 
   python -m benchmarks.run_benchmark \\
       --assessment-file path/to/oncotagger-assessments-<run_id>-gene-assessment-1.jsonl \\
@@ -33,8 +56,9 @@ model family:
 - an export that does not load and validate (missing, corrupt, invalid
   records, mixed versions, duplicates) or has no usable record (with the
   current blinding/synthetic settings);
-- an export that assesses none of the holdout genes as the PIPELINE matches
-  them: the holdout fusions go through the pipeline's own resolver
+- an export with no verdict_reuse holdout gene (neither model would write
+  anything, so the Haiku and Opus arms would be the same run), as the PIPELINE
+  matches genes: the holdout fusions go through the pipeline's own resolver
   (orchestrator.normalize_fusions) and each resolved gene through the
   runtime lookup (AssessmentIndex.lookup: HGNC ID first, then canonical
   symbol, refusing an HGNC conflict). Resolution needs HGNC/Ensembl/NCBI;
@@ -68,17 +92,37 @@ from __future__ import annotations
 import logging
 import re
 import statistics
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from src.config import settings
+from src.config import settings, settings_override
+from src.pipeline.oncotagger_policy import FETCH_FAILED
 
 logger = logging.getLogger(__name__)
 
 ARMS = ("normal", "assessment-haiku", "assessment-opus")
+
+VERDICT_REUSE = "verdict_reuse"
+EVIDENCE_ONLY = "evidence_only"
+IGNORED = "ignored"
+NOT_IN_EXPORT = "not_in_export"
+ROUTES = (VERDICT_REUSE, EVIDENCE_ONLY, IGNORED, NOT_IN_EXPORT)
+NORMAL_PIPELINE = "normal_pipeline"  # route_taken of a gene no record influenced
+# route_taken of an evidence_only gene that got no new OncoTagger paper: a normal run in effect.
+EVIDENCE_NO_PAPERS = "evidence_no_papers"
+# route_taken of an evidence_only gene whose annotation is an error, whatever its papers.
+ANNOTATION_FAILED = "annotation_failed"
+
+EXPLORATORY_NOTE = (
+    "EXPLORATORY: OncoTagger's export does not record its blinding mode, so its verdicts may reflect "
+    "curated (e.g. OncoKB) answers; agreement with curators is not independent evidence"
+)
+ROUTE_NOTE = (
+    "Only verdict_reuse genes can differ between the Haiku and Opus arms by design; the other routes run "
+    "the same normal pipeline in both, so differences there are run-to-run noise"
+)
 
 
 # The model family each assessment arm claims to measure.
@@ -113,6 +157,11 @@ def load_export(assessment_file: Path):
             f"assessment file has no usable record (ignored: {index.ignored or 'none'}); the assessment "
             "arms would run the normal pipeline for every gene"
         )
+    if index.scores_warning:
+        # The service runs on with a warning; a paid comparison without its evidence tier should not.
+        raise ArmsPreflightError(
+            f"{index.scores_warning} Write the scores sidecar (oncotagger_import --write-scores) or unset the filter"
+        )
     return index
 
 
@@ -127,6 +176,138 @@ async def resolve_with_pipeline(fusions: Sequence[str]):
             "cannot resolve the holdout genes with the pipeline's resolver "
             f"(needs HGNC/Ensembl/NCBI network access): {exc}"
         ) from exc
+
+
+def _ignored_reason(record, admitted: bool) -> str:
+    """Why the pipeline ignores an export record it would otherwise match."""
+    from src.pipeline import oncotagger_policy as policy
+
+    if not admitted:
+        return "synthetic" if record.synthetic and not settings.assessment_mode_allow_synthetic else (
+            f"blinding_mode:{record.provenance.blinding_mode}"
+        )
+    final_class = policy.headline(record)
+    if final_class is None:
+        return "unknown_class"
+    unfiltered = policy.tier(
+        final_class, None, reuse_min_class=settings.oncotagger_reuse_min_class,
+        evidence_min_class=settings.oncotagger_evidence_min_class, evidence_min_score=None,
+    )
+    return "below_evidence_min_score" if unfiltered != policy.IGNORE else "below_evidence_min_class"
+
+
+def gene_routes(assessment_file: Path, index, gene_map) -> List[Dict[str, Any]]:
+    """The route of every gene the run will annotate (unscored fusion partners included).
+
+    ``index`` is the pipeline's own routed index, so it decides the route; the
+    unfiltered records only explain genes it does not match. Call it under the
+    arms' settings.
+    """
+    from src.pipeline import oncotagger_policy as policy
+    from src.pipeline.assessment_mode import candidate_pmids
+    from src.pipeline.assessments import _index_settings, build_index, read_assessments
+
+    records = read_assessments(assessment_file)
+    everything = build_index(records, require_full_blinding=False, allow_synthetic=True)
+    admitted = build_index(records, **_index_settings())
+    routes = []
+    for canonical, (resolved, _inputs) in gene_map.items():
+        used = index.lookup(resolved)
+        record = used or everything.lookup(resolved)
+        if used is not None:
+            route = EVIDENCE_ONLY if index.tier(used) == policy.EVIDENCE else VERDICT_REUSE
+            reason = None
+        elif record is not None:
+            route, reason = IGNORED, _ignored_reason(record, admitted.lookup(resolved) is not None)
+        else:
+            unresolved = not resolved.resolved or resolved.unresolvable
+            route, reason = NOT_IN_EXPORT, "gene_not_resolved" if unresolved else "no_record"
+        # Papers the pipeline will try to fetch for this route (PubMed may return fewer).
+        papers = {VERDICT_REUSE: candidate_pmids, EVIDENCE_ONLY: lambda r: r.supporting_pmids()}.get(route)
+        is_oncotagger = record is not None and record.provenance.producer == policy.PRODUCER
+        routes.append({
+            "gene": canonical,
+            "hgnc_id": resolved.hgnc_id,
+            "assessment_id": record.assessment_id if record is not None else None,
+            "producer": record.provenance.producer if record is not None else None,
+            "blinding_mode": record.provenance.blinding_mode if record is not None else None,
+            "oncotagger_class": policy.headline(record) if is_oncotagger else None,
+            "route": route,
+            "reason": reason,
+            "candidate_papers": len(papers(record)) if papers else None,
+        })
+    return routes
+
+
+def holdout_routes(
+    routes: List[Dict[str, Any]], holdout_genes: Sequence[str], symbol_map: Dict[str, str]
+) -> List[Dict[str, Any]]:
+    """One row per distinct holdout gene: ``gene`` is the holdout symbol, ``resolved_gene`` the pipeline's."""
+    by_gene = {route["gene"].upper(): route for route in routes}
+    rows = []
+    for gene in dict.fromkeys(holdout_genes):
+        resolved = symbol_map.get(gene, gene)
+        route = by_gene.get(resolved.upper()) or {
+            "hgnc_id": None, "assessment_id": None, "producer": None, "blinding_mode": None,
+            "oncotagger_class": None, "route": NOT_IN_EXPORT, "reason": "gene_not_resolved",
+            "candidate_papers": None,
+        }
+        rows.append({**route, "gene": gene, "resolved_gene": resolved})
+    return rows
+
+
+def route_counts(rows: Iterable[Dict[str, Any]]) -> Dict[str, int]:
+    rows = list(rows)
+    return {route: sum(1 for row in rows if row["route"] == route) for route in ROUTES}
+
+
+def planned_llm_calls(
+    arms: Iterable[str], routes: List[Dict[str, Any]], gene_map, holdout: List[Dict], no_judge: bool
+) -> Dict[str, Any]:
+    """Planned paid calls per arm: the first call of each step, for every gene that can reach it.
+
+    Calls known to be skipped are left out and named in ``skipped``: the rationale
+    of a reused verdict whose record names no paper (assessment_mode returns
+    before the model call), and the judge without a reference summary
+    (judge._judge_one scores it itself). ``upper_bounds`` says which of the rest
+    still depend on the run; PLANNED_CALLS_NOTE says what can add calls.
+    """
+    unresolvable = {canonical for canonical, (resolved, _inputs) in gene_map.items() if resolved.unresolvable}
+    reused = [route for route in routes if route["route"] == VERDICT_REUSE]
+    without_papers = [route["gene"] for route in reused if not route["candidate_papers"]]
+    without_reference = [row["gene"] for row in holdout if not row.get("gene_summary")]
+    judged = 0 if no_judge else len(holdout) - len(without_reference)
+    annotated = len(routes) - len(unresolvable)  # unresolvable genes never reach a model
+    plan = {}
+    for arm in arms:
+        assessed = arm != "normal"
+        calls = {
+            "rationale": len(reused) - len(without_papers) if assessed else 0,
+            "synthesis": annotated - (len(reused) if assessed else 0),
+            "judge": judged,
+        }
+        plan[arm] = {**calls, "total": sum(calls.values())}
+    return {
+        "per_arm": plan,
+        "upper_bounds": dict(CALL_UPPER_BOUNDS),
+        "skipped": {
+            "rationale_without_candidate_papers": without_papers,
+            "judge_without_reference_summary": [] if no_judge else without_reference,
+        },
+        "note": PLANNED_CALLS_NOTE,
+    }
+
+
+# Counts of first calls that the run can only lower, and why.
+CALL_UPPER_BOUNDS = {
+    "rationale": "no call if PubMed returns none of the record's papers, or the fetch fails",
+    "synthesis": "no call if PubMed retrieval fails",
+    "judge": "no call if the arm wrote no summary for the gene",
+}
+PLANNED_CALLS_NOTE = (
+    "At most one first call per gene and step. The total is not a spending cap: a synthesis gene can add paper "
+    "selection, an agentic PubMed search and an Opus escalation; a rationale can add one retry"
+)
 
 
 def holdout_symbol_map(gene_map, holdout_genes: Sequence[str]) -> Dict[str, str]:
@@ -146,30 +327,26 @@ def holdout_symbol_map(gene_map, holdout_genes: Sequence[str]) -> Dict[str, str]
     }
 
 
-def assessment_coverage(index, gene_map, holdout_genes: Sequence[str]) -> Dict[str, Any]:
-    """Which holdout genes the pipeline will actually assess, using its runtime lookup.
-
-    AssessmentIndex.lookup is what run_pipeline calls: HGNC ID first, then
-    canonical symbol, refusing an HGNC conflict. Raises ArmsPreflightError
-    when no holdout gene would be assessed.
-    """
+def assessment_coverage(index, routes: List[Dict[str, Any]], gene_map, holdout_genes: Sequence[str]) -> Dict[str, Any]:
+    """Which genes the pipeline will adopt an external verdict for (verdict_reuse), from gene_routes."""
     holdout = {gene.upper() for gene in holdout_genes}
-    assessed, unresolved = [], []
-    for canonical, (resolved, _inputs) in gene_map.items():
-        if not resolved.resolved or resolved.unresolvable:
-            unresolved.append(canonical)
+    assessed = []
+    for row in routes:
+        if row["route"] != VERDICT_REUSE:
             continue
-        record = index.lookup(resolved)
-        if record is None:
-            continue
-        names = {canonical.upper(), resolved.input_symbol.upper(), (resolved.canonical_symbol or "").upper()}
+        resolved = gene_map[row["gene"]][0]
+        names = {row["gene"].upper(), resolved.input_symbol.upper(), (resolved.canonical_symbol or "").upper()}
         assessed.append({
-            "gene": canonical,
-            "hgnc_id": resolved.hgnc_id,
-            "assessment_id": record.assessment_id,
+            "gene": row["gene"],
+            "hgnc_id": row["hgnc_id"],
+            "assessment_id": row["assessment_id"],
             "holdout_gene": bool(names & holdout),
         })
-    coverage = {
+    unresolved = [
+        canonical for canonical, (resolved, _inputs) in gene_map.items()
+        if not resolved.resolved or resolved.unresolvable
+    ]
+    return {
         "usable_records": len(index),
         "ignored": dict(index.ignored),
         "resolved_genes": len(gene_map) - len(unresolved),
@@ -177,18 +354,25 @@ def assessment_coverage(index, gene_map, holdout_genes: Sequence[str]) -> Dict[s
         "assessed_genes": assessed,
         "assessed_holdout_genes": sum(1 for gene in assessed if gene["holdout_gene"]),
     }
-    if not coverage["assessed_holdout_genes"]:
-        hint = (
-            f"; {len(unresolved)} of {len(gene_map)} genes could not be resolved, so if HGNC is "
-            "unreachable retry with network access"
-            if unresolved
-            else ""
-        )
-        raise ArmsPreflightError(
-            f"the pipeline would assess none of the {len(holdout)} holdout genes with this export "
-            f"(resolved HGNC ID / canonical symbol lookup){hint}; the assessment arms would be normal runs"
-        )
-    return coverage
+
+
+def coverage_problem(coverage: Dict[str, Any], rows: List[Dict[str, Any]], n_genes: int) -> Optional[str]:
+    """Why the assessment arms would measure no model (None: they would measure one)."""
+    if coverage["assessed_holdout_genes"]:
+        return None
+    unresolved = coverage["unresolved_genes"]
+    hint = (
+        f"; {len(unresolved)} of {n_genes} genes could not be resolved, so if HGNC is "
+        "unreachable retry with network access"
+        if unresolved
+        else ""
+    )
+    counts = ", ".join(f"{route} {n}" for route, n in route_counts(rows).items())
+    return (
+        f"the pipeline would assess none of the {len(rows)} holdout genes with this export "
+        f"(resolved HGNC ID / canonical symbol lookup; routes: {counts}){hint}; no verdict would be reused, "
+        "so neither model would write anything and the Haiku and Opus arms would be the same run"
+    )
 
 
 def validate_arms_request(
@@ -234,7 +418,8 @@ def validate_arms_request(
             )
     export = None
     if assessed:
-        index = load_export(assessment_file)
+        with temporary_settings(arm_settings(assessed[0], assessment_file)):
+            index = load_export(assessment_file)
         export = {"usable_records": len(index), "ignored": dict(index.ignored)}
     return ArmsPreflight(effective=effective, export=export)
 
@@ -254,21 +439,44 @@ def arm_settings(arm: str, assessment_file: Path) -> Dict[str, Any]:
         raise ValueError(f"Unknown arm {arm!r}; expected one of {', '.join(ARMS)}")
     return {
         "assessment_mode_enabled": True,
+        "assessment_mode_source": "file",
         "assessment_mode_file": str(assessment_file),
         "assessment_mode_rationale_model": model,
+        "assessment_mode_allow_unknown_blinding_producers": ",".join(_trusted_unknown_blinding()),
     }
 
 
-@contextmanager
+def _trusted_unknown_blinding() -> List[str]:
+    """The configured list plus "oncotagger": set explicitly, for the assessment arms only."""
+    from src.pipeline.oncotagger_policy import PRODUCER
+
+    return list(dict.fromkeys([*settings.assessment_mode_allow_unknown_blinding_producers_list, PRODUCER]))
+
+
+def blinding_statement(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the arms did to the blinding gate, for the report and the printed output."""
+    from src.pipeline.oncotagger_policy import PRODUCER
+
+    configured = settings.assessment_mode_allow_unknown_blinding_producers_list
+    return {
+        "allow_unknown_blinding_producers": _trusted_unknown_blinding(),
+        "configured": configured,
+        "set_by_benchmark": PRODUCER not in configured,
+        "holdout_genes_using_unknown_blinding": sum(
+            1 for row in rows
+            if row["route"] in (VERDICT_REUSE, EVIDENCE_ONLY) and row["blinding_mode"] == "unknown"
+        ),
+        "note": (
+            "The assessment arms ran with ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS="
+            f"{','.join(_trusted_unknown_blinding())} for this benchmark only; the service default is unchanged (empty)"
+        ),
+    }
+
+
 def temporary_settings(values: Dict[str, Any]):
-    previous = {key: getattr(settings, key) for key in values}
-    try:
-        for key, value in values.items():
-            setattr(settings, key, value)
-        yield
-    finally:
-        for key, value in previous.items():
-            setattr(settings, key, value)
+    """``values`` for this run only. The shared settings object is never changed, so a pipeline
+    run overlapping an arm never sees the arm's settings, the blinding opt-in included."""
+    return settings_override(values)
 
 
 def _percentile(values: List[float], pct: float) -> Optional[float]:
@@ -281,12 +489,13 @@ def _percentile(values: List[float], pct: float) -> Optional[float]:
 
 def latency_summary(pipeline_result: Dict, wall_clock_ms: float) -> Dict[str, Any]:
     annotations = pipeline_result.get("annotations", [])
-    totals = [a.get("timings_ms", {}).get("total", 0.0) for a in annotations]
+    # An annotation without timings is left out, never averaged in as 0. With timings, a missing
+    # LLM step is a step that did not run, so it did take 0.
+    timings = [a["timings_ms"] for a in annotations if a.get("timings_ms")]
+    totals = [t["total"] for t in timings if t.get("total") is not None]
     llm_ms = [
-        a.get("timings_ms", {}).get("synthesis", 0.0)
-        + a.get("timings_ms", {}).get("paper_selection", 0.0)
-        + a.get("timings_ms", {}).get("assessment_rationale", 0.0)
-        for a in annotations
+        sum(t.get(step) or 0.0 for step in ("synthesis", "paper_selection", "assessment_rationale"))
+        for t in timings
     ]
     return {
         "wall_clock_ms": round(wall_clock_ms, 2),
@@ -358,6 +567,185 @@ def _invalid_arm_reason(arm: str, summary: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def route_taken(annotation: Dict[str, Any]) -> str:
+    """What the run actually did for one annotation, read from its own output."""
+    if annotation.get("external_assessment"):
+        return VERDICT_REUSE
+    evidence = evidence_result(annotation)
+    if evidence["evidence_outcome"] is None:
+        return NORMAL_PIPELINE
+    if evidence["annotation_failed"]:
+        return ANNOTATION_FAILED
+    return EVIDENCE_ONLY if evidence["oncotagger_papers_added"] else EVIDENCE_NO_PAPERS
+
+
+def evidence_result(annotation: Dict[str, Any]) -> Dict[str, Any]:
+    """What came of an evidence gene's OncoTagger papers, as its flag says; None for any other gene.
+
+    ``evidence_outcome`` is one of oncotagger_policy's outcomes. Papers ACGC's
+    own search had also found are counted apart, never as added or cited.
+    ``annotation_failed`` (any gene) is separate: the papers of a failed
+    annotation influenced no result, so route_taken never calls it EVIDENCE_ONLY.
+    """
+    from src.pipeline import oncotagger_policy as policy
+
+    flags = annotation.get("quality_flags") or []
+    flag = next((flag for flag in flags if flag.get("code") == policy.EVIDENCE_FLAG_CODE), None)
+    if flag is None:
+        outcome, added, already, cited = None, None, None, None
+    else:
+        outcome, added, already, cited = policy.evidence_outcome(flag.get("detail") or "")
+    return {
+        "evidence_outcome": outcome,
+        "oncotagger_papers_added": added,
+        "oncotagger_papers_already_retrieved": already,
+        "oncotagger_papers_cited": cited,
+        "annotation_failed": bool(annotation.get("error")),
+    }
+
+
+def _route_mismatches(arm: str, per_gene: List[Dict[str, Any]]) -> List[str]:
+    """Genes whose run did not follow the planned route (e.g. a gene missing from the output).
+
+    An evidence gene that got no paper, or whose annotation failed, did follow it;
+    evidence_without_papers and evidence_annotation_failed list those."""
+    def expected(row):
+        influenced = arm != "normal" and row["route"] in (VERDICT_REUSE, EVIDENCE_ONLY)
+        return row["route"] if influenced else NORMAL_PIPELINE
+
+    def taken(row):
+        evidence_routes = (EVIDENCE_NO_PAPERS, ANNOTATION_FAILED)
+        return EVIDENCE_ONLY if row["route_taken"] in evidence_routes else row["route_taken"]
+
+    return [row["gene"] for row in per_gene if taken(row) != expected(row)]
+
+
+def results_by_route(
+    holdout: List[Dict],
+    pipeline_result: Dict,
+    symbol_map: Dict[str, str],
+    rows: List[Dict[str, Any]],
+    judge: Optional[Dict],
+) -> Dict[str, Any]:
+    """The overall metrics again, for each planned route's genes (routes without genes are left out).
+
+    A route can hold one gene or one class, so undefined metrics are None, with
+    the number of comparable cancer_associated pairs beside them.
+    """
+    from benchmarks.metrics import compute_categorical_metrics
+    from benchmarks.run_benchmark import _align_predictions
+
+    route_of = {row["gene"]: row["route"] for row in rows}
+    results = {}
+    for route in ROUTES:
+        positions = [i for i, gold in enumerate(holdout) if route_of.get(gold["gene"]) == route]
+        if not positions:
+            continue
+        subset = [holdout[i] for i in positions]
+        aligned, gold_rows = _align_predictions(subset, pipeline_result, symbol_map)
+        metrics = compute_categorical_metrics(aligned, gold_rows, undefined_as_none=True)
+        totals = [a["timings_ms"]["total"] for a in aligned if (a.get("timings_ms") or {}).get("total") is not None]
+        # run_judge returns one row per holdout row, in order.
+        scores = [judge["per_gene"][i]["score"] for i in positions] if judge else []
+        scores = [score for score in scores if score >= 0]
+        results[route] = {
+            "genes": [gold["gene"] for gold in subset],
+            "categorical_metrics": metrics,
+            "per_gene_total_ms_mean": round(statistics.fmean(totals), 2) if totals else None,
+            "judge_mean_score": round(statistics.fmean(scores), 2) if scores else None,
+        }
+        if route == EVIDENCE_ONLY:  # all empty in the normal arm, which uses no OncoTagger paper
+            taken = {gold["gene"]: route_taken(a) for gold, a in zip(subset, aligned)}
+            results[route]["genes_with_oncotagger_papers"] = [g for g, t in taken.items() if t == EVIDENCE_ONLY]
+            results[route]["genes_without_oncotagger_papers"] = [
+                g for g, t in taken.items() if t == EVIDENCE_NO_PAPERS
+            ]
+            results[route]["genes_annotation_failed"] = [g for g, t in taken.items() if t == ANNOTATION_FAILED]
+    return results
+
+
+async def build_plan(
+    *,
+    holdout: List[Dict],
+    assessment_file: Path,
+    arms: Sequence[str],
+    no_judge: bool = True,
+    local_backend: Optional[str] = None,
+    mode: str = "full",
+) -> Dict[str, Any]:
+    """Holdout coverage, routes and planned paid calls. Makes no LLM call.
+
+    plan["problem"] says why the arms must not run (None: they may).
+    """
+    from benchmarks.run_benchmark import _get_fusions_from_holdout
+
+    preflight = validate_arms_request(
+        arms=arms, assessment_file=assessment_file, local_backend=local_backend, mode=mode
+    )
+    # One resolution, shared by the routes, the coverage check and scoring in every arm.
+    gene_map = await resolve_with_pipeline(_get_fusions_from_holdout(holdout))
+    genes = holdout_gene_symbols(holdout)
+    symbol_map = holdout_symbol_map(gene_map, genes)
+    plan: Dict[str, Any] = {
+        "n_genes": len(holdout),
+        "mode": mode,
+        "assessment_file": str(assessment_file),
+        "exploratory": True,
+        "notes": [EXPLORATORY_NOTE, ROUTE_NOTE],
+        "effective_rationale_models": preflight.effective,
+        "holdout_symbol_map": symbol_map,
+        "assessment_coverage": None,
+        "class_policy": None,
+        "blinding": None,
+        "gene_routes": [],
+        "route_counts": None,
+        "problem": None,
+    }
+    assessed = [arm for arm in arms if arm != "normal"]
+    routes = [{"gene": gene, "route": NOT_IN_EXPORT} for gene in gene_map]
+    if assessed:
+        with temporary_settings(arm_settings(assessed[0], assessment_file)):
+            index = load_export(assessment_file)
+            routes = gene_routes(assessment_file, index, gene_map)
+        rows = holdout_routes(routes, genes, symbol_map)
+        coverage = assessment_coverage(index, routes, gene_map, genes)
+        plan.update(
+            assessment_coverage=coverage,
+            class_policy={
+                "reuse_min_class": settings.oncotagger_reuse_min_class,
+                "evidence_min_class": settings.oncotagger_evidence_min_class,
+                "evidence_min_score": settings.oncotagger_evidence_min_score,
+            },
+            blinding=blinding_statement(rows),
+            gene_routes=rows,
+            route_counts=route_counts(rows),
+            problem=coverage_problem(coverage, rows, len(gene_map)),
+        )
+    plan["planned_llm_calls"] = planned_llm_calls(arms, routes, gene_map, holdout, no_judge)
+    return plan
+
+
+async def preflight_assessment_arms(
+    *,
+    holdout_path: Path,
+    assessment_file: Path,
+    arms: Iterable[str] = ARMS,
+    no_judge: bool = True,
+    local_backend: Optional[str] = None,
+    max_genes: Optional[int] = None,
+    mode: str = "full",
+) -> Dict[str, Any]:
+    """The plan only: never runs the pipeline, the judge or any LLM call."""
+    from benchmarks.run_benchmark import load_holdout
+
+    holdout = load_holdout(holdout_path)[:max_genes]
+    plan = await build_plan(
+        holdout=holdout, assessment_file=assessment_file, arms=list(arms), no_judge=no_judge,
+        local_backend=local_backend, mode=mode,
+    )
+    return {"preflight_only": True, "holdout_path": str(holdout_path), **plan}
+
+
 async def run_assessment_arms(
     *,
     holdout_path: Path,
@@ -380,24 +768,21 @@ async def run_assessment_arms(
     holdout = load_holdout(holdout_path)
     if max_genes is not None:
         holdout = holdout[:max_genes]
-    preflight = validate_arms_request(
-        arms=arms, assessment_file=assessment_file, local_backend=local_backend, mode=mode
+    plan = await build_plan(
+        holdout=holdout, assessment_file=assessment_file, arms=arms, no_judge=no_judge,
+        local_backend=local_backend, mode=mode,
     )
-    effective = preflight.effective
+    if plan["problem"]:
+        raise ArmsPreflightError(plan["problem"])
+    print_preflight(plan)
+    effective = plan["effective_rationale_models"]
+    symbol_map = plan["holdout_symbol_map"]
+    rows = plan["gene_routes"]
+    row_of = {row["gene"]: row for row in rows}
     fusions = _get_fusions_from_holdout(holdout)
-    # One resolution, shared by the coverage check and by scoring in every arm.
-    gene_map = await resolve_with_pipeline(fusions)
-    symbol_map = holdout_symbol_map(gene_map, holdout_gene_symbols(holdout))
-    coverage = None
-    if preflight.export is not None:
-        coverage = assessment_coverage(load_export(assessment_file), gene_map, holdout_gene_symbols(holdout))
     report: Dict[str, Any] = {
         "holdout_path": str(holdout_path),
-        "assessment_file": str(assessment_file),
-        "n_genes": len(holdout),
-        "mode": mode,
-        "assessment_coverage": coverage,
-        "holdout_symbol_map": symbol_map,
+        **{key: value for key, value in plan.items() if key not in ("problem", "effective_rationale_models")},
         "valid": True,
         "invalid_reasons": [],
         "arms": {},
@@ -415,15 +800,39 @@ async def run_assessment_arms(
             metrics, per_gene, judge = score_pipeline_result(
                 holdout, pipeline_result, no_judge=no_judge, symbol_map=symbol_map
             )
+        aligned = _align_predictions(holdout, pipeline_result, symbol_map)[0]
+        mismatches: List[str] = []
+        without_papers: Dict[str, str] = {}
+        if rows:
+            for gene_row, annotation in zip(per_gene, aligned):
+                planned = row_of[gene_row["gene"]]
+                gene_row.update(
+                    oncotagger_class=planned["oncotagger_class"],
+                    route=planned["route"],
+                    route_taken=route_taken(annotation),
+                    candidate_papers=planned["candidate_papers"],
+                    **evidence_result(annotation),
+                )
+                if gene_row["route_taken"] == EVIDENCE_NO_PAPERS:
+                    without_papers[gene_row["gene"]] = gene_row["evidence_outcome"]
+            mismatches = _route_mismatches(arm, per_gene)
+            if mismatches:
+                logger.warning("Arm %s: planned route not taken for %s", arm, ", ".join(mismatches))
         report["arms"][arm] = {
             "settings": {k: v for k, v in values.items() if k != "assessment_mode_file"},
             "effective_rationale_model": effective[arm],
             "latency": latency_summary(pipeline_result, wall_clock_ms),
             # Counted on the same aligned holdout predictions the metrics are scored on.
-            "assessment": assessment_summary(
-                _align_predictions(holdout, pipeline_result, symbol_map)[0],
-                pipeline_result.get("annotations", []),
-            ),
+            "assessment": assessment_summary(aligned, pipeline_result.get("annotations", [])),
+            "by_route": results_by_route(holdout, pipeline_result, symbol_map, rows, judge),
+            "route_mismatches": mismatches,
+            # evidence_only genes that got no new OncoTagger paper (plain normal pipeline) -> why.
+            "evidence_without_papers": without_papers,
+            "evidence_fetch_failed": [r["gene"] for r in per_gene if r.get("evidence_outcome") == FETCH_FAILED],
+            # evidence_only genes without a result, in neither of the lists of genes with or without papers.
+            "evidence_annotation_failed": [
+                r["gene"] for r in per_gene if r.get("route_taken") == ANNOTATION_FAILED
+            ],
             "categorical_metrics": metrics,
             "judge_aggregate": (judge or {}).get("aggregate"),
             "per_gene_report": per_gene,
@@ -439,17 +848,81 @@ async def run_assessment_arms(
 
 
 def _fmt(value: Any, spec: str = ".3f") -> str:
-    return "-" if value is None else format(value, spec)
+    return "n/a" if value is None else format(value, spec)
+
+
+def _seconds(ms: Optional[float]) -> str:
+    return _fmt(None if ms is None else ms / 1000, ".1f")
+
+
+def print_preflight(plan: Dict[str, Any]) -> None:
+    """Coverage, routes and planned paid calls."""
+    print(f"\n{'=' * 70}\n  Assessment arms: preflight ({plan['n_genes']} holdout genes, {plan['mode']} mode)\n{'=' * 70}")
+    for note in plan["notes"]:
+        print(f"  {note}.")
+    coverage = plan["assessment_coverage"]
+    if coverage is not None:
+        policy = plan["class_policy"]
+        print(f"  {plan['blinding']['note']}.")
+        print(
+            f"\n  Export: {coverage['usable_records']} usable records; ignored: {coverage['ignored'] or 'none'}\n"
+            f"  Class policy: reuse >= {policy['reuse_min_class']}, evidence >= {policy['evidence_min_class']}, "
+            f"evidence min score {policy['evidence_min_score']}\n"
+        )
+        print(f"  {'gene':<14}{'class':<8}{'route':<16}reason")
+        for row in plan["gene_routes"]:
+            print(f"  {row['gene']:<14}{row['oncotagger_class'] or '-':<8}{row['route']:<16}{row['reason'] or ''}")
+        in_export = sum(1 for row in plan["gene_routes"] if row["route"] != NOT_IN_EXPORT)
+        print(f"\n  Holdout coverage: {in_export} of {len(plan['gene_routes'])} genes have a record in the export")
+        print("  Routes: " + ", ".join(f"{route} {count}" for route, count in plan["route_counts"].items()))
+    planned = plan["planned_llm_calls"]
+    print("\n  Planned paid LLM calls, upper bounds on first calls (unscored fusion partners included):")
+    for arm, calls in planned["per_arm"].items():
+        model = plan["effective_rationale_models"][arm]
+        print(
+            f"    {arm:<18}<= {calls['total']:<4} (rationale <= {calls['rationale']}, "
+            f"synthesis <= {calls['synthesis']}, judge <= {calls['judge']})" + (f"  rationale model {model}" if model else "")
+        )
+    for step, why in planned["upper_bounds"].items():
+        print(f"    {step}: {why}")
+    for step, genes in planned["skipped"].items():
+        if genes:
+            print(f"    not counted, {step.replace('_', ' ')}: {', '.join(genes)}")
+    print(f"    {planned['note']}.\n")
+
+
+def _print_by_route(report: Dict[str, Any], names: List[str], width: int) -> None:
+    arms = report["arms"]
+    rows = [
+        ("comparable pairs", lambda r: str(r["categorical_metrics"]["cancer_associated"]["comparable_pairs"])),
+        ("cancer_assoc acc", lambda r: _fmt(r["categorical_metrics"]["cancer_associated"]["accuracy"])),
+        ("cancer_assoc kappa", lambda r: _fmt(r["categorical_metrics"]["cancer_associated"]["cohen_kappa"])),
+        ("citation P", lambda r: _fmt(r["categorical_metrics"]["citations"]["precision"])),
+        ("citation R", lambda r: _fmt(r["categorical_metrics"]["citations"]["recall"])),
+        ("citation F1", lambda r: _fmt(r["categorical_metrics"]["citations"]["f1"])),
+        ("judge mean (0-4)", lambda r: _fmt(r["judge_mean_score"], ".2f")),
+        ("per-gene mean (s)", lambda r: _seconds(r["per_gene_total_ms_mean"])),
+    ]
+    for route in ROUTES:
+        if route not in arms[names[0]]["by_route"]:
+            continue
+        genes = arms[names[0]]["by_route"][route]["genes"]
+        print(f"\n  Route {route} ({len(genes)} genes: {', '.join(genes)})")
+        for label, getter in rows:
+            print(f"  {label:<22}" + "".join(f"{getter(arms[n]['by_route'][route]):>{width}}" for n in names))
+        if route == EVIDENCE_ONLY:
+            counts = (str(len(arms[n]["by_route"][route]["genes_with_oncotagger_papers"])) for n in names)
+            print(f"  {'genes given papers':<22}" + "".join(f"{count:>{width}}" for count in counts))
 
 
 def print_arms_report(report: Dict[str, Any]) -> None:
     arms = report["arms"]
     names = list(arms)
     rows = [
-        ("wall clock (s)", lambda a: _fmt(a["latency"]["wall_clock_ms"] / 1000, ".1f")),
-        ("per-gene mean (s)", lambda a: _fmt((a["latency"]["per_gene_total_ms"]["mean"] or 0) / 1000, ".1f")),
-        ("per-gene p90 (s)", lambda a: _fmt((a["latency"]["per_gene_total_ms"]["p90"] or 0) / 1000, ".1f")),
-        ("LLM time/gene (s)", lambda a: _fmt((a["latency"]["per_gene_llm_ms_mean"] or 0) / 1000, ".1f")),
+        ("wall clock (s)", lambda a: _seconds(a["latency"]["wall_clock_ms"])),
+        ("per-gene mean (s)", lambda a: _seconds(a["latency"]["per_gene_total_ms"]["mean"])),
+        ("per-gene p90 (s)", lambda a: _seconds(a["latency"]["per_gene_total_ms"]["p90"])),
+        ("LLM time/gene (s)", lambda a: _seconds(a["latency"]["per_gene_llm_ms_mean"])),
         ("cancer_assoc acc", lambda a: _fmt(a["categorical_metrics"]["cancer_associated"]["accuracy"])),
         ("cancer_assoc kappa", lambda a: _fmt(a["categorical_metrics"]["cancer_associated"]["cohen_kappa"])),
         ("citation P", lambda a: _fmt(a["categorical_metrics"]["citations"]["precision"])),
@@ -463,7 +936,22 @@ def print_arms_report(report: Dict[str, Any]) -> None:
     ]
     width = max(18, *(len(n) for n in names))
     print(f"\n{'=' * 70}\n  Assessment-mode benchmark ({report['n_genes']} holdout genes)\n{'=' * 70}")
+    for note in report["notes"]:
+        print(f"  {note}.")
+    if report["blinding"]:
+        print(f"  {report['blinding']['note']}.")
+    print("\n  Overall")
     print(f"  {'':<22}" + "".join(f"{n:>{width}}" for n in names))
     for label, getter in rows:
         print(f"  {label:<22}" + "".join(f"{getter(arms[n]):>{width}}" for n in names))
+    _print_by_route(report, names, width)
+    for name in names:
+        if arms[name]["route_mismatches"]:
+            print(f"\n  {name}: planned route not taken for {', '.join(arms[name]['route_mismatches'])}")
+        if arms[name]["evidence_without_papers"]:
+            genes = ", ".join(f"{gene} ({why})" for gene, why in arms[name]["evidence_without_papers"].items())
+            print(f"\n  {name}: evidence_only genes that got no new OncoTagger paper (normal pipeline in effect): {genes}")
+        if arms[name]["evidence_annotation_failed"]:
+            genes = ", ".join(arms[name]["evidence_annotation_failed"])
+            print(f"\n  {name}: evidence_only genes whose annotation failed: {genes}")
     print()

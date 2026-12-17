@@ -1,4 +1,6 @@
-from typing import List, Literal, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Iterator, List, Literal, Mapping, Optional
 from urllib.parse import urlsplit
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
@@ -17,9 +19,24 @@ FUSION_GFO_PROMPT_VERSION = "gfo-evidence-v7"
 # never served. Lenient keys do not include it.
 FUSION_GFO_STRICT_CACHE_VERSION = "gfo-strict-v5"
 
+# OncoTagger's final classes (triage.tsv headline), strongest first.
+ONCOTAGGER_CLASS_ORDER = ("Ia", "Ib", "IIa", "IIb", "IIIa", "IIIb", "IIIc", "IV")
+
+
+# Setting values that apply only in the current context; see settings_override.
+_SETTINGS_OVERRIDES: ContextVar[Optional[Mapping[str, Any]]] = ContextVar(
+    "settings_overrides", default=None
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    def __getattribute__(self, name: str) -> Any:
+        overrides = _SETTINGS_OVERRIDES.get()
+        if overrides is not None and name in overrides:
+            return overrides[name]
+        return super().__getattribute__(name)
 
     anthropic_sdk_provider: str = "anthropic"
     anthropic_api_key: str = ""
@@ -202,7 +219,49 @@ class Settings(BaseSettings):
     assessment_mode_rationale_model: str = "claude-haiku-4-5-20251001"
     assessment_mode_max_papers: int = Field(default=15, ge=1, le=100)
     assessment_mode_require_full_blinding: bool = True
+    # Comma-separated producer names (e.g. "oncotagger") whose records may pass
+    # the blinding gate above with provenance.blinding_mode "unknown". A
+    # deliberate trust decision, per producer: OncoTagger records its blinding
+    # as "unknown" (the export does not say), but its triage is rule-based.
+    # Empty (default): nothing changes. Never admits another producer, and
+    # never any blinding_mode other than "all_curated_blinded" or "unknown".
+    assessment_mode_allow_unknown_blinding_producers: str = ""
     assessment_mode_allow_synthetic: bool = False
+    # Where assessment mode reads records: "file" (ASSESSMENT_MODE_FILE) or
+    # "mysql" (the gene_assessments table, rows of ASSESSMENT_MODE_DB_PRODUCER),
+    # which falls back to ASSESSMENT_MODE_FILE when the table is unreadable or empty.
+    assessment_mode_source: Literal["file", "mysql"] = "file"
+    assessment_mode_db_producer: str = "oncotagger"
+    # OncoTagger class policy (src/pipeline/oncotagger_policy.py), applied only
+    # to producer "oncotagger" records, from gene_assessments or a file alike.
+    # By the exact headline:
+    # - at or above ONCOTAGGER_REUSE_MIN_CLASS: REUSE (assessment mode adopts
+    #   OncoTagger's verdict and only writes the rationale);
+    # - below it, at or above ONCOTAGGER_EVIDENCE_MIN_CLASS (and, if set,
+    #   central_score >= ONCOTAGGER_EVIDENCE_MIN_SCORE): EVIDENCE (its papers
+    #   join ACGC's candidate pool; ACGC decides the class itself);
+    # - anything else: IGNORE (no effect at all).
+    oncotagger_reuse_min_class: str = "IIb"
+    oncotagger_evidence_min_class: str = "IIIb"
+    # None/unset: no score filter. Scores are percentile ranks within one
+    # export; each gene's row is compared only within its own export. An
+    # assessment file needs its <file>.scores.tsv sidecar for this filter.
+    oncotagger_evidence_min_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    # Prefix for the gene_assessments / assessment_imports tables
+    # (src/pipeline/assessment_store.py); empty in production.
+    assessment_db_table_prefix: str = ""
+
+    # OncoTagger export sync (python -m src.pipeline.oncotagger_sync). Default
+    # OFF. Pulls the newest oncotagger_outputs_<YYYYMMDD>.tar.gz from a Unity
+    # Catalog volume through the Databricks Files API (OAuth M2M service
+    # principal) and loads it into gene_assessments.
+    oncotagger_sync_enabled: bool = False
+    oncotagger_export_dir: str = "/Volumes/cdsi_prod/oncotagger/files/runs/exports"
+    # Where the compressed export is spooled while it is converted ("" = system temp).
+    oncotagger_spool_dir: str = ""
+    databricks_host: str = ""
+    databricks_client_id: str = ""
+    databricks_client_secret: str = ""
 
     mysql_host: str = "localhost"
     mysql_port: int = 3306
@@ -219,6 +278,28 @@ class Settings(BaseSettings):
         if value == 0:
             raise ValueError("MYSQL_POOL_RECYCLE_SECONDS must be -1 or at least 1")
         return value
+
+    @model_validator(mode="after")
+    def validate_oncotagger_class_policy(self) -> "Settings":
+        floors = {
+            "ONCOTAGGER_REUSE_MIN_CLASS": self.oncotagger_reuse_min_class,
+            "ONCOTAGGER_EVIDENCE_MIN_CLASS": self.oncotagger_evidence_min_class,
+        }
+        for name, value in floors.items():
+            if value not in ONCOTAGGER_CLASS_ORDER:
+                raise ValueError(
+                    f"{name}={value!r} is not an OncoTagger class; "
+                    f"expected one of {', '.join(ONCOTAGGER_CLASS_ORDER)}"
+                )
+        reuse = ONCOTAGGER_CLASS_ORDER.index(self.oncotagger_reuse_min_class)
+        evidence = ONCOTAGGER_CLASS_ORDER.index(self.oncotagger_evidence_min_class)
+        if evidence < reuse:
+            raise ValueError(
+                f"ONCOTAGGER_EVIDENCE_MIN_CLASS={self.oncotagger_evidence_min_class} is above "
+                f"ONCOTAGGER_REUSE_MIN_CLASS={self.oncotagger_reuse_min_class}; the evidence floor "
+                "must be at or below the reuse floor"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_mysql_pool_sizes(self) -> "Settings":
@@ -415,6 +496,11 @@ class Settings(BaseSettings):
         return bool(self.keycloak_url.strip() and self.keycloak_client_id.strip())
 
     @property
+    def assessment_mode_allow_unknown_blinding_producers_list(self) -> List[str]:
+        value = self.assessment_mode_allow_unknown_blinding_producers
+        return [p.strip() for p in value.split(",") if p.strip()]
+
+    @property
     def keycloak_allowed_roles_list(self) -> List[str]:
         if not self.keycloak_allowed_roles:
             return []
@@ -524,3 +610,21 @@ def dev_mode_startup_error(config: Settings) -> Optional[str]:
 
 
 settings = Settings()
+
+
+@contextmanager
+def settings_override(values: Mapping[str, Any]) -> Iterator[None]:
+    """Read ``settings`` with ``values`` inside this block, for the caller only.
+
+    Nothing shared is changed: the values live in a ContextVar, so code the block
+    awaits, and tasks and ``asyncio.to_thread`` calls it starts, see them, while
+    work running concurrently in other tasks does not. Used by the benchmarks
+    (benchmarks/assessment_arms.py), never by the service.
+    """
+    for name in values:
+        getattr(settings, name)  # AttributeError for a name that is not a setting
+    token = _SETTINGS_OVERRIDES.set({**(_SETTINGS_OVERRIDES.get() or {}), **values})
+    try:
+        yield
+    finally:
+        _SETTINGS_OVERRIDES.reset(token)

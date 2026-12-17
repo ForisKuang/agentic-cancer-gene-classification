@@ -28,6 +28,7 @@ from src.mysql_tls import (
     mysql_tls_kwargs,
     verify_pool_tls,
 )
+from src.pipeline.assessment_store import AssessmentStore
 from src.pipeline.run_store import RunStore, _mysql_connection_kwargs
 
 
@@ -499,6 +500,88 @@ async def test_expression_context_create_uses_guarded_pool_and_closes_when_unenc
         await MySQLExpressionContextStore.create()
     assert isinstance(passed["ssl"], ssl.SSLContext)
     assert pool.closed
+
+
+# --- gene_assessments pool (assessment mode, OncoTagger importer and sync) -----
+
+
+async def test_assessment_store_refuses_a_server_without_tls_before_auth(
+    monkeypatch, caplog, ca_file, fake_server
+):
+    monkeypatch.setattr(settings, "db_url", "")
+    for name in ("db_username", "mysql_user"):
+        monkeypatch.setattr(settings, name, "svc-user")
+    for name in ("db_password", "mysql_password"):
+        monkeypatch.setattr(settings, name, "hunter2-secret")
+    monkeypatch.setattr(settings, "mysql_ssl_ca", ca_file)
+    # Undo conftest's guard, so a plain create_pool would reach fake_server (which
+    # replaces the socket opener: no real MySQL) and be caught authenticating.
+    monkeypatch.setattr(aiomysql, "create_pool", aiomysql.pool.create_pool)
+    caplog.set_level("DEBUG")
+    with pytest.raises(Exception) as refused:
+        await AssessmentStore.create()
+    # One connection attempt, to which the client wrote nothing at all.
+    assert [bytes(w.written) for w in fake_server["writers"]] == [b""]
+    assert fake_server["writers"][0].transport.closed
+    assert isinstance(refused.value, MySQLTLSError)
+    for secret in ("svc-user", "hunter2-secret"):
+        assert secret not in str(refused.value)
+        assert secret not in caplog.text
+
+
+async def test_assessment_store_tls_verifies_the_session(monkeypatch, ca_file):
+    monkeypatch.setattr(settings, "mysql_ssl_ca", ca_file)
+    pool = _FakePool(row=("Ssl_cipher", "TLS_AES_256_GCM_SHA384"))
+    passed = {}
+
+    async def fake_create_mysql_pool(**kwargs):
+        passed.update(kwargs)
+        return pool
+
+    monkeypatch.setattr("src.pipeline.assessment_store.create_mysql_pool", fake_create_mysql_pool)
+    store = await AssessmentStore.create()
+    assert store._pool is pool and not pool.closed
+    assert passed["ssl"].verify_mode == ssl.CERT_REQUIRED
+    assert pool.conn.cursor_obj.executed == ["SHOW SESSION STATUS LIKE 'Ssl_cipher'"]
+
+
+@pytest.mark.parametrize("failure", [MySQLTLSError, asyncio.CancelledError])
+async def test_assessment_store_closes_pool_when_verification_fails(monkeypatch, ca_file, failure):
+    monkeypatch.setattr(settings, "mysql_ssl_ca", ca_file)
+    pool = _FakePool(row=("Ssl_cipher", ""))  # verify_pool_tls raises MySQLTLSError
+
+    async def fake_create_mysql_pool(**kwargs):
+        return pool
+
+    async def cancelled(sql):
+        raise asyncio.CancelledError
+
+    if failure is asyncio.CancelledError:
+        pool.conn.cursor_obj.execute = cancelled
+    monkeypatch.setattr("src.pipeline.assessment_store.create_mysql_pool", fake_create_mysql_pool)
+    with pytest.raises(failure):
+        await AssessmentStore.create()
+    assert pool.closed
+
+
+async def test_assessment_store_without_tls_uses_plain_create_pool_and_skips_probe(monkeypatch):
+    monkeypatch.setattr(settings, "db_url", "")
+    monkeypatch.setattr(settings, "mysql_ssl_ca", "")
+    pool = _FakePool(row=None)
+    passed = {}
+
+    async def fake_create_pool(**kwargs):
+        passed.update(kwargs)
+        return pool
+
+    monkeypatch.setattr(aiomysql, "create_pool", fake_create_pool)
+    store = await AssessmentStore.create()
+    assert store._pool is pool and not pool.closed
+    assert passed == {
+        **_mysql_connection_kwargs(), "autocommit": True, "minsize": 1, "maxsize": 2,
+    }
+    assert "ssl" not in passed
+    assert pool.conn.cursor_obj.executed == []
 
 
 # --- standalone connections (connect_mysql) and the external-grants read ------

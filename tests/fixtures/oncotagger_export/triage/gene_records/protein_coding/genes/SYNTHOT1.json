@@ -1,0 +1,316 @@
+{
+ "_synthetic": "SYNTHETIC test fixture: invented gene, not OncoTagger output",
+ "basis": {
+  "3A": [
+   "PMID:91000001",
+   "NCT:NCT91000001",
+   "PMID:91000009"
+  ],
+  "3A_candidate": [
+   "PMID:91000004"
+  ],
+  "3B": [
+   "PMID:91000003"
+  ],
+  "Dx3": [
+   "PMID:91000009"
+  ],
+  "F2": [
+   "PMID:91000004"
+  ],
+  "Px2": [
+   "PMID:91000003"
+  ],
+  "R2": [
+   "PMID:91000002"
+  ],
+  "conflicting_sources": []
+ },
+ "basis_detail": {
+  "3A": [
+   {
+    "alteration": "mutation",
+    "cancer_types": [
+     "SYNTHETIC lung"
+    ],
+    "drugs": [
+     "synthdrug1"
+    ],
+    "n": 40,
+    "phase": "2",
+    "rule": "SYNTHETIC: phase 2 response",
+    "source": "PMID:91000001"
+   },
+   {
+    "alteration": "RETRACTED_DETAIL_ALTERATION_MARKER",
+    "cancer_types": [
+     "SYNTHETIC lung"
+    ],
+    "drugs": [
+     "synthdrug9"
+    ],
+    "n": 12,
+    "phase": "2",
+    "rule": "SYNTHETIC RETRACTED_DETAIL_RULE_MARKER",
+    "source": "PMID:91000009"
+   }
+  ]
+ },
+ "bucket": "II",
+ "cancer_codes_level1": [
+  "LUNG",
+  "BREAST"
+ ],
+ "cancer_codes_unmapped": [],
+ "cancer_type_tiers": {},
+ "cost": {
+  "usd": 0.0
+ },
+ "evidence_filters": {},
+ "features": {
+  "synthetic_feature": 1
+ },
+ "four_class": {
+  "basis": {
+   "biomarker": [
+    "PMID:91000001",
+    "NCT:NCT91000001",
+    "PMID:91000009"
+   ]
+  },
+  "class": "II",
+  "class_i_ii_subtypes": [
+   "IIa"
+  ],
+  "class_iii_subtype": null,
+  "label": "SYNTHETIC biomarker",
+  "rule": "SYNTHETIC: >=1 clinical trial with a biomarker role"
+ },
+ "gene": "SYNTHOT1",
+ "hgnc_id": "HGNC:999101",
+ "items": {
+  "abstracts": [
+   {
+    "extraction": {
+     "roles": [
+      {
+       "alteration": "mutation",
+       "analysis_type": "synthetic",
+       "biomarker_context": null,
+       "cancer_types": [
+        "LUNG"
+       ],
+       "diagnosis_defining": false,
+       "drugs": [],
+       "effect": "synthetic",
+       "guideline_quote": null,
+       "guideline_statement": false,
+       "resistance_kind": null,
+       "result_strength": "moderate",
+       "role": "biomarker",
+       "selected_by_biomarker": false
+      }
+     ]
+    },
+    "pmid": "91000001",
+    "title": "SYNTHETIC study one"
+   },
+   {
+    "extraction": {
+     "roles": [
+      {
+       "alteration": "mutation",
+       "analysis_type": "synthetic",
+       "biomarker_context": null,
+       "cancer_types": [
+        "LUNG"
+       ],
+       "diagnosis_defining": false,
+       "drugs": [],
+       "effect": "synthetic",
+       "guideline_quote": null,
+       "guideline_statement": false,
+       "resistance_kind": null,
+       "result_strength": "moderate",
+       "role": "biomarker",
+       "selected_by_biomarker": false
+      }
+     ]
+    },
+    "pmid": "91000002",
+    "title": "SYNTHETIC study two"
+   },
+   {
+    "extraction": {
+     "roles": [
+      {
+       "alteration": "mutation",
+       "analysis_type": "synthetic",
+       "biomarker_context": null,
+       "cancer_types": [
+        "LUNG"
+       ],
+       "diagnosis_defining": false,
+       "drugs": [],
+       "effect": "synthetic",
+       "guideline_quote": null,
+       "guideline_statement": false,
+       "resistance_kind": null,
+       "result_strength": "moderate",
+       "role": "biomarker",
+       "selected_by_biomarker": false
+      }
+     ]
+    },
+    "pmid": "91000003",
+    "title": "SYNTHETIC study three"
+   },
+   {
+    "extraction": {
+     "roles": [
+      {
+       "alteration": "mutation",
+       "analysis_type": "synthetic",
+       "biomarker_context": null,
+       "cancer_types": [
+        "LUNG"
+       ],
+       "diagnosis_defining": false,
+       "drugs": [],
+       "effect": "synthetic",
+       "guideline_quote": null,
+       "guideline_statement": false,
+       "resistance_kind": null,
+       "result_strength": "moderate",
+       "role": "biomarker",
+       "selected_by_biomarker": false
+      }
+     ]
+    },
+    "pmid": "91000004",
+    "title": "SYNTHETIC study four"
+   },
+   {
+    "extraction": {
+     "roles": [
+      {
+       "alteration": "mutation",
+       "analysis_type": "synthetic",
+       "biomarker_context": null,
+       "cancer_types": [
+        "LUNG"
+       ],
+       "diagnosis_defining": false,
+       "drugs": [],
+       "effect": "synthetic",
+       "guideline_quote": null,
+       "guideline_statement": false,
+       "resistance_kind": null,
+       "result_strength": "moderate",
+       "role": "biomarker",
+       "selected_by_biomarker": false
+      }
+     ]
+    },
+    "pmid": "91000009",
+    "publication_types": [
+     "Journal Article",
+     "Retracted Publication"
+    ],
+    "retracted": true,
+    "title": "RETRACTED: SYNTHETIC retracted study"
+   }
+  ],
+  "fda_cdx": [],
+  "fda_pgx_toxicity": [],
+  "trials": [
+   {
+    "extraction": {
+     "roles": []
+    },
+    "id": "NCT:NCT91000001",
+    "title": "SYNTHETIC trial"
+   }
+  ],
+  "web": []
+ },
+ "levels": {
+  "flags": [],
+  "functional_direction": {
+   "oncogenic": 2,
+   "tumor_suppressive": 0
+  },
+  "functional_level": "F2",
+  "gate_pass": true,
+  "headline_level": "3A",
+  "highest_diagnostic_level": null,
+  "highest_prognostic_level": "Px2",
+  "highest_resistance_level": "R2",
+  "highest_sensitive_level": "3A"
+ },
+ "model_id": "synthetic-extractor-model",
+ "n_items": 0,
+ "n_reviewed": 0,
+ "n_usable_abstracts": 0,
+ "per_cancer_type_level1": {
+  "BREAST": [
+   "F2",
+   "Dx3"
+  ],
+  "LUNG": [
+   "3B",
+   "3A",
+   "R2",
+   "Px2",
+   "3A_candidate"
+  ]
+ },
+ "per_cancer_type_unresolved": [],
+ "retrieval": {
+  "aliases": [
+   "SOT1",
+   "SYNTH-ONE"
+  ],
+  "counts": {},
+  "queries": [
+   "SYNTHETIC query"
+  ]
+ },
+ "reviewed": [
+  {
+   "id": "PMID:91000001",
+   "quality": "high",
+   "review": {
+    "design_fit": "good",
+    "directness": "direct",
+    "independence": "yes",
+    "note": "SYNTHETIC: fine",
+    "overstatement": "no"
+   },
+   "source": "abstract",
+   "title": "SYNTHETIC study one",
+   "weight": 1.0
+  },
+  {
+   "id": "PMID:91000009",
+   "quality": "low",
+   "review": {
+    "design_fit": "poor",
+    "directness": "indirect",
+    "independence": "yes",
+    "note": "SYNTHETIC: alias collision RETRACTED_REVIEW_MARKER",
+    "overstatement": "no"
+   },
+   "source": "abstract",
+   "title": "RETRACTED: SYNTHETIC retracted study",
+   "weight": 0.5
+  }
+ ],
+ "run_id": "synthetic_run_a",
+ "s2": {},
+ "seconds": 1.0,
+ "source_scores": {
+  "synthetic": 0.5
+ },
+ "vocabulary": "oncotree_level1"
+}

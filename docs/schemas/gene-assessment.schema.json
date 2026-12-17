@@ -454,14 +454,21 @@
           }
         }
       ],
-      "description": "The highest level in one category for one cancer type.",
+      "description": "The highest level in one category for one cancer type (or gene-wide: cancer_type null).",
       "properties": {
         "cancer_type": {
-          "description": "Code in `cancer_type_vocabulary`.",
-          "maxLength": 128,
-          "minLength": 1,
-          "title": "Cancer Type",
-          "type": "string"
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Code in `cancer_type_vocabulary`, or null for a gene-wide level that the producer does not tie to a cancer type. Required key.",
+          "title": "Cancer Type"
         },
         "category": {
           "enum": [
@@ -513,34 +520,50 @@
       "additionalProperties": false,
       "properties": {
         "blinding_mode": {
-          "description": "Which curated cancer-gene resources were hidden from the producer's LLM and rules. Consumers may refuse anything but all_curated_blinded.",
-          "enum": [
-            "all_curated_blinded",
-            "oncokb_blinded",
-            "unblinded"
+          "anyOf": [
+            {
+              "enum": [
+                "all_curated_blinded",
+                "oncokb_blinded",
+                "unblinded"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "type": "string"
+            }
           ],
-          "title": "Blinding Mode",
-          "type": "string"
+          "description": "Which curated cancer-gene resources were hidden from the producer's LLM and rules, or 'unknown'. Consumers may refuse anything but all_curated_blinded.",
+          "title": "Blinding Mode"
         },
         "code_version": {
-          "description": "Producer code version: git commit SHA or release tag.",
+          "description": "Producer code version: git commit SHA or release tag, or 'unknown'.",
           "maxLength": 128,
           "minLength": 1,
           "title": "Code Version",
           "type": "string"
         },
         "config_version": {
-          "description": "Hash or tag of the effective rule/threshold config.",
+          "description": "Hash or tag of the effective rule/threshold config, or 'unknown'.",
           "maxLength": 128,
           "minLength": 1,
           "title": "Config Version",
           "type": "string"
         },
         "literature_cutoff_date": {
-          "description": "Latest publication / search date the retrieval covered (YYYY-MM-DD).",
-          "format": "date",
-          "title": "Literature Cutoff Date",
-          "type": "string"
+          "anyOf": [
+            {
+              "format": "date",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "type": "string"
+            }
+          ],
+          "description": "Latest publication / search date the retrieval covered (YYYY-MM-DD), or 'unknown'.",
+          "title": "Literature Cutoff Date"
         },
         "model": {
           "description": "LLM used for fact extraction.",
@@ -559,10 +582,18 @@
           "type": "array"
         },
         "produced_at": {
-          "description": "When this record was produced (ISO 8601 with timezone).",
-          "format": "date-time",
-          "title": "Produced At",
-          "type": "string"
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "type": "string"
+            }
+          ],
+          "description": "When this record was produced (ISO 8601 with timezone), or 'unknown'.",
+          "title": "Produced At"
         },
         "producer": {
           "description": "Tool that produced the record, e.g. 'oncotagger'.",
@@ -572,13 +603,21 @@
           "type": "string"
         },
         "prompt_versions": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Prompt name -> version or content hash, for every prompt that ran.",
-          "minProperties": 1,
-          "title": "Prompt Versions",
-          "type": "object"
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "minProperties": 1,
+              "type": "object"
+            },
+            {
+              "const": "unknown",
+              "type": "string"
+            }
+          ],
+          "description": "Prompt name -> version or content hash, for every prompt that ran, or 'unknown'.",
+          "title": "Prompt Versions"
         },
         "run_id": {
           "maxLength": 128,

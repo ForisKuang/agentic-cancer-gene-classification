@@ -29,7 +29,7 @@ class ExternalAssessmentEvidence(BaseModel):
 
 
 class ExternalAssessmentLevel(BaseModel):
-    cancer_type: str
+    cancer_type: Optional[str]  # null: a gene-wide level (not tied to a cancer type)
     category: str
     level: str
     supporting_ids: List[ExternalAssessmentEvidence] = Field(default_factory=list)

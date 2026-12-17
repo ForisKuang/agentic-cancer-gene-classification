@@ -1,0 +1,101 @@
+# DRAFT - not applied anywhere. Every <PLACEHOLDER> must be filled in by an
+# admin; nothing here belongs in knowledgesystems-k8s-deployment yet.
+#
+# Runs `python -m src.pipeline.oncotagger_sync` once a day: it lists the
+# OncoTagger exports in the Unity Catalog volume, and if there is an export
+# newer than the one loaded, streams it (Databricks Files API, OAuth M2M
+# service principal), converts it and swaps it into MySQL gene_assessments.
+# A no-op when nothing is new. See README "OncoTagger import".
+#
+# Prerequisites (README "OncoTagger import" -> Admin prerequisites):
+# - Databricks service principal with USE CATALOG cdsi_prod, USE SCHEMA
+#   cdsi_prod.oncotagger, READ VOLUME cdsi_prod.oncotagger.files;
+# - this cluster's NAT egress IPs on the Databricks workspace IP access list;
+# - its client ID/secret in AWS Secrets Manager, synced to the Secret below.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: acgc-oncotagger-sync
+  namespace: <NAMESPACE>
+  labels:
+    app: acgc-oncotagger-sync
+spec:
+  schedule: "17 6 * * *"            # daily, 06:17 UTC
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid           # loads also take a MySQL named lock
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            app: acgc-oncotagger-sync
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: oncotagger-sync
+              # The ACGC annotation-service image (same Dockerfile; databricks-sdk is a dependency).
+              image: <ACGC_IMAGE>:<TAG>
+              command: ["python", "-m", "src.pipeline.oncotagger_sync"]
+              env:
+                # The assessment-mode policy settings (ASSESSMENT_MODE_*,
+                # ONCOTAGGER_REUSE_MIN_CLASS, ONCOTAGGER_EVIDENCE_MIN_CLASS,
+                # ONCOTAGGER_EVIDENCE_MIN_SCORE) belong on the annotation
+                # service, not here: this job only loads gene_assessments.
+                - name: ONCOTAGGER_SYNC_ENABLED
+                  value: "true"
+                - name: ONCOTAGGER_EXPORT_DIR
+                  value: "/Volumes/cdsi_prod/oncotagger/files/runs/exports"
+                - name: ONCOTAGGER_SPOOL_DIR
+                  value: "/scratch"
+                - name: DATABRICKS_HOST
+                  value: "<https://DATABRICKS_WORKSPACE_HOST>"   # workspace mode-prod
+                - name: DATABRICKS_CLIENT_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: <DATABRICKS_SP_SECRET_NAME>          # synced from AWS Secrets Manager
+                      key: <CLIENT_ID_KEY>
+                - name: DATABRICKS_CLIENT_SECRET
+                  valueFrom:
+                    secretKeyRef:
+                      name: <DATABRICKS_SP_SECRET_NAME>
+                      key: <CLIENT_SECRET_KEY>
+                # Same MySQL as the annotation service (DB_URL/DB_USERNAME/DB_PASSWORD
+                # or MYSQL_HOST/MYSQL_PORT/MYSQL_USER/MYSQL_PASSWORD/MYSQL_DATABASE).
+                - name: DB_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: <ACGC_MYSQL_SECRET_NAME>
+                      key: <DB_URL_KEY>
+                - name: DB_USERNAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: <ACGC_MYSQL_SECRET_NAME>
+                      key: <DB_USERNAME_KEY>
+                - name: DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: <ACGC_MYSQL_SECRET_NAME>
+                      key: <DB_PASSWORD_KEY>
+                - name: MYSQL_DATABASE
+                  value: "<ACGC_DATABASE>"
+                - name: DD_TRACE_ENABLED
+                  value: "false"
+              resources:
+                # Memory is bounded (TSV dicts + one gene record); CPU goes to gunzip.
+                requests:
+                  cpu: "500m"
+                  memory: "512Mi"
+                limits:
+                  memory: "1Gi"
+              volumeMounts:
+                - name: scratch
+                  mountPath: /scratch
+          volumes:
+            - name: scratch
+              emptyDir:
+                sizeLimit: 2Gi        # holds the compressed export (~374 MB) while it is converted

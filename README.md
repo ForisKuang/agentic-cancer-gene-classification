@@ -1144,6 +1144,289 @@ change a role.
 `?role=curator` for a new user (or run with auth disabled, which allows
 curation).
 
+## OncoTagger import
+
+ACGC can import OncoTagger's per-gene triage export as
+[`gene-assessment/1`](docs/gene-assessment-format.md) records, so assessment
+mode can reuse OncoTagger's rule-based verdicts. Everything here is **off by
+default** and nothing runs unless you invoke it.
+
+Pieces:
+
+- `src/pipeline/oncotagger_import.py`: converts
+  `oncotagger_outputs_<YYYYMMDD>.tar.gz` (streamed, never extracted) to one
+  record per gene. The final class is the `headline` column of
+  `triage/classes/triage.tsv`. Retracted abstracts are dropped from every
+  evidence list, export-wide: a PMID that any gene record marks as retracted is
+  dropped from every gene, whether cited as `PMID:<n>`, a bare numeric id or
+  inside a nested evidence object. In the Dec-10 export the only marker is the
+  title: one starting with `Retracted:`, the bracketed label `[Retracted]`, or
+  the label `Retracted Article` / `Retracted Note`. A title that merely begins
+  with the word (`[Retracted articles in oncology: a review]`) is kept. A retraction notice
+  (`Retraction: ...`) is not itself treated as a retracted paper. `tags/` and `site/` are never read. Reviews whose note
+  mentions an alias (`review:alias_noise`) and the triage `driver` column are
+  kept only as `flagged_calls`, which consumers never use. The Dec-10 export has
+  no structured alias-noise marker, only that free text, which may confirm an
+  alias as well as dispute it, so it never drops evidence or changes a verdict. Provenance the export does not record (code, prompt and config
+  versions, blinding mode, literature cutoff, produced-at) is written as
+  `"unknown"`, never guessed.
+- `src/pipeline/assessment_store.py`: MySQL tables `gene_assessments` and
+  `assessment_imports` (the ledger). An export loads into a staging table and
+  is swapped in with one atomic `RENAME TABLE`, so readers never see a partial
+  export. `gene_assessments.final_class` holds the exact triage.tsv headline
+  (`Ia` … `IV`); each row's `export_id` is the publication marker. Every load
+  first reconciles the ledger against that marker, so a load that died after
+  the swap is recorded `done`, never `failed`. Re-loading an export that is
+  already loaded (same export ID and SHA-256) does nothing. A failed load leaves
+  the previous data in place and records the error. Only the importer and the
+  sync job create these tables.
+- **Scores.** `triage/scores/scores.tsv`, if the export has it, fills three
+  nullable `DOUBLE` columns of `gene_assessments`: `stream1_score`,
+  `stream2_score` and `central_score` (indexed with `export_id`). They are
+  not part of the `gene-assessment/1` record and never appear in the JSONL;
+  `--write-scores` puts `central_score` in a separate sidecar file beside it
+  (see "Using OncoTagger records in assessment mode"). Exactly three header spellings are accepted,
+  `s1_score`/`s2_score`/`central` (older runs),
+  `stream1_score`/`stream2_score`/`central_score` (the Dec-3 download) and
+  `stream1_score_v10`/`stream2_score_v10`/`central_score_v10` (the Dec-10
+  export); any other header set, including another version suffix, fails the
+  import and the error lists the headers found. That includes a score column of
+  another version beside a complete set (e.g. `central_score_v11`).
+  The file must use exactly one of these sets, complete, with no column from
+  another (unrelated columns such as `level`, `label`, `s1_strength` are
+  fine). Values must be plain decimal numbers in [0, 1], checked on the exact
+  decimal value (so `1.00000000000000001` is out of range); blank, `NA` and
+  `nan` are stored as NULL; anything else (including `inf`) fails the import
+  for that gene. Duplicate rows follow the
+  triage.tsv rules. If scores.tsv is missing, or a gene has no row, the scores
+  are NULL and the import still succeeds (counted as `genes_without_scores`);
+  rows for genes not in triage.tsv are ignored and counted
+  (`score_rows_not_in_triage`). **The scores are percentile ranks within ONE
+  export: never compare them across exports, and always filter by
+  `export_id`.** Each class sits in its own score band (in the Dec-3 export:
+  I 0.8–1.0, II 0.6–0.8, IIIa/IIIb 0.4–0.6, IIIc 0.2–0.4, IV 0–0.1), so the class
+  (`final_class`) is the primary filter and the score only adds information
+  within IIIa/IIIb. Assessment mode always reads `central_score` together with
+  the record, class and export ID in one query; the optional evidence-tier score
+  filter (`ONCOTAGGER_EVIDENCE_MIN_SCORE`, see "Using OncoTagger records in
+  assessment mode") uses it when set. Existing tables are
+  upgraded in place (columns added, and the index added or rebuilt if its
+  columns differ) the first time the importer or sync job runs, while holding
+  the same MySQL named lock as a load, so the upgrade never overlaps a load.
+  `ALTER TABLE` and the publishing `RENAME TABLE` also need MySQL metadata
+  locks on the table: a long-running reader transaction on `gene_assessments`
+  delays a migration or a swap, and new readers then queue behind the waiting
+  ALTER/RENAME until it gets through. Keep reader transactions short.
+- An export is **all-or-nothing**: if any gene cannot be converted (bad JSON,
+  missing or unknown headline, a record the format rejects, a gene missing on
+  either side of triage.tsv, two different records for one gene), nothing is
+  written or loaded and the error names the gene. Only byte-identical duplicate
+  records are tolerated (a copy differing in any byte, even whitespace, is
+  rejected). In triage.tsv, manifest.tsv and scores.tsv, column names must be
+  unique and every row must have as many cells as the header (explicitly blank
+  cells are fine); a repeated gene row is ignored only if it is identical; conflicting rows for one gene, or a TSV that appears twice
+  with different bytes, reject the export.
+- `src/pipeline/oncotagger_sync.py`: the scheduled job. It lists the exports in
+  the Databricks volume and streams in, through the Databricks Files API, the
+  newest one that is newer than the live export (older ones are marked
+  `superseded` without being downloaded).
+
+### Setup
+
+`databricks-sdk` is a regular dependency (`uv sync` / `pip install .`). Local
+use needs only a downloaded tarball and, for `--load-mysql`, the MySQL from
+`docker compose up -d mysql` (or any MySQL configured with the usual `MYSQL_*` /
+`DB_URL` settings). The loader needs **MySQL 8.0.19 or later** (its ledger
+upserts use the `INSERT … AS new ON DUPLICATE KEY UPDATE` row alias);
+docker-compose runs `mysql:8`. Rows are inserted in batches of at most 500
+rows aimed at 8 MiB each; 8 MiB is a batch target, not a size limit (a single
+larger record is sent alone), so `max_allowed_packet` must exceed the largest
+record (the default 64 MiB does).
+
+### Environment variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ONCOTAGGER_SYNC_ENABLED` | `false` | The sync job exits without doing anything unless this is `true`. |
+| `ONCOTAGGER_EXPORT_DIR` | `/Volumes/cdsi_prod/oncotagger/files/runs/exports` | Unity Catalog volume directory with the exports. |
+| `ONCOTAGGER_SPOOL_DIR` | system temp | Where the sync job keeps the compressed export (~374 MB) while it converts it. |
+| `DATABRICKS_HOST` | | Workspace URL (workspace mode-prod). |
+| `DATABRICKS_CLIENT_ID` / `DATABRICKS_CLIENT_SECRET` | | Service principal OAuth (M2M) credentials. Never logged. |
+| `ASSESSMENT_MODE_SOURCE` | `file` | `mysql` makes assessment mode read `gene_assessments` (falling back to `ASSESSMENT_MODE_FILE`). |
+| `ASSESSMENT_MODE_DB_PRODUCER` | `oncotagger` | Whose rows assessment mode reads with `mysql`. |
+| `ASSESSMENT_DB_TABLE_PREFIX` | `""` | Table-name prefix (tests and staging environments). |
+| `ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS` | `""` | Comma-separated producers whose `blinding_mode: "unknown"` records pass the full-blinding gate (see below). |
+| `ONCOTAGGER_REUSE_MIN_CLASS` | `IIb` | Lowest OncoTagger class whose verdict is reused. |
+| `ONCOTAGGER_EVIDENCE_MIN_CLASS` | `IIIb` | Lowest class whose papers are used as evidence. Must be at or below the reuse floor. |
+| `ONCOTAGGER_EVIDENCE_MIN_SCORE` | unset | Optional `central_score` minimum for the evidence tier (0-1). Unset: no score filter. Records without a score are then ignored; with an assessment file, scores come from the `<file>.scores.tsv` sidecar. |
+
+These are annotation-service settings (they act when genes are annotated), not
+sync-job settings. An unknown class, an evidence floor above the reuse floor, or
+a score outside [0, 1] stops the service at startup.
+
+### Using OncoTagger records in assessment mode
+
+Assessment mode itself still needs `ASSESSMENT_MODE_ENABLED=true` (see
+[docs/gene-assessment-format.md](docs/gene-assessment-format.md#how-acgc-consumes-it-assessment-mode))
+and either `ASSESSMENT_MODE_SOURCE=mysql` or `ASSESSMENT_MODE_FILE=<converted JSONL>`.
+
+**Blinding.** The export records no blinding mode, so every OncoTagger record has
+`blinding_mode: "unknown"`, and the default
+`ASSESSMENT_MODE_REQUIRE_FULL_BLINDING=true` ignores all of them. Setting
+`ASSESSMENT_MODE_ALLOW_UNKNOWN_BLINDING_PRODUCERS=oncotagger` lets them through.
+That is a deliberate trust decision: the operator accepts that the export does
+not say whether OncoTagger saw curated (e.g. OncoKB) answers. It admits only records from the
+listed producers whose blinding is `unknown`; a record that says
+`oncokb_blinded` or `unblinded`, or comes from an unlisted producer, is still
+ignored. Prefer this over `ASSESSMENT_MODE_REQUIRE_FULL_BLINDING=false`, which
+drops the gate for every producer.
+
+**Class policy.** For `oncotagger` records, read from `gene_assessments` or from
+an assessment file, the exact class (the triage.tsv headline: `final_class` in
+MySQL, the single entry of `decisions.bucket.subtypes` in a file; order Ia > Ib > IIa > IIb >
+IIIa > IIIb > IIIc > IV) picks one of three tiers:
+
+| Tier | Classes (defaults) | What ACGC does |
+|---|---|---|
+| REUSE | at or above `ONCOTAGGER_REUSE_MIN_CLASS` (Ia, Ib, IIa, IIb) | Adopts OncoTagger's verdict and only writes the rationale (assessment mode as before). |
+| EVIDENCE | below that, at or above `ONCOTAGGER_EVIDENCE_MIN_CLASS` (IIIa, IIIb), and `central_score >= ONCOTAGGER_EVIDENCE_MIN_SCORE` if that is set | Runs its normal pipeline. The record's decision-supporting PMIDs are fetched from PubMed (retracted and unknown ones dropped, at most `ASSESSMENT_MODE_MAX_PAPERS`) and join the retrieved papers as candidates. ACGC ranks, selects and decides the class itself; an info flag `oncotagger_evidence_context` says so. These genes skip the normal gene cache, so that cache never depends on assessment mode. OncoTagger's levels and trial IDs are not passed to the model. |
+| IGNORE | everything else (IIIc, IV, or a record without exactly one known class) | No effect: the gene is annotated exactly as if there were no record. A low class is never evidence that a gene is not a cancer gene. |
+
+Both sources go through the same code, so the same records get the same tiers.
+(Before this, a file skipped the policy and every usable OncoTagger verdict was
+reused, whatever its class.) Records from other producers are not tiered: every
+usable one is reused. A missing or unknown class is never guessed from the bucket.
+
+With a file, `central_score` comes from `<file>.scores.tsv` (columns
+`assessment_id`, `central_score`; blank means no score), which
+`oncotagger_import --out <file> --write-scores` writes. It is read only when
+`ONCOTAGGER_EVIDENCE_MIN_SCORE` is set and the file has evidence-class records.
+A record without a score (no sidecar, no row, or a blank value) is ignored on its
+own, exactly as a NULL `central_score` in MySQL; reuse records and other
+producers' records keep their routes. If no evidence-class record has a score,
+from either source, the run carries a warning naming the setting (the benchmark
+stops instead). Only a sidecar that exists but is malformed or unreadable makes
+the file unusable: every gene then gets the normal pipeline, with a run warning.
+
+**Scores.** Within one export each class occupies its own `central_score` band.
+In the Dec-3 export: I 0.8–1.0, II 0.6–0.8, IIIa/IIIb 0.4–0.6, IIIc 0.2–0.4,
+IV 0–0.1. So the class is the primary filter, and the score only adds
+information inside IIIa/IIIb, which is why it applies to the evidence tier
+only. The scores are percentile ranks within one export, so a fixed cutoff
+means different things in different exports; there is therefore no default
+cutoff, and when one is set it is compared only with the live export's own
+scores (one row per gene, all from the live export).
+
+**Coverage.** Against OncoKB's gene list, the Dec-3 export gives (figures from
+the analysis behind this policy; ACGC does not compute them):
+
+| Genes included | Genes | OncoKB genes covered |
+|---|---|---|
+| Classes I-II | 1,022 | 41% |
+| I-II plus IIIa/IIIb with score >= 0.50 | 3,067 | 67% |
+| I-II plus all IIIa/IIIb | 9,682 | 90% |
+| Everything except IV | 18,847 | 99% |
+
+With the defaults (reuse I-II, evidence all IIIa/IIIb), 1,022 genes are reused
+and about 8,660 more get OncoTagger's papers as evidence.
+
+### Local usage
+
+```bash
+# Convert to JSONL (usable as ASSESSMENT_MODE_FILE)
+python -m src.pipeline.oncotagger_import \
+  --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz \
+  --out oncotagger-assessments-20261101-gene-assessment-1.jsonl
+
+# Also write central_score to <out>.scores.tsv (needed only for ONCOTAGGER_EVIDENCE_MIN_SCORE)
+python -m src.pipeline.oncotagger_import \
+  --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz \
+  --out oncotagger-assessments-20261101-gene-assessment-1.jsonl --write-scores
+
+# Load into MySQL gene_assessments (staging table + atomic swap)
+python -m src.pipeline.oncotagger_import \
+  --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz --load-mysql
+
+# Both in one pass
+python -m src.pipeline.oncotagger_import \
+  --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz --load-mysql \
+  --out oncotagger-assessments-20261101-gene-assessment-1.jsonl
+```
+
+`--export-date YYYYMMDD` is needed only if the file was renamed. `--out` is
+written to a uniquely named temp file beside it and renamed into place only
+when complete; with `--load-mysql` only after MySQL has published the export.
+The `--write-scores` sidecar is written the same way, after `--out`.
+On any failure an existing `--out` file is left untouched. Each run prints a
+summary: records written, exact duplicates skipped, retracted PMIDs dropped,
+records whose class disagreed with the headline, genes without scores, and
+scores.tsv rows for genes not in triage.tsv. A manual `--load-mysql` of an
+export older than the live one is refused (see below).
+
+### Sync job
+
+```bash
+ONCOTAGGER_SYNC_ENABLED=true DATABRICKS_HOST=... DATABRICKS_CLIENT_ID=... \
+DATABRICKS_CLIENT_SECRET=... python -m src.pipeline.oncotagger_sync
+```
+
+**"Newest not yet loaded"** means: the live snapshot only moves forward. The job
+lists the `oncotagger_outputs_<YYYYMMDD>.tar.gz` files in the directory, drops
+those already `done` or `superseded` in `assessment_imports` (a `failed` export
+is retried), and walks the rest newest first:
+
+- an export older than the live one is recorded `superseded` **without being
+  downloaded**, so a stale export is never downloaded, now or on a later run;
+- the first export newer than the live one (or the newest, if nothing is live)
+  is downloaded and loaded; the run stops there;
+- if none is newer, the job does nothing and exits 0.
+
+The rule is checked again under the load's MySQL named lock, at load start and
+right before the swap: if a newer export became live in the meantime (a faster
+run of the job), the older one is refused and recorded `superseded`, and the job
+still exits 0. The same holds if the download fails after a newer export went
+live. A failure record never overwrites `superseded` (or `done`, or a `running`
+load).
+
+Downloads go straight to the workspace Files API on `DATABRICKS_HOST`
+(`disable_experimental_files_api_client`), not through presigned cloud-storage
+URLs, so the workspace IP access list is the only egress rule the job needs.
+
+It exits 0 when it loaded an export, when nothing is new and when the only
+candidates were stale, and exits 1 on failure (also recorded in `assessment_imports.error`). Ledger statuses:
+`running`, `done`, `failed`, `superseded`. A `running` row left by a load that
+died is resolved on the next run: `done` if its rows are live, `superseded` if a
+newer export is live (it can never be published), otherwise `failed`. If MySQL
+does not confirm the release of the load lock within 5 seconds, or the job is
+cancelled while holding it, the job closes that connection (ending the session
+frees the lock) instead of reusing it. A draft Kubernetes
+CronJob is in
+[docs/k8s/oncotagger-sync-cronjob.yaml](docs/k8s/oncotagger-sync-cronjob.yaml).
+All of its values are placeholders.
+
+### Admin prerequisites (to be done by an admin; documented only)
+
+1. A Databricks **service principal** in workspace **mode-prod** with
+   `USE CATALOG` on `cdsi_prod`, `USE SCHEMA` on `cdsi_prod.oncotagger`, and
+   `READ VOLUME` on `cdsi_prod.oncotagger.files`. It needs no SQL warehouse or
+   cluster access, because only the Files API is used.
+2. The **oncokb-research EKS cluster's NAT egress IPs** added to the Databricks
+   workspace **IP access list**. Egress to the workspace host is enough: the
+   job does not use presigned cloud-storage URLs.
+3. The service principal's **client ID and secret stored in AWS Secrets
+   Manager** and exposed to the pod, for example synced into the Kubernetes
+   Secret that the CronJob reads as `DATABRICKS_CLIENT_ID` /
+   `DATABRICKS_CLIENT_SECRET`.
+4. A **MySQL account** for the job on the ACGC database with `SELECT`, `INSERT`,
+   `UPDATE`, `CREATE`, `DROP` and `ALTER` on `gene_assessments`,
+   `gene_assessments_staging`, `gene_assessments_old` and `assessment_imports`
+   (with `ASSESSMENT_DB_TABLE_PREFIX`, the prefixed names). `RENAME TABLE` has no
+   privilege of its own: it needs `ALTER` and `DROP` on the table being renamed
+   and `CREATE` and `INSERT` on the new name. `CREATE TABLE … LIKE` and the copy
+   of other producers' rows need `SELECT` on `gene_assessments`. `GET_LOCK` needs
+   no privilege. The annotation service only needs `SELECT` on
+   `gene_assessments` (with `ASSESSMENT_MODE_SOURCE=mysql`).
+
 ## Benchmark
 
 Run the benchmark with API credits:

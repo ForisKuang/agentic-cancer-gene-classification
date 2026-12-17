@@ -333,7 +333,9 @@ def _verdict_block(assessment: GeneAssessment) -> List[str]:
     ]
     if decisions.levels:
         levels = "; ".join(
-            f"{level.category} {level.level} in {level.cancer_type}" for level in decisions.levels
+            f"{level.category} {level.level} "
+            + (f"in {level.cancer_type}" if level.cancer_type else "gene-wide (no specific cancer type)")
+            for level in decisions.levels
         )
         lines.append(f"- Evidence levels ({decisions.cancer_type_vocabulary}): {levels}")
     return lines
@@ -608,6 +610,10 @@ def association_unverified(acgc_cancer_associated: Optional[bool], citations: Li
     return acgc_cancer_associated is True and not citations
 
 
+def _iso(value: Any) -> str:
+    return value if isinstance(value, str) else value.isoformat()
+
+
 def _external_assessment(
     assessment: GeneAssessment,
     *,
@@ -633,12 +639,13 @@ def _external_assessment(
         assessment_id=assessment.assessment_id,
         schema_version=assessment.schema_version,
         run_id=provenance.run_id,
-        produced_at=provenance.produced_at.isoformat(),
+        # "unknown" (an export that does not record it) passes through as is.
+        produced_at=_iso(provenance.produced_at),
         code_version=provenance.code_version,
         model=provenance.model,
         config_version=provenance.config_version,
         blinding_mode=provenance.blinding_mode,
-        literature_cutoff_date=provenance.literature_cutoff_date.isoformat(),
+        literature_cutoff_date=_iso(provenance.literature_cutoff_date),
         bucket=decisions.bucket.value,
         bucket_rule=decisions.bucket.rule,
         cancer_relevant=decisions.cancer_relevant,

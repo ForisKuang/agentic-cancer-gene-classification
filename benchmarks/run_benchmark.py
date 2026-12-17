@@ -23,8 +23,9 @@ Usage:
   # Save full results to file
   python -m benchmarks.run_benchmark --output report.json
 
-  # Assessment mode side by side: (a) normal, (b) assessment + Haiku rationale,
-  # (c) assessment + Opus rationale (see benchmarks/assessment_arms.py)
+  # Assessment mode side by side: (a) normal, (b) routed assessment mode + Haiku
+  # rationale, (c) the same + Opus (see benchmarks/assessment_arms.py). Add
+  # --assessment-preflight to see coverage, routes and planned paid calls only.
   python -m benchmarks.run_benchmark --assessment-file path/to/assessments.jsonl --no-judge \
       --output assessment_arms.json
 """
@@ -334,7 +335,14 @@ async def run_benchmark(
 def assessment_cli_errors(args: argparse.Namespace) -> List[str]:
     """Option combinations the three-arm run cannot honor; checked before any pipeline call."""
     if args.assessment_file is None:
-        return ["--assessment-arms needs --assessment-file"] if args.assessment_arms else []
+        return [
+            f"{flag} needs --assessment-file"
+            for flag, value in (
+                ("--assessment-arms", args.assessment_arms),
+                ("--assessment-preflight", args.assessment_preflight),
+            )
+            if value
+        ]
     errors = []
     if args.results is not None:
         errors.append("--results scores saved output and cannot run the assessment arms; drop one of them")
@@ -431,7 +439,7 @@ def main() -> None:
         default=None,
         help=(
             "Gene assessment file (docs/gene-assessment-format.md). Runs the holdout in three arms "
-            "side by side: normal, assessment mode + Haiku rationale, assessment mode + Opus rationale."
+            "side by side: normal, routed assessment mode + Haiku rationale, the same + Opus rationale."
         ),
     )
     parser.add_argument(
@@ -439,6 +447,12 @@ def main() -> None:
         default=None,
         help="Comma-separated subset of arms to run with --assessment-file "
         "(normal,assessment-haiku,assessment-opus).",
+    )
+    parser.add_argument(
+        "--assessment-preflight",
+        action="store_true",
+        help="With --assessment-file: print holdout coverage, each gene's route and the planned paid calls, "
+        "then exit. Resolves genes over the network but makes no LLM call.",
     )
     args = parser.parse_args()
     errors = assessment_cli_errors(args)
@@ -449,14 +463,17 @@ def main() -> None:
         from benchmarks.assessment_arms import (
             ARMS,
             ArmsPreflightError,
+            preflight_assessment_arms,
             print_arms_report,
+            print_preflight,
             run_assessment_arms,
         )
 
         arms = tuple(args.assessment_arms.split(",")) if args.assessment_arms else tuple(ARMS)
+        runner = preflight_assessment_arms if args.assessment_preflight else run_assessment_arms
         try:
             arms_report = asyncio.run(
-                run_assessment_arms(
+                runner(
                     holdout_path=args.holdout,
                     assessment_file=args.assessment_file,
                     arms=arms,
@@ -472,6 +489,12 @@ def main() -> None:
             with open(args.output, "w") as f:
                 json.dump(arms_report, f, indent=2)
             logger.info("Assessment arms report written to %s", args.output)
+        if args.assessment_preflight:
+            print_preflight(arms_report)
+            if arms_report["problem"]:
+                print(f"The arms would not run: {arms_report['problem']}", file=sys.stderr)
+                sys.exit(1)
+            return
         if not arms_report["valid"]:
             print(
                 "Assessment benchmark INVALID, no comparison shown:\n  "

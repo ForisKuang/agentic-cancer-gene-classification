@@ -136,10 +136,19 @@ def mean_citation_scores(
 def compute_categorical_metrics(
     predictions: List[Dict],
     ground_truth: List[Dict],
+    *,
+    undefined_as_none: bool = False,
 ) -> Dict:
     """
     Compare predicted GeneAnnotation dicts against ground-truth holdout dicts.
     Returns a metrics dict covering cancer_associated and citations.
+
+    ``undefined_as_none`` is for small groups (the per-route results): it adds
+    cancer_associated.comparable_pairs (genes with both a prediction and a gold
+    label) and reports None where the pairs cannot measure anything: accuracy
+    without a pair, kappa unless the gold labels of the pairs hold both classes
+    (otherwise kappa is 0 or undefined whatever the predictions are). The
+    default output is unchanged: 0.0 in those cases and no count.
     """
     pred_cancer = [p.get("cancer_associated") for p in predictions]
     gold_cancer = [g.get("cancer_associated") for g in ground_truth]
@@ -150,11 +159,20 @@ def compute_categorical_metrics(
     ca_accuracy, ca_kappa = cohen_kappa_binary(pred_cancer, gold_cancer)
     cite_scores = mean_citation_scores(pred_cites, gold_cites)
 
+    cancer_associated: Dict = {
+        "accuracy": round(ca_accuracy, 4),
+        "cohen_kappa": round(ca_kappa, 4),
+    }
+    if undefined_as_none:
+        gold_labels = [g for p, g in zip(pred_cancer, gold_cancer) if p is not None and g is not None]
+        if not gold_labels:
+            cancer_associated["accuracy"] = None
+        if len(set(gold_labels)) < 2:
+            cancer_associated["cohen_kappa"] = None
+        cancer_associated["comparable_pairs"] = len(gold_labels)
+
     return {
         "n": len(predictions),
-        "cancer_associated": {
-            "accuracy": round(ca_accuracy, 4),
-            "cohen_kappa": round(ca_kappa, 4),
-        },
+        "cancer_associated": cancer_associated,
         "citations": {k: round(v, 4) for k, v in cite_scores.items()},
     }

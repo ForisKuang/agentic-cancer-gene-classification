@@ -12,7 +12,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
 import httpx
 
@@ -22,6 +22,7 @@ from src.models.schema import (
     AnnotationResult,
     FusionInput,
     GeneAnnotation,
+    LiteratureRecord,
     PMIDEvidenceRecord,
     QualityFlag,
     ResolvedGene,
@@ -397,8 +398,15 @@ async def _annotate_gene(
     oncokb_lookup: Optional[OncoKBGeneLookup] = None,
     skip_literature_for_oncokb: bool = False,
     run_store: Any = None,
+    extra_records: Optional[List[LiteratureRecord]] = None,
 ) -> GeneAnnotation:
-    """Run the full annotation pipeline for a single gene."""
+    """Run the full annotation pipeline for a single gene.
+
+    ``extra_records`` (the OncoTagger EVIDENCE tier, see
+    src/pipeline/oncotagger_policy.py) join the retrieved records before
+    ranking: they are candidates like any other paper, not pinned, and ACGC
+    still selects papers and decides the verdict itself.
+    """
     total_start = perf_counter()
     timings: Dict[str, float] = {}
     metric_tags = [
@@ -515,6 +523,12 @@ async def _annotate_gene(
             _record_annotation_duration(annotation, gene, fusions, metric_tags)
             return annotation
 
+        extra_pmids_added: Optional[List[str]] = None
+        if extra_records:
+            retrieved = {record.pmid for record in records}
+            extra_pmids_added = [r.pmid for r in extra_records if r.pmid not in retrieved]
+            records = _merge_extra_records(records, extra_records)
+
         # Composite pre-ranking: sort the deduplicated retrieval pool so the
         # citation selection pass sees the strongest candidates first, and so
         # its algorithmic fallback (on LLM failure) is top-N by this heuristic
@@ -597,6 +611,7 @@ async def _annotate_gene(
                 cache_reason="synthesis_error",
                 error=f"Synthesis error: {e}",
             )
+            annotation.extra_pmids_added = extra_pmids_added
             timings["total"] = _elapsed_ms(total_start)
             annotation.timings_ms = timings
             _record_annotation_duration(annotation, gene, fusions, metric_tags)
@@ -614,10 +629,77 @@ async def _annotate_gene(
             retrieval_ranking=retrieval_scores,
             tumor_type=tumor_type,
         )
+        annotation.extra_pmids_added = extra_pmids_added
         timings["total"] = _elapsed_ms(total_start)
         annotation.timings_ms = timings
         _record_annotation_duration(annotation, gene, fusions, metric_tags)
         return annotation
+
+
+def _merge_extra_records(
+    records: List[LiteratureRecord], extra: List[LiteratureRecord]
+) -> List[LiteratureRecord]:
+    """``records`` plus the ``extra`` papers it lacks; a paper in both keeps its
+    retrieved copy, also tagged with the extra papers' query tier."""
+    extra_by_pmid = {record.pmid: record for record in extra}
+    merged = []
+    for record in records:
+        added = extra_by_pmid.pop(record.pmid, None)
+        if added is not None:
+            tiers = list(dict.fromkeys([*record.matched_query_tiers, *added.matched_query_tiers]))
+            record = record.model_copy(update={"matched_query_tiers": tiers})
+        merged.append(record)
+    return merged + list(extra_by_pmid.values())
+
+
+async def _oncotagger_evidence_records(
+    assessment: "GeneAssessment",
+) -> Tuple[List[LiteratureRecord], Optional[str]]:
+    """(papers, error) for an EVIDENCE-tier record: its decision-supporting PMIDs
+    fetched like assessment mode does (fail_closed efetch; retracted / unknown / abstract-less PMIDs dropped),
+    up to ASSESSMENT_MODE_MAX_PAPERS. A fetch failure is reported, not raised:
+    the gene then gets the plain normal pipeline."""
+    from src.pipeline import assessment_mode
+    from src.pipeline.oncotagger_policy import EVIDENCE_QUERY_TIER
+
+    pmids = assessment.supporting_pmids()
+    if not pmids:
+        return [], None
+    try:
+        fetched, _tried, _dropped, _unused = await assessment_mode.fetch_assessment_records(
+            pmids, settings.assessment_mode_max_papers
+        )
+    except Exception as exc:  # NCBI outage / malformed response
+        logger.warning(
+            "OncoTagger evidence for %s could not be fetched: %s", assessment.gene.symbol, exc
+        )
+        return [], f"{type(exc).__name__}"
+    return [
+        record.model_copy(update={"matched_query_tiers": [EVIDENCE_QUERY_TIER]})
+        for record in fetched
+    ], None
+
+
+def _oncotagger_evidence_flag(
+    assessment: "GeneAssessment", fetched: List[LiteratureRecord], error: Optional[str],
+    citations: List[str], added: Optional[List[str]],
+) -> QualityFlag:
+    """``added``: GeneAnnotation.extra_pmids_added of the annotation the flag is for."""
+    from src.pipeline import oncotagger_policy as policy
+
+    return QualityFlag(
+        code=policy.EVIDENCE_FLAG_CODE,
+        label="OncoTagger evidence context",
+        severity="info",
+        detail=policy.evidence_detail(
+            f"OncoTagger ({assessment.provenance.run_id.split(':')[0]})",
+            listed=len(assessment.supporting_pmids()),
+            fetched=len(fetched),
+            added=None if added is None else len(added),
+            cited=len(set(added or ()) & set(citations)),
+            error=error,
+        ),
+    )
 
 
 async def _annotate_gene_from_assessment(
@@ -664,6 +746,12 @@ async def _annotate_gene_from_assessment(
         annotation.timings_ms = {**timings, **annotation.timings_ms, "total": _elapsed_ms(total_start)}
         _record_annotation_duration(annotation, gene, fusions, metric_tags)
         return annotation
+
+
+def _is_evidence_tier(index: Optional["AssessmentIndex"], assessment: "GeneAssessment") -> bool:
+    from src.pipeline.oncotagger_policy import EVIDENCE
+
+    return index is not None and index.tier(assessment) == EVIDENCE
 
 
 def _lookup_assessment(
@@ -769,9 +857,9 @@ async def run_pipeline(
     # Assessment mode (default off): nothing is imported or read unless enabled.
     assessment_index = None
     if settings.assessment_mode_enabled:
-        from src.pipeline.assessments import load_assessment_index_for_run
+        from src.pipeline.assessments import load_assessment_index_for_run_async
 
-        assessment_index, assessment_warning = load_assessment_index_for_run()
+        assessment_index, assessment_warning = await load_assessment_index_for_run_async()
         if assessment_warning:
             warnings.append(assessment_warning)
 
@@ -792,7 +880,15 @@ async def run_pipeline(
         tumor_type = gene_tumor_type.get(canonical)
         annotation = None
         assessment = _lookup_assessment(assessment_index, resolved_gene)
-        if assessment is not None:
+        evidence_assessment = None
+        if assessment is not None and _is_evidence_tier(assessment_index, assessment):
+            # OncoTagger EVIDENCE tier: the normal pipeline decides; the record
+            # only contributes papers. Never read from or written to the normal
+            # gene cache (that cache must not depend on assessment mode).
+            evidence_assessment, assessment = assessment, None
+        if evidence_assessment is not None:
+            pass
+        elif assessment is not None:
             if not (force_refresh or local_mode or run_store is None or not settings.gene_cache_enabled):
                 from src.pipeline import assessment_mode
 
@@ -838,6 +934,11 @@ async def run_pipeline(
                         oncokb_lookup=oncokb_lookup,
                     )
                 else:
+                    extra_records, evidence_error = None, None
+                    if evidence_assessment is not None:
+                        extra_records, evidence_error = await _oncotagger_evidence_records(
+                            evidence_assessment
+                        )
                     annotation = await _annotate_gene(
                         gene=canonical,
                         fusions=associated_fusions,
@@ -850,7 +951,18 @@ async def run_pipeline(
                         oncokb_lookup=oncokb_lookup,
                         skip_literature_for_oncokb=skip_literature_for_oncokb,
                         run_store=run_store,
+                        **({"extra_records": extra_records} if extra_records else {}),
                     )
+                    if evidence_assessment is not None:
+                        annotation.quality_flags = [
+                            *annotation.quality_flags,
+                            _oncotagger_evidence_flag(
+                                evidence_assessment, extra_records or [], evidence_error,
+                                annotation.citations, annotation.extra_pmids_added,
+                            ),
+                        ]
+                        annotation.cache_status = "bypassed"
+                        annotation.cache_reason = "oncotagger_evidence_context"
             if force_refresh and annotation.cache_status == "refreshed":
                 annotation.cache_reason = "force_refresh"
             elif annotation.cache_status == "refreshed":
