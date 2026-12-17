@@ -115,6 +115,7 @@ import aiomysql
 
 from src.config import ONCOTAGGER_CLASS_ORDER, settings
 from src.models.gene_assessment import GeneAssessment
+from src.mysql_tls import create_mysql_pool, verify_pool_tls
 from src.pipeline.run_store import (
     _ER_DUP_FIELDNAME,
     _ER_DUP_KEYNAME,
@@ -342,10 +343,12 @@ class AssessmentStore:
 
     @classmethod
     async def create(cls, table_prefix: Optional[str] = None) -> "AssessmentStore":
-        pool = await aiomysql.create_pool(
-            **connection_kwargs(), autocommit=True, minsize=1, maxsize=2
-        )
+        # aiomysql.create_pool itself unless MySQL TLS is on.
+        kwargs = connection_kwargs()
+        pool = await create_mysql_pool(**kwargs, autocommit=True, minsize=1, maxsize=2)
         try:
+            if kwargs.get("ssl"):
+                await verify_pool_tls(pool)
             return cls(pool, table_prefix)
         except BaseException:
             pool.close()

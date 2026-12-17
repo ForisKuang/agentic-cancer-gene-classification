@@ -1,0 +1,71 @@
+{
+  "graphs": [
+    {
+      "id": "http://purl.obolibrary.org/obo/doid.owl",
+      "meta": {
+        "version": "http://purl.obolibrary.org/obo/doid/releases/fixture/doid.owl"
+      },
+      "nodes": [
+        {
+          "id": "http://purl.obolibrary.org/obo/DOID_0080522",
+          "lbl": "anaplastic thyroid carcinoma",
+          "type": "CLASS",
+          "meta": {
+            "synonyms": [
+              {
+                "val": "undifferentiated thyroid carcinoma"
+              }
+            ]
+          }
+        },
+        {
+          "id": "http://purl.obolibrary.org/obo/DOID_0081252",
+          "lbl": "supratentorial ependymoma, ZFTA fusion-positive",
+          "type": "CLASS",
+          "meta": {}
+        },
+        {
+          "id": "http://purl.obolibrary.org/obo/DOID_9256",
+          "lbl": "colorectal cancer",
+          "type": "CLASS",
+          "meta": {
+            "synonyms": [
+              {
+                "val": "CRC"
+              }
+            ]
+          }
+        },
+        {
+          "id": "http://purl.obolibrary.org/obo/DOID_162",
+          "lbl": "cancer",
+          "type": "CLASS",
+          "meta": {}
+        },
+        {
+          "id": "http://purl.obolibrary.org/obo/DOID_14566",
+          "lbl": "disease of cellular proliferation",
+          "type": "CLASS",
+          "meta": {}
+        }
+      ],
+      "edges": [
+        {
+          "sub": "http://purl.obolibrary.org/obo/DOID_0080522",
+          "pred": "is_a",
+          "obj": "http://purl.obolibrary.org/obo/DOID_162"
+        },
+        {
+          "sub": "http://purl.obolibrary.org/obo/DOID_9256",
+          "pred": "is_a",
+          "obj": "http://purl.obolibrary.org/obo/DOID_162"
+        },
+        {
+          "sub": "http://purl.obolibrary.org/obo/DOID_162",
+          "pred": "is_a",
+          "obj": "http://purl.obolibrary.org/obo/DOID_14566"
+        }
+      ]
+    }
+  ]
+}

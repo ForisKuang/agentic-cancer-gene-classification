@@ -1,0 +1,37 @@
+{
+  "civic_release": "01-Dec-2026",
+  "doid_version": "v2026-11-30",
+  "index_schema_version": 1,
+  "sources": {
+    "accepted_clinical_evidence_summaries": {
+      "filename": "01-Dec-2026-AcceptedClinicalEvidenceSummaries.tsv",
+      "url": "https://civicdb.org/downloads/01-Dec-2026/01-Dec-2026-AcceptedClinicalEvidenceSummaries.tsv",
+      "sha256": "f0939052f19ee64154061ed6183a9cdc1e406a96db90fccce14fcddcda427d08"
+    },
+    "accepted_assertion_summaries": {
+      "filename": "01-Dec-2026-AcceptedAssertionSummaries.tsv",
+      "url": "https://civicdb.org/downloads/01-Dec-2026/01-Dec-2026-AcceptedAssertionSummaries.tsv",
+      "sha256": "06aec5f093f876651be12498e3f15117a65bd783f8e0af16a2661f8e6cf9a51a"
+    },
+    "molecular_profile_summaries": {
+      "filename": "01-Dec-2026-MolecularProfileSummaries.tsv",
+      "url": "https://civicdb.org/downloads/01-Dec-2026/01-Dec-2026-MolecularProfileSummaries.tsv",
+      "sha256": "006c2b2e5e8c9adecf95c5845c60561319667f10018a3d250b77a168f213c556"
+    },
+    "variant_summaries": {
+      "filename": "01-Dec-2026-VariantSummaries.tsv",
+      "url": "https://civicdb.org/downloads/01-Dec-2026/01-Dec-2026-VariantSummaries.tsv",
+      "sha256": "4562874130f39bf96fd76d309aea793c859e20b5f449b81587e1a896ab70ffe4"
+    },
+    "feature_summaries": {
+      "filename": "01-Dec-2026-FeatureSummaries.tsv",
+      "url": "https://civicdb.org/downloads/01-Dec-2026/01-Dec-2026-FeatureSummaries.tsv",
+      "sha256": "3b6e0967e4d6ed6d0d7207d2b335466fd5cae2fd858aab7c0d3aa4194a092963"
+    },
+    "doid": {
+      "filename": "doid_v2026-11-30.json",
+      "url": "https://raw.githubusercontent.com/DiseaseOntology/HumanDiseaseOntology/v2026-11-30/src/ontology/doid.json",
+      "sha256": "ffc4d4234fda2a0e41f6f747333163d1608ff769c4326dc37cbc90e28fd82727"
+    }
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "expression": {
+    "name": "UCSC Xena Toil recompute: TCGA gene expression RSEM TPM (tcga_RSEM_gene_tpm)",
+    "url": "https://toil.xenahubs.net/download/tcga_RSEM_gene_tpm.gz",
+    "sha256": "2ac7215f35fbe2cdc671c03c2b40b934ac1a0c908757f05f6b8267e5ba0a1b6d",
+    "bytes": 740772247,
+    "values": "log2(TPM+0.001)",
+    "annotation": "GENCODE v23",
+    "citation": "Vivian et al. 2017, Nat Biotechnol 35:314 (Toil); Goldman et al. 2020, Nat Biotechnol 38:675 (UCSC Xena)"
+  },
+  "probemap": {
+    "name": "UCSC Xena Toil probe map: GENCODE v23 gene annotation",
+    "url": "https://toil.xenahubs.net/download/probeMap/gencode.v23.annotation.gene.probemap",
+    "sha256": "6783ea58791ae876efb697889a042cc7be8e32e40fc01191c622ef25d9416931",
+    "bytes": 3244244
+  },
+  "case_list": "cases_RNA_Seq_v2_mRNA.txt",
+  "case_lists": {
+    "datahub_commit": "a8ea891da32add81fabaa8e744cf8cb72a8a0e66",
+    "note": "SHA-256 of each study's case list at this commit (cross-checked against the GitHub git blob SHA when pinned); changing the commit requires re-pinning",
+    "sha256": {
+      "ACC": "b0715882fa45d616f7f12163041d944384ce7a402dad9ff5a67f0cb96dd7abe8",
+      "BLCA": "0e0c2e9e7081cde7b0f512d3b1d1a87bce5cbe6c81fb23c03809dd07a72aab87",
+      "BRCA": "e003960b387ce2700d66f6d304d686d2d163a730d4df34d0c7c3bba3e324371b",
+      "CESC": "b2dfd49ad0a92c03c7b971a9341320db9d7422d3925e369bb04bcf81704163f8",
+      "CHOL": "ce519d0418e22f8f13242c1883743a7beb95f9b79a85275bdf36d28205d346f5",
+      "COADREAD": "d4a7d3cf4653705dee734760bc37bd79bd6861ed5f3b43019ea035061af54550",
+      "DLBC": "624f411efedac3a2a441428c45f6d99dbd0b73a4bc6745711b544c1974cc1367",
+      "ESCA": "f13eb9fc18a70f887c5d538ea14b023a97f93ae9d3084df15c7d928c5164de0a",
+      "GBM": "3db8ba190efcbc629cfc3b4aaf8b2338e5b55b7105476b12b02497d85933f441",
+      "HNSC": "98d5dcfa3a9e2d5adf03b20e75890e6df922fb36a11fb273414750f000f472f5",
+      "KICH": "ff7f8462dd1b78571996f0ab091dc29ffcc65a33383fb165a8bd9912025e5f4e",
+      "KIRC": "99670bbfe12831c9c8bb803d49768e507e4adfa15ac5e08a68a220116144f0c6",
+      "KIRP": "e78fc18f9f019b01a6ead010e30c9f096d50e5600e91846f4554946c57468c05",
+      "LAML": "1e3f9ff49f38ffc9a1c7122e9b123fe383c3d5a84dc2f63cab78b711325179ad",
+      "LGG": "d849341f74bb2bf6675bbeabb377b9d7a531dd3198f0765b565e283cd25de90c",
+      "LIHC": "62386868160206d5ec957af212bb18cd94c27cd8a252e6d6e08a30103fc2dbc0",
+      "LUAD": "084e2d6df6c6c6777a635f175cdc96bdf3604b18db0e92c93c9bbda08c51172e",
+      "LUSC": "1c4cf03a17e9a1e654f211bdb4f8780ab75ad52e0e97b1c6090651394d6ce8ab",
+      "MESO": "11bd0c77d62ff05a90cf8507cada474776f54603365af8dcc652490c14ccd7c0",
+      "OV": "2dbbbb7c36aa389667fd7ea08fa5defdfeba63b79a8007fc255a79f64c1f8243",
+      "PAAD": "fa7eb1aa826f1074e85e4f5f4cc620bd0bfe0482a52048dccfb72153a196f300",
+      "PCPG": "82acc35549ab33f948016a901cd10cb33102ec27fe9f53af39c759c6da8e80a9",
+      "PRAD": "9c44ef11cc71682e86903aa5a6add41d6f67625d19c764bd4ef4760487666597",
+      "SARC": "6e1128e209401694072ea53faffbdafca193e032622b23d4f273658916c9834c",
+      "SKCM": "b1b497a8d84442b33a417554428ef93b2e43e081c2c534576595ccf0656f684e",
+      "STAD": "29fef756908be5d83748492f4cb7c58bb0fca8f26601050585157e149e2e5ab9",
+      "TGCT": "c464af7432ee06b90a955d39110f2f235ea36083c502adae699fcd9186fa97a8",
+      "THCA": "430f1b07ea329d476ff19d272ae260b4f919bac89e9bac7ebc42c752dff862f1",
+      "THYM": "7d6f7b853134d92f3ac915fdfcda86cb96abe3d95381785312c9fa1c494a8012",
+      "UCEC": "8eddb56a3e2db1fadc1c3b2e3408d48191e1bbe48e23d2b67fbb1fe2e666470f",
+      "UCS": "4a80d549a2820474e27c8c9f42cdc81c3b1e01157a197edca8dad5c582ef424c",
+      "UVM": "7282c721805e75415accd1a0d001f5d6e1e83310e8e851ef8db4363eb2ed5ab6"
+    }
+  }
+}

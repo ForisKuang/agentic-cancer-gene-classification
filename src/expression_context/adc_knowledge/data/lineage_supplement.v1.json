@@ -1,0 +1,14 @@
+[
+  {
+    "cancer_type": "bladder",
+    "class_name": "Neuroendocrine",
+    "symbols": ["NCAM1"],
+    "provenance": {"source": "curated_supplement", "detail": "Bladder reference report"}
+  },
+  {
+    "cancer_type": "bladder",
+    "class_name": "Luminal / hormone-receptor-driven",
+    "symbols": ["FOXA1", "UPK1A"],
+    "provenance": {"source": "curated_supplement", "detail": "Bladder reference report"}
+  }
+]

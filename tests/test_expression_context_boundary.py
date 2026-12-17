@@ -215,11 +215,13 @@ def test_core_config_and_dependencies_untouched():
     assert not [name for name in Settings.model_fields if "expression" in name]
     deps = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     all_deps = " ".join(deps["dependencies"] + sum(deps["optional-dependencies"].values(), []))
-    for heavy in ("numpy", "scipy", "pandas"):
+    for heavy in ("scipy", "pandas"):
         assert heavy not in all_deps.lower()
-    for path in MODULE_DIR.rglob("*.py"):
+    for path in SRC.rglob("*.py"):
+        # NumPy is a dependency of the sample analysis only.
+        allowed = {"numpy"} if MODULE_DIR / "sample_analysis" in path.parents else set()
         for _, name in _imported_modules(path):
-            assert name.split(".")[0] not in {"numpy", "scipy", "pandas"}, (path, name)
+            assert name.split(".")[0] not in {"numpy", "scipy", "pandas"} - allowed, (path, name)
 
 
 def test_flag_defaults_off(monkeypatch):

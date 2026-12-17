@@ -34,6 +34,7 @@
           <div class="input-mode-tabs ec-mode-tabs" role="group" aria-label="Input mode">
             <button class="mode-tab active" id="ec-tab-single" type="button" aria-pressed="true">Single</button>
             <button class="mode-tab" id="ec-tab-batch" type="button" aria-pressed="false">Batch</button>
+            <button class="mode-tab hidden" id="ec-tab-samples" type="button" aria-pressed="false">Samples</button>
           </div>
         </div>
         <div id="ec-single-mode">
@@ -178,6 +179,72 @@
           </div>
         </div>
         <div class="ec-batch-genes" id="ec-batch-genes"></div>
+      </section>
+      <section class="api-keys-card ec-samples hidden" id="ec-samples" aria-labelledby="ec-samples-title">
+        <h2 id="ec-samples-title">Samples</h2>
+        <form class="ec-samples-form" id="ec-samples-form" method="post" enctype="multipart/form-data" action="/v1/expression-context/samples" autocomplete="off">
+          <p class="ec-samples-lead">
+            Upload one sample's gene-level RNA-seq expression (TPM) as .tsv, .csv or .txt,
+            optionally .gz. Gene ids: HGNC symbols, Ensembl gene ids or Entrez ids.
+            Files are kept privately; only you and admins can see them.
+          </p>
+          <div class="ec-samples-grid">
+            <label class="field" for="ec-samples-file">
+              <span>Expression file</span>
+              <input id="ec-samples-file" name="file" type="file" accept=".tsv,.csv,.txt,.gz,text/plain,text/csv,text/tab-separated-values,application/gzip" />
+            </label>
+            <label class="field" for="ec-samples-sample-id">
+              <span>Sample id</span>
+              <input id="ec-samples-sample-id" name="sample_id" type="text" placeholder="e.g. P-0000000-T01-TG1" maxlength="128" spellcheck="false" />
+            </label>
+            <label class="field" for="ec-samples-cancer">
+              <span>Cancer type (TCGA cohort code or name)</span>
+              <input id="ec-samples-cancer" name="cancer_type" type="text" list="ec-samples-cancer-list" placeholder="e.g. BRCA" maxlength="255" spellcheck="false" />
+              <datalist id="ec-samples-cancer-list"></datalist>
+            </label>
+            <label class="field" for="ec-samples-assay">
+              <span>Assay / pipeline (optional)</span>
+              <input id="ec-samples-assay" name="assay" type="text" placeholder="e.g. WTS, RSEM" maxlength="128" />
+            </label>
+            <label class="field" for="ec-samples-gene-column">
+              <span>Gene column (optional: header name or 1-based number)</span>
+              <input id="ec-samples-gene-column" name="gene_column" type="text" placeholder="detected" maxlength="255" spellcheck="false" />
+            </label>
+            <label class="field" for="ec-samples-value-column">
+              <span>TPM column (optional: header name or 1-based number)</span>
+              <input id="ec-samples-value-column" name="value_column" type="text" placeholder="detected" maxlength="255" spellcheck="false" />
+            </label>
+            <label class="field ec-samples-notes-field" for="ec-samples-notes">
+              <span>Notes (optional)</span>
+              <textarea id="ec-samples-notes" name="notes" rows="2" maxlength="2000"></textarea>
+            </label>
+          </div>
+          <div class="ec-batch-actions">
+            <span class="ec-batch-preview" id="ec-samples-status" role="status" aria-live="polite"></span>
+            <button class="primary-action" id="ec-samples-submit" type="submit">Upload sample</button>
+          </div>
+        </form>
+        <div class="api-keys-alert ec-state hidden" id="ec-samples-error" role="alert"></div>
+        <div class="ec-samples-report hidden" id="ec-samples-report" aria-live="polite"></div>
+        <h3 class="ec-samples-heading">My samples</h3>
+        <p class="api-keys-empty hidden" id="ec-samples-empty" role="status">No samples uploaded yet.</p>
+        <div class="api-keys-table-wrap">
+          <table class="api-keys-table ec-samples-table">
+            <thead>
+              <tr>
+                <th scope="col">Sample</th>
+                <th scope="col">Cancer type</th>
+                <th scope="col">Genes</th>
+                <th scope="col">Unmapped</th>
+                <th scope="col">Warnings</th>
+                <th scope="col">Status</th>
+                <th scope="col">Uploaded</th>
+                <th scope="col"></th>
+              </tr>
+            </thead>
+            <tbody id="ec-samples-tbody"></tbody>
+          </table>
+        </div>
       </section>
     </main>
 

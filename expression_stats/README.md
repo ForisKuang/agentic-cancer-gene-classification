@@ -77,3 +77,12 @@ be demoted to candidate, preserving every v3 statistical call and alteration
 result. Exempt or insufficient-coverage pairs retain high with an explicit
 unassessed note. Source acknowledgement, thresholds, coverage semantics and
 consumer fail-closed behavior are in [the contract](docs/contract.md#contract-14-supplementary-tumor-purity-gate).
+
+## Per-sample RNA-seq reference
+
+`sample_reference/` is a separate offline producer in the same project: it builds the
+TCGA TPM reference (per-cohort gene statistics, panel-gene quantiles and plot values,
+PCA/t-SNE placement model) for placing one uploaded sample among the 32 cohorts. It
+reuses the pinned datahub commit and HGNC snapshot but none of the Expression Context
+method, and no workflow publishes it yet. Contract, source choice and commands:
+[docs/sample-reference.md](docs/sample-reference.md).
