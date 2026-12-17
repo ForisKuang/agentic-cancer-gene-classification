@@ -73,8 +73,10 @@ def test_snapshot_and_lookup():
 def test_bladder_targets_and_lineage():
     panel = adc_targets("Bladder")
     assert panel is adc_targets("BLCA")
-    assert {item.symbol for item in panel.fixed_targets} == {"NECTIN4", "TACSTD2"}
-    assert panel.pan_targets == panel.fixed_targets
+    assert {item.symbol for item in panel.pan_targets} == {"NECTIN4", "TACSTD2"}
+    assert {item.symbol for item in panel.fixed_targets} == {
+        "NECTIN4", "TACSTD2", "ERBB2", "ERBB3", "EGFR", "CD274",
+    }
     fixed = {item.symbol: item for item in panel.fixed_targets}
     assert fixed["NECTIN4"].tier == Actionability.APPROVED_THIS_CANCER
     assert fixed["TACSTD2"].tier == Actionability.APPROVED_OTHER

@@ -21,6 +21,7 @@ from src.config import settings as acgc_settings
 from src.expression_context import register_expression_context
 from src.expression_context.sample_analysis import runner as runner_module
 from src.expression_context.sample_analysis.engine import AnalysisFailed, analyze_sample
+from src.expression_context.sample_analysis.models import AnalysisResult
 from src.expression_context.sample_analysis.reference import INVALID, NOT_CONFIGURED, ReferenceProvider
 from src.expression_context.sample_analysis.runner import (
     CLAIM_LEASE,
@@ -158,6 +159,37 @@ async def test_process_stores_a_private_result(tmp_path, bundle_dir, caplog):
     assert SAMPLE_ID not in path.read_text() and SAMPLE_ID not in caplog.text
     await bench.runner.process(run_id)  # a second worker: nothing left to claim
     assert bench.status(run_id) == "done"
+
+
+async def test_stored_v1_result_keeps_config_sections_and_reasons(tmp_path, bundle_dir):
+    bench = Bench(tmp_path, bundle_dir)
+    run_id = await bench.add()
+    await bench.runner.process(run_id)
+
+    path = bench.published(run_id)
+    stored = json.loads(path.read_text())["result"]
+    stored["versions"]["config_version"] = stored["config"]["version"] = "1"
+    stored["config"]["max_outliers"] = 5
+    del stored["config"]["max_ranked"], stored["config"]["lineage_gene_min_z"]
+    stored["sections"] = {"fixed": ["NECTIN4", "TACSTD2"], "lineage": [], "actionable_outlier": []}
+    for candidate in stored["candidates"]:
+        symbol = candidate["symbol"]
+        if symbol in stored["sections"]["fixed"]:
+            candidate.update(fixed_target=True, section="fixed",
+                             rank=stored["sections"]["fixed"].index(symbol) + 1,
+                             reason="Standard target for the declared cancer type; always shown.")
+        else:
+            candidate.update(fixed_target=False, section=None, rank=None)
+    path.write_text(json.dumps({"result": stored}))
+
+    loaded, reason = await bench.read(run_id)
+    assert reason is None and loaded == stored
+    render_input = AnalysisResult.model_validate(loaded)
+    assert render_input.config == stored["config"]
+    assert render_input.sections.fixed == ["NECTIN4", "TACSTD2"]
+    assert next(c for c in render_input.candidates if c.symbol == "NECTIN4").reason == (
+        "Standard target for the declared cancer type; always shown."
+    )
 
 
 async def test_without_a_reference_runs_stay_uploaded(tmp_path):

@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from src.expression_context.sample_analysis.config import DEFAULT_CONFIG, RankWeights
 from src.expression_context.sample_analysis.ranking import RankItem, select
 
-TOP_K = 15
+TOP_K = 15  # Metric cutoff, independent of the display capacity.
 GRID_STEPS = 20  # 0.05
 MIN_CASES = 3
 DEFAULT_PENALTY = 0.1
@@ -62,6 +62,7 @@ class CaseInput(BaseModel):
     grades: Dict[str, Literal[0, 1, 2]]
     analysis: Optional[str] = None
     candidates: Optional[List[CandidateRow]] = None
+    has_declared_cohort: bool = True  # for inline candidates
 
 
 class GradeFile(BaseModel):
@@ -77,6 +78,7 @@ class Case(BaseModel):
     case_id: str
     grades: Dict[str, int]
     items: List[RankItem]
+    has_declared_cohort: bool = True
 
 
 _FIELDS = {name for model in (GradeFile, CaseInput, CandidateRow) for name in model.model_fields}
@@ -97,10 +99,14 @@ def _problem(exc: Exception) -> str:
     return f"{detail} at {where or 'the top level'}"
 
 
-def _load_analysis(path: Path) -> List[CandidateRow]:
+def _load_analysis(path: Path) -> Tuple[List[CandidateRow], bool]:
     document = json.loads(path.read_bytes())
     document = document.get("result") or document  # an API response, or the bare result
-    return [CandidateRow.model_validate(row) for row in document["candidates"]]
+    version = document.get("config", {}).get("version", DEFAULT_CONFIG.version)
+    if version != DEFAULT_CONFIG.version:
+        raise GradeFileError("analysis uses a different ranking version; rerun it before evaluation")
+    has_declared_cohort = document.get("lineage", {}).get("z_reference", "declared") == "declared"
+    return [CandidateRow.model_validate(row) for row in document["candidates"]], has_declared_cohort
 
 
 _UNREADABLE = (OSError, KeyError, TypeError, AttributeError, ValueError)
@@ -118,9 +124,12 @@ def load_cases(path: Path) -> List[Case]:
         if (case.analysis is None) == (case.candidates is None):
             raise GradeFileError(f"case number {number}: give either analysis or candidates")
         rows = case.candidates
+        has_declared_cohort = case.has_declared_cohort
         if rows is None:
             try:
-                rows = _load_analysis(path.parent / case.analysis)
+                rows, has_declared_cohort = _load_analysis(path.parent / case.analysis)
+            except GradeFileError as exc:
+                raise GradeFileError(f"case number {number}: {exc}") from None
             except _UNREADABLE as exc:
                 raise GradeFileError(
                     f"case number {number}: cannot read its analysis: {_problem(exc)}") from None
@@ -128,7 +137,8 @@ def load_cases(path: Path) -> List[Case]:
             raise GradeFileError(f"case number {number}: a candidate gene is listed twice")
         if not any(case.grades.values()):
             raise GradeFileError(f"case number {number}: no gene is graded 1 or 2")
-        cases.append(Case(case_id=case.case_id, grades=case.grades, items=[
+        cases.append(Case(case_id=case.case_id, grades=case.grades,
+                          has_declared_cohort=has_declared_cohort, items=[
             RankItem(symbol=r.symbol, fixed=r.fixed_target, a=r.a, l=r.l, o=r.o, e=r.e, z=r.z)
             for r in rows
         ]))
@@ -147,9 +157,10 @@ def weight_grid(steps: int = GRID_STEPS) -> List[RankWeights]:
 
 
 def ranked_genes(case: Case, weights: RankWeights) -> List[str]:
-    decisions = select(case.items, DEFAULT_CONFIG, weights)
+    decisions = select(case.items, DEFAULT_CONFIG, weights,
+                       has_declared_cohort=case.has_declared_cohort)
     chosen = [(d.rank, symbol) for symbol, d in decisions.items() if d.rank is not None]
-    return [symbol for _, symbol in sorted(chosen)][:TOP_K]
+    return [symbol for _, symbol in sorted(chosen)]
 
 
 def _dcg(grades: Sequence[int]) -> float:
@@ -159,7 +170,7 @@ def _dcg(grades: Sequence[int]) -> float:
 def metrics(case: Case, weights: RankWeights) -> Tuple[float, Optional[float]]:
     """(NDCG@15, recall@15 of grade 2 or None without any). Ungraded genes
     count as 0; graded genes that cannot be shown still count in the ideal."""
-    shown = ranked_genes(case, weights)
+    shown = ranked_genes(case, weights)[:TOP_K]
     ideal = sorted(case.grades.values(), reverse=True)[:TOP_K]
     must_show = {gene for gene, grade in case.grades.items() if grade == 2}
     ndcg = _dcg([case.grades.get(gene, 0) for gene in shown]) / _dcg(ideal)

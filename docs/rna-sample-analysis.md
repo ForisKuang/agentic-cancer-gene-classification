@@ -144,33 +144,55 @@ call threshold on either side. It changes no outcome: a score of 0.99 is not cal
 markers, because there are no labelled cases to justify another cutoff, but the flag and the counts show it.
 
 `runner_up` is the second assessable group whatever its score. `runner_up_credited` says whether its genes
-earn ranking credit, which takes a call and a positive runner-up score.
+earn ranking credit, which takes a call and a runner-up score at or above `lineage_min_score`.
 
 `cautions` (in both parts) has `program_may_be_shared_with_other_tissue` when the sample is discordant, or when
 more than half the votes go to cohorts outside the declared type without one of them having the majority.
 Tissues share programs: brain tumours score neuroendocrine against bladder, which is no evidence of a
 neuroendocrine bladder cancer.
 
-**Ranking.** `S = e * (0.5*o + 0.3*a + 0.2*l)`:
+## How genes are ranked, and how to change it
 
-| | |
+`S = e * (0.5*o + 0.3*a + 0.2*l)`
+
+| Component | Default calculation |
 | --- | --- |
-| `o` | `clip(z, 0, 4) / 4`, against the declared cohort (all cohorts if it has none) |
-| `a` | approved in this cancer 1.0, approved elsewhere 0.8, late stage 0.6, clinical activity 0.4, discontinued 0.15, no ADC 0 |
-| `l` | 1 for a marker or target of the called group or its shared class, 0.5 for the runner-up, else 0. Markers expected to be *low* do not count. Both are 0 without a call, and the runner-up earns nothing with a score of 0 or less (`runner_up_credited`). |
-| `e` | `sigmoid(log2(TPM+1) - log2(11))` |
+| `o` | `clip(z, 0, 4) / 4`, against the declared cohort, with all cohorts as the fallback if it has none |
+| `a` | ADC tier weight. Approved in this cancer 1.0, approved elsewhere 0.8, late stage 0.6, clinical activity 0.4, discontinued/preclinical 0.15, no ADC 0. |
+| `l` | 1 for a high-direction marker or target linked to the called group, 0.5 for a gene linked only to the credited runner-up, and 0 otherwise. A runner-up earns credit only when there is a call and its own score reaches `lineage_min_score`. The near-threshold flag is display only. |
+| `e` | `sigmoid(log2(TPM+1) - log2(11))`, using normalized TPM |
 
-Sections fill in order and never share a gene: `fixed` (at most 6 standard targets, always shown, even
-when low or missing), `lineage` (at most 4, `l > 0` and `a > 0`), `actionable_outlier` (at most 5, `a > 0`
-and `z >= 1`). Order is by S, then `a`, then symbol. Sections are not padded. `low` marks TPM below 10
-or z of -1 or less. `candidates` lists every target considered, with its components and the reason it was
-or wasn't selected. There is no redundancy filter: the agreed one exempts genes with their own ADC, and
-only those can enter the last two sections.
+Sections fill in order. Each gene appears at most once. Within a section, higher scores come first,
+then higher `a`, then symbol. Unmeasured fixed genes appear after scored fixed genes.
+
+1. **Fixed** shows up to six cancer-specific genes, including low or unmeasured genes. Bladder
+   shows NECTIN4, TACSTD2, ERBB2, ERBB3, EGFR and CD274. CD274 is shown for immunotherapy
+   context and retains `a = 0` and the `no_adc` tier. Other cancers use workbook pan targets
+   or fall back to their subtype targets.
+2. **Lineage** takes up to four genes with `a > 0`, `l > 0` and declared-cohort `z > 0`.
+3. **Actionable outlier** fills the remaining slots up to 15 total with `a > 0` and `z >= 1`,
+   in score order. The report can show fewer than 15 genes.
+
+`low` marks TPM below 10 or z of -1 or less. `candidates` records every gene considered,
+its score components and its selection or exclusion reason.
+
+| Setting | File | Effect |
+| --- | --- | --- |
+| Cancer-specific fixed list and rationale | `adc_knowledge/data/fixed_targets.v2.json` | Controls which genes are always shown for an overridden cancer. Symbols must be HGNC approved. |
+| `max_fixed`, `max_lineage`, `max_ranked` | `sample_analysis/config.py` | Caps the first two sections and the total display. |
+| `lineage_gene_min_z`, `outlier_min_z` | `sample_analysis/config.py` | Sets the strict lineage z cutoff and the inclusive actionable-outlier z cutoff. |
+| `lineage_min_markers`, `lineage_min_marker_fraction`, `marker_z_cap`, `lineage_min_score`, `lineage_min_margin` | `sample_analysis/config.py` | Controls which groups can be assessed, how marker scores are capped, and which groups can earn lineage credit. |
+| `lineage_called`, `lineage_runner_up`, `lineage_near_threshold` | `sample_analysis/config.py` | Sets each group's ranking credit and the display-only near-threshold window. |
+| `weights`, `tier_weights`, `outlier_z_cap`, `expression_midpoint_tpm`, `mad_scale`, `z_scale_floor`, `low_z` | `sample_analysis/config.py` | Sets component weights, z scaling, the expression midpoint, and the low-expression flags. |
+
+Paths in the table are relative to `src/expression_context/`. Bump `AnalysisConfig.version` whenever
+a setting, fixed list, or ranking rule changes. Stored analyses keep the config, sections, and
+reasons recorded at analysis time. Rerun a sample to apply the current ranking.
 
 A cohort the knowledge base does not cover (ACC, MESO, PCPG, THCA, THYM, UCS, UVM) has no fixed or
 lineage section, and only tumour-agnostic approvals count as approved in it.
 
-## Evaluating the weights: `rank_eval`
+### Evaluating the weights with `rank_eval`
 
 ```sh
 python -m src.expression_context.sample_analysis.rank_eval grades.json [--penalty 0.1]
@@ -183,7 +205,9 @@ one left out. It prints NDCG@15 and recall@15 of grade-2 genes, held out and wit
 fewer than 3 cases and never changes the shipped weights; those are edited in `config.py`, with a new version.
 
 A case takes its candidates from a stored result (`analysis`: the API response or the bare result, relative
-to the grades file) or lists them inline. Use neutral case ids: the report repeats them. Error messages give
+to the grades file) or lists them inline. For evaluation, rerun stored results generated with an older
+ranking version so they contain the current fixed flags and lineage credits. For an inline case without
+a declared cohort, set `has_declared_cohort` to `false`. Use neutral case ids: the report repeats them. Error messages give
 positions and field names only, never ids, genes or values. Genes shown but not graded count as 0. Synthetic example:
 
 ```json

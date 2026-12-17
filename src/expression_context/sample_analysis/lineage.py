@@ -12,6 +12,7 @@ negated for markers expected to be low. It is read in two separate ways:
 
 from __future__ import annotations
 
+from math import fsum
 from typing import Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from src.expression_context.adc_knowledge import (
@@ -79,10 +80,11 @@ def score_group(cancer: CancerType, group: LineageGroup,
             signed[key] = z if key[1] == "high" else -z
     n_measured = len(signed)
     cap = config.marker_z_cap
+    capped = {key: max(-cap, min(cap, z)) for key, z in signed.items()}
     markers = [
         MarkerContribution(
             symbol=key[0], direction=key[1], status=genes[key].status, z=z_of(genes[key]),
-            contribution=(max(-cap, min(cap, signed[key])) / n_measured if key in signed else None),
+            contribution=(capped[key] / n_measured if key in capped else None),
             provenance=provenance,
         )
         for key, provenance in sources.items()
@@ -90,7 +92,7 @@ def score_group(cancer: CancerType, group: LineageGroup,
     return LineageGroupScore(
         name=group.name,
         subtypes=list(group.subtypes),
-        score=sum(m.contribution or 0.0 for m in markers) if n_measured else None,
+        score=fsum(capped.values()) / n_measured if n_measured else None,
         n_markers=len(markers),
         n_measured=n_measured,
         callable=(n_measured >= config.lineage_min_markers
@@ -150,7 +152,7 @@ def call_lineage(cancer: Optional[CancerType], expression: Callable[[str], GeneE
         call_subtypes=top.subtypes if called else [],
         top_group=top.name,
         runner_up=second.name if second else None,
-        runner_up_credited=called and second is not None and second.score > 0,
+        runner_up_credited=called and second is not None and second.score >= threshold,
         margin=margin,
         near_threshold=any(group.near_threshold for group in ranked),
         **common,

@@ -45,7 +45,7 @@ def _tier_weights() -> Dict[Actionability, float]:
 class AnalysisConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    version: str = "1"
+    version: str = "2"
 
     # --- robust z: (x - median) / max(mad_scale * MAD, z_scale_floor)
     mad_scale: float = Field(default=1.4826, gt=0)
@@ -57,19 +57,21 @@ class AnalysisConfig(BaseModel):
 
     # --- lineage: deviation from the declared cohort, and expressed program
     # (both uncalibrated heuristics)
+    # Magnitude cap for each signed marker z before averaging.
     marker_z_cap: float = Field(default=3.0, gt=0)
     # Below these a group's score is returned but never decides anything.
     lineage_min_markers: int = Field(default=3, ge=1)
     lineage_min_marker_fraction: float = Field(default=0.5, ge=0, le=1)
-    # Mean capped z the top group needs (its markers are, on average, one robust
-    # SD from the cohort median), and its lead over the next group. A sample whose
-    # groups all score within +/- lineage_min_score is typical of its cohort.
+    # Minimum mean capped z for a call or runner-up credit. Groups strictly
+    # within +/- this threshold are typical of their cohort.
     lineage_min_score: float = Field(default=1.0, gt=0)
+    # Minimum lead the top group needs over the next group for a call.
     lineage_min_margin: float = Field(default=0.25, ge=0)
     # Flag scores this close to lineage_min_score, on either side. Display only.
     lineage_near_threshold: float = Field(default=0.1, ge=0)
     # A marker supports its group from this z in the expected direction. Counts only.
     marker_support_z: float = Field(default=1.0, gt=0)
+    # Inclusive z for counting strong marker support. Counts only.
     marker_strong_support_z: float = Field(default=2.0, gt=0)
     # Lead the top group needs over the next when scored against all cohorts.
     program_min_margin: float = Field(default=0.25, ge=0)
@@ -77,14 +79,21 @@ class AnalysisConfig(BaseModel):
     # --- ranking
     weights: RankWeights = Field(default_factory=RankWeights)
     tier_weights: Dict[Actionability, float] = Field(default_factory=_tier_weights)
+    # Upper z bound before normalization of the outlier score component.
     outlier_z_cap: float = Field(default=4.0, gt=0)
     lineage_called: float = Field(default=1.0, ge=0, le=1)
     lineage_runner_up: float = Field(default=0.5, ge=0, le=1)
     # e = sigmoid(log2(TPM+1) - log2(expression_midpoint_tpm + 1))
     expression_midpoint_tpm: float = Field(default=10.0, gt=0)
+    # Maximum always-shown genes, including unmeasured and no-ADC genes.
     max_fixed: int = Field(default=6, ge=0)
+    # Maximum eligible lineage genes.
     max_lineage: int = Field(default=4, ge=0)
-    max_outliers: int = Field(default=5, ge=0)
+    # Total report capacity across all three sections.
+    max_ranked: int = Field(default=15, ge=0)
+    # A linked gene must be strictly above this z to enter the lineage section.
+    lineage_gene_min_z: float = 0.0
+    # Minimum inclusive z for the actionable outlier section.
     outlier_min_z: float = 1.0
     # Low flags: normalised TPM below the midpoint above, or z at or below this.
     low_z: float = Field(default=-1.0, lt=0)

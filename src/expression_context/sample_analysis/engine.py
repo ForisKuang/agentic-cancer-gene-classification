@@ -21,6 +21,7 @@ from src.expression_context.adc_knowledge import (
     CancerType,
     TherapeuticProgram,
     adc_targets,
+    fixed_target_rationale,
     get_cancer_type,
     load_knowledge,
 )
@@ -252,13 +253,15 @@ def _rank(cancer: Optional[CancerType], expression: _Expression, lineage: Lineag
         items[symbol] = RankItem(
             symbol=symbol,
             fixed=symbol in fixed,
+            fixed_reason=fixed_target_rationale(cancer.id, symbol) if cancer else None,
             a=config.tier_weights[entries[0].tier],
             l=max((weight for _, weight, genes in linked if symbol in genes), default=0.0),
             o=outlier_component(gene.z, config) if measured else None,
             e=expression_component(gene.x, config) if measured else None,
             z=gene.z,
         )
-    decisions = select(list(items.values()), config)
+    decisions = select(list(items.values()), config,
+                       has_declared_cohort=lineage.z_reference == "declared")
 
     candidates = []
     for symbol, item in items.items():

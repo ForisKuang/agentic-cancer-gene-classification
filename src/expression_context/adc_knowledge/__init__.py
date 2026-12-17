@@ -308,6 +308,26 @@ def _tier(cancer: CancerType, programs: tuple[TherapeuticProgram, ...]) -> Actio
     raise ValueError(f"Unmapped ADC statuses: {statuses}")
 
 
+@cache
+def _fixed_target_overrides() -> dict[str, dict[str, str]]:
+    overrides = TypeAdapter(dict[str, dict[str, str]]).validate_json(
+        (_DATA / "fixed_targets.v2.json").read_bytes()
+    )
+    approved = set((_DATA / "hgnc_approved_symbols.txt").read_text().splitlines())
+    cancer_ids = {cancer.id for cancer in load_knowledge().cancer_types}
+    for cancer_id, targets in overrides.items():
+        if cancer_id not in cancer_ids:
+            raise ValueError(f"Unknown cancer ID in fixed targets: {cancer_id}")
+        for symbol, reason in targets.items():
+            if symbol not in approved or not reason.strip():
+                raise ValueError(f"Invalid fixed target for {cancer_id}: {symbol}")
+    return overrides
+
+
+def fixed_target_rationale(cancer_id: str, symbol: str) -> str | None:
+    return _fixed_target_overrides().get(cancer_id, {}).get(symbol)
+
+
 def adc_targets(cancer_type: str) -> ADCTargetPanel:
     """Return local, shared-class and all-cancer targets with evidence and tiers."""
     return _adc_targets(get_cancer_type(cancer_type).id)
@@ -385,9 +405,16 @@ def _adc_targets(cancer_id: str) -> ADCTargetPanel:
         target(symbol, [row.provenance for row in rows], subtypes=tuple(row.name for row in rows))
         for symbol, rows in local.items()
     )
+    fixed = _fixed_target_overrides().get(cancer_id)
+    fixed_targets = (
+        tuple(target(symbol, [*pan.get(symbol, ()),
+                              Provenance(source="curated_override", detail=reason)])
+              for symbol, reason in fixed.items())
+        if fixed is not None else pan_targets or subtype_targets
+    )
     return ADCTargetPanel(
         pan_targets=pan_targets,
-        fixed_targets=pan_targets or subtype_targets,
+        fixed_targets=fixed_targets,
         subtype_targets=subtype_targets,
         class_linked_targets=tuple(
             target(symbol, [group.provenance for group, _ in groups],

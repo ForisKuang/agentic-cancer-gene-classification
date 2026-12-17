@@ -26,6 +26,7 @@ class RankItem:
     o: Optional[float] = None
     e: Optional[float] = None
     z: Optional[float] = None
+    fixed_reason: Optional[str] = None
 
     def score(self, weights: RankWeights) -> Optional[float]:
         if self.o is None or self.e is None:
@@ -51,7 +52,8 @@ def expression_component(x: float, config: AnalysisConfig) -> float:
 
 
 def select(items: Sequence[RankItem], config: AnalysisConfig,
-           weights: Optional[RankWeights] = None) -> Dict[str, Decision]:
+           weights: Optional[RankWeights] = None, *,
+           has_declared_cohort: bool = True) -> Dict[str, Decision]:
     """One decision per gene. Sections fill in order and never share a gene."""
     weights = weights or config.weights
     scores = {item.symbol: item.score(weights) for item in items}
@@ -64,32 +66,47 @@ def select(items: Sequence[RankItem], config: AnalysisConfig,
     decisions: Dict[str, Decision] = {}
 
     def take(section: Section, eligible: List[RankItem], limit: int, reason: str) -> None:
-        for item in eligible[:limit]:
-            decisions[item.symbol] = Decision(section, len(decisions) + 1, reason)
+        for item in eligible[:min(limit, config.max_ranked - len(decisions))]:
+            detail = (item.fixed_reason or reason) if section == "fixed" else reason
+            decisions[item.symbol] = Decision(section, len(decisions) + 1, detail)
 
     take("fixed", [i for i in ordered if i.fixed], config.max_fixed,
          "Standard target for the declared cancer type; always shown.")
     # A fixed target beyond the cap still competes for the other sections.
-    open_items = [i for i in ordered
-                  if i.symbol not in decisions and scores[i.symbol] is not None and i.a > 0]
-    take("lineage", [i for i in open_items if i.l > 0], config.max_lineage,
-         "Has an ADC and is a marker or target of the called or runner-up lineage.")
+    open_items = [
+        i for i in ordered
+        if i.symbol not in decisions and scores[i.symbol] is not None and i.a > 0 and i.z is not None
+    ]
+    lineage_items = [i for i in open_items if _lineage_eligible(i, config)] if has_declared_cohort else []
+    take("lineage", lineage_items, config.max_lineage,
+         "Has an ADC, is linked to the called or credited runner-up lineage, and has "
+         f"declared-cohort z > {config.lineage_gene_min_z:g}.")
     take("actionable_outlier",
          [i for i in open_items if i.symbol not in decisions and i.z >= config.outlier_min_z],
-         config.max_outliers, f"Has an ADC and is an expression outlier (z >= {config.outlier_min_z:g}).")
+         config.max_ranked, f"Has an ADC and is an expression outlier (z >= {config.outlier_min_z:g}).")
 
     for item in items:
         if item.symbol not in decisions:
-            decisions[item.symbol] = Decision(None, None, _excluded(item, config))
+            decisions[item.symbol] = Decision(None, None, _excluded(item, config, has_declared_cohort))
     return decisions
 
 
-def _excluded(item: RankItem, config: AnalysisConfig) -> str:
+def _lineage_eligible(item: RankItem, config: AnalysisConfig) -> bool:
+    return item.l > 0 and item.z is not None and item.z > config.lineage_gene_min_z
+
+
+def _excluded(item: RankItem, config: AnalysisConfig, has_declared_cohort: bool) -> str:
+    fixed_limit = "Fixed target omitted due to the section or total limit. " if item.fixed else ""
     if item.a <= 0:
-        return "No ADC program with known status targets this gene."
-    if item.z is None:
-        return "No measured expression value for this gene."
-    if item.l > 0 or item.z >= config.outlier_min_z:
-        return "Eligible, but genes with a higher score filled the section(s)."
-    return (f"Not linked to the called or runner-up lineage, and not an outlier "
-            f"(z < {config.outlier_min_z:g}).")
+        return fixed_limit + "No ADC program with known status targets this gene."
+    if item.z is None or item.score(config.weights) is None:
+        return fixed_limit + "No measured expression value for this gene."
+    if (has_declared_cohort and _lineage_eligible(item, config)) or item.z >= config.outlier_min_z:
+        return fixed_limit + "Eligible, but the applicable section or total limit was reached."
+    if not has_declared_cohort:
+        lineage = "No declared cohort for lineage selection."
+    elif item.l > 0:
+        lineage = f"Linked to lineage, but z <= {config.lineage_gene_min_z:g}."
+    else:
+        lineage = "No link to the called or credited runner-up lineage."
+    return f"{fixed_limit}{lineage} Below the outlier threshold (z < {config.outlier_min_z:g})."

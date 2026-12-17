@@ -1,0 +1,10 @@
+{
+  "bladder": {
+    "NECTIN4": "Shown for bladder ADC treatment context.",
+    "TACSTD2": "Shown for bladder ADC treatment context.",
+    "ERBB2": "Shown for HER2-directed ADC context.",
+    "ERBB3": "Shown for HER3-directed ADC context.",
+    "EGFR": "Shown for EGFR-directed ADC context.",
+    "CD274": "Shown for immunotherapy context, not as an ADC target."
+  }
+}

@@ -22,6 +22,7 @@ from src.expression_context.adc_knowledge import (
     load_knowledge,
 )
 from src.expression_context.sample_analysis import lineage as lineage_module
+from src.expression_context.sample_analysis import rank_eval
 from src.expression_context.sample_analysis.config import DEFAULT_CONFIG, AnalysisConfig, RankWeights
 from src.expression_context.sample_analysis.engine import (
     AnalysisFailed,
@@ -84,8 +85,13 @@ def test_golden_bladder_neuroendocrine_like(reference):
 
     sections = result.sections
     assert {"SEZ6", "DLL3"} <= set(sections.lineage)
-    assert set(sections.fixed) == {"NECTIN4", "TACSTD2"}
+    assert set(sections.fixed) == {"NECTIN4", "TACSTD2", "ERBB2", "ERBB3", "EGFR", "CD274"}
     genes = by_symbol(result)
+    pdl1 = genes["CD274"]
+    assert pdl1.a == 0 and pdl1.tier is Actionability.NO_ADC and not pdl1.adcs
+    assert pdl1.section == "fixed" and "immunotherapy context, not as an ADC target" in pdl1.reason
+    assert all(genes[s].z > 0 and genes[s].a > 0 for s in sections.lineage)
+    assert all(genes[s].z >= 1 and genes[s].a > 0 for s in sections.actionable_outlier)
     for symbol in ("NECTIN4", "TACSTD2"):
         assert genes[symbol].low and genes[symbol].low_reasons == ["low_tpm", "low_for_reference"]
     for symbol in ("ITGB1", "ROBO1"):
@@ -403,22 +409,25 @@ def test_near_threshold_includes_its_endpoints(monkeypatch, z, status):
     assert not _call(dict.fromkeys("ABC", outside)).near_threshold
 
 
-@pytest.mark.parametrize("second, credited", [(0.5, True), (0.0, False), (-0.5, False)])
+@pytest.mark.parametrize("second, credited", [(1.0, True), (0.99, False), (0.0, False), (-0.5, False)])
 def test_runner_up_is_reported_whatever_its_score(monkeypatch, second, credited):
     _groups(monkeypatch, one=["A", "B", "C"], two=["D", "E", "F"], three=["G", "H", "I"],
             sparse=["J", "K", "L"])
     call = _call({**dict.fromkeys("ABC", 2), **dict.fromkeys("DEF", second),
                   **dict.fromkeys("GHI", -2), "J": 1.5})
-    assert (call.call, call.runner_up, call.margin) == ("one", "two", 2 - second)
+    assert (call.call, call.runner_up) == ("one", "two")
+    assert call.margin == pytest.approx(2 - second)
     assert call.runner_up_credited is credited
+    if second in (1.0, 0.99):
+        assert call.near_threshold
     # Without a call there is a runner-up, but no credit.
     call = _call({**dict.fromkeys("ABC", 0.9), **dict.fromkeys("DEF", 0.8),
                   **dict.fromkeys("GHI", -0.5)})
     assert (call.call, call.runner_up, call.runner_up_credited) == (None, "two", False)
 
 
-@pytest.mark.parametrize("second, credit", [(0.5, 0.5), (-0.5, 0.0)])
-def test_ranking_credit_needs_a_positive_runner_up_and_a_high_marker(
+@pytest.mark.parametrize("second, credit", [(1.0, 0.5), (0.99, 0.0), (-0.5, 0.0)])
+def test_ranking_credit_needs_runner_up_at_cutoff_and_a_high_marker(
         monkeypatch, reference, second, credit):
     """MET belongs to the runner-up, EGFR to the call but is expected low."""
     from src.expression_context.sample_analysis import engine
@@ -564,6 +573,7 @@ def sections_of(items, config=DEFAULT_CONFIG):
 
 def test_sections_caps_order_and_tie_break():
     items = [item(f"FIX{i}", fixed=True, e=0.1) for i in range(6)]
+    items += [item("FIX_OVERFLOW", fixed=True, a=0, e=0.01, z=9)]
     items += [item(f"LIN{i}", l=1.0) for i in (5, 4, 3, 2, 1)]
     items += [item(f"OUT{i}") for i in range(7)]
     result = sections_of(items)
@@ -573,13 +583,61 @@ def test_sections_caps_order_and_tie_break():
     assert result["actionable_outlier"] == ["LIN5", "OUT0", "OUT1", "OUT2", "OUT3"]
     assert sum(map(len, result.values())) == 15
     assert sections_of(items[::-1]) == result
+    decisions = select(items, DEFAULT_CONFIG)
+    assert "limit" in decisions["FIX_OVERFLOW"].reason
+    assert "limit" in decisions["OUT4"].reason
 
 
 def test_sections_are_never_padded():
     items = [item("NOADC", a=0, l=1.0, z=9), item("QUIET", z=0.99), item("OUT", z=1.0),
+             item("ZERO", l=1, z=0.0), item("POSITIVE", l=1, z=0.001),
              RankItem(symbol="GONE", fixed=True, a=1.0, l=1.0), RankItem(symbol="GONE2", fixed=False,
                                                                           a=1.0, l=1.0)]
-    assert sections_of(items) == {"fixed": ["GONE"], "lineage": [], "actionable_outlier": ["OUT"]}
+    assert sections_of(items) == {
+        "fixed": ["GONE"], "lineage": ["POSITIVE"], "actionable_outlier": ["OUT"],
+    }
+    decisions = select(items, DEFAULT_CONFIG)
+    assert "z <= 0" in decisions["ZERO"].reason
+    assert "No measured expression" in decisions["GONE2"].reason
+    assert "No ADC" in decisions["NOADC"].reason
+
+
+def test_outliers_fill_unused_fixed_and_lineage_slots(tmp_path):
+    items = [item("FIX", fixed=True, a=0), item("LIN", l=1, z=0.5)]
+    items += [item(f"OUT{i:02}", z=1, e=(i + 1) / 20) for i in range(15)]
+    sections = sections_of(items)
+    assert sections["fixed"] == ["FIX"]
+    assert sections["lineage"] == ["LIN"]
+    assert sections["actionable_outlier"] == [f"OUT{i:02}" for i in range(14, 1, -1)]
+    assert sum(map(len, sections.values())) == DEFAULT_CONFIG.max_ranked
+
+    rows = [dict(symbol=i.symbol, fixed_target=i.fixed, a=i.a, l=i.l, o=i.o, e=i.e, z=i.z)
+            for i in items]
+    analysis_path = tmp_path / "analysis.json"
+    analysis_path.write_text(json.dumps({
+        "config": {"version": "2"},
+        "lineage": {"z_reference": "declared"},
+        "candidates": rows,
+    }))
+    grades_path = tmp_path / "grades.json"
+    grades_path.write_text(json.dumps({
+        "schema_version": "1",
+        "cases": [{"case_id": str(i), "grades": {"FIX": 2}, "analysis": analysis_path.name}
+                  for i in range(3)],
+    }))
+    case = rank_eval.load_cases(grades_path)[0]
+    assert rank_eval.ranked_genes(case, DEFAULT_CONFIG.weights) == [
+        *sections["fixed"], *sections["lineage"], *sections["actionable_outlier"],
+    ]
+
+
+def test_lineage_section_requires_a_declared_cohort():
+    decisions = select([item("LINKED", l=1, z=0.5), item("OUTLIER", l=1, z=1)],
+                       DEFAULT_CONFIG, has_declared_cohort=False)
+    assert decisions["LINKED"].section is None
+    assert "No declared cohort" in decisions["LINKED"].reason
+    assert decisions["OUTLIER"].section == "actionable_outlier"
+
 
 
 def test_every_rankable_gene_has_its_own_adc():
