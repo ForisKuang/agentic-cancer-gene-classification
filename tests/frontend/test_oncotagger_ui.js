@@ -234,11 +234,11 @@ function test_enrichment_merge_removes_a_paper_the_server_found_retracted() {
     ...before.external_assessment, papers: [before.external_assessment.papers[1]], fetched_pmids: ["90000002"],
     dropped_pmids: [{ pmid: "90000001", reason: "retracted" }],
   };
-  app.rememberRetractions({ SYNREUSE: ["90000001"] });
+  app.rememberRetractions("r", { SYNREUSE: ["90000001"] });
   const [merged] = app.mergeAnnotations([before], [{
     ...before, external_assessment: record, cancer_association_rationale: "Other.", citations: [],
     insufficient_evidence: true, quality_flags: [{ code: "retracted_citations_removed", label: "Retracted" }],
-  }]);
+  }], null, "r");
   assert.deepStrictEqual(plain(merged.external_assessment), record);
   assert.strictEqual(merged.citations.length, 0);
   assert.deepStrictEqual(Array.from(merged.evidence_cards, (c) => c.pmid), ["90000002"]);
@@ -276,8 +276,8 @@ function test_a_retracted_paper_leaves_every_field_that_lists_it() {
     },
     ...extra,
   });
-  app.rememberRetractions({ SYNREUSE: [gone] });
-  const [merged] = app.mergeAnnotations([before], [response()]);
+  app.rememberRetractions("r", { SYNREUSE: [gone] });
+  const [merged] = app.mergeAnnotations([before], [response()], null, "r");
   const {
     external_assessment: { supplied_pmids: _audit, dropped_pmids, ...record }, quality_flags: _why, ...fields
   } = merged;
@@ -431,9 +431,13 @@ async function test_a_retracted_paper_never_comes_back() {
     ...app.state.currentResult, annotations: [stale],
   });
   assert.ok(!listed(), "back through the run's own job");
-  // Another run starts without this knowledge (see test_retractions_do_not_leak_into_the_next_run).
-  app.forgetRetractions();
-  assert.strictEqual(app.state.retractedByGene.size, 0);
+  // Another run starts without this knowledge (see test_retractions_do_not_leak_into_the_next_run)...
+  const runA = app.state.currentResult;
+  app.state.currentResult = app.reconcileAnnotationResult(runA, { ...runA, run_id: "run-b", annotations: [stale] });
+  assert.ok(listed(), "another run");
+  // ...and run A still has it when it is shown again.
+  app.state.currentResult = app.reconcileAnnotationResult(app.state.currentResult, { ...runA, annotations: [stale] });
+  assert.ok(!listed(), "back to run A");
 }
 
 // The retractions known for the run on screen stay while it is on screen.
@@ -449,7 +453,7 @@ async function test_a_failed_submission_keeps_the_retractions_of_the_run_on_scre
   };
   const record = { ...STATES.reuse, citations: [gone, "90000002"] };
   app.show("run-a", record);
-  app.rememberRetractions({ SYNREUSE: [gone] });
+  app.rememberRetractions("run-a", { SYNREUSE: [gone] });
   app.state.inputMode = "single";
   app.state.queue = [{ fusion: "SYNREUSE" }];
   await app.runAnnotation();
@@ -482,12 +486,163 @@ async function test_retractions_do_not_leak_into_the_next_run() {
     async () => { app.location.search = "?run=run-b"; app.window.location.search = "?run=run-b"; await app.loadSharedRun(); },
   ]) {
     app.show("run-a", record);
-    app.rememberRetractions({ SYNREUSE: [gone] });
+    app.rememberRetractions("run-a", { SYNREUSE: [gone] });
     await open();
     assert.strictEqual(app.state.currentResult.run_id, "run-b");
     assert.deepStrictEqual(Array.from(app.state.currentResult.annotations[0].citations), [gone, "90000002"]);
-    assert.strictEqual(app.state.retractedByGene.size, 0);
+    assert.strictEqual(app.knownRetractions("run-b", "SYNREUSE").size, 0);
+    assert.ok(app.knownRetractions("run-a", "SYNREUSE").has(gone), "run A keeps them");
   }
+}
+
+// An app whose annotation jobs answer from `statuses[job]` one poll at a time, and
+// whose saved runs come from `runs`. pollAnnotationJob's pause waits for app.resume().
+function runningApp({ statuses = {}, runs = {}, rerun = null } = {}) {
+  const app = enrichmentApp();
+  const routes = app.fetch;
+  const reply = (status, body) => Promise.resolve({
+    ok: status < 300, status, statusText: String(status), json: async () => body, text: async () => JSON.stringify(body),
+  });
+  app.polled = [];
+  app.fetch = (url, options) => {
+    const job = url.match(/^\/v1\/annotate\/jobs\/(.+)$/);
+    if (url === "/v1/annotate/jobs") return reply(200, { job_id: "job-b", status_url: "/v1/annotate/jobs/job-b" });
+    if (job) {
+      app.polled.push(job[1]);
+      const next = statuses[job[1]].shift();
+      return next.http ? reply(next.http, { detail: "Unavailable" }) : reply(200, next);
+    }
+    if (rerun && url === `/v1/runs/${rerun.run}/rerun`) return reply(200, rerun.job);
+    const saved = url.match(/^\/v1\/annotate\/(.+)$/);
+    if (saved && runs[saved[1]]) return reply(200, runs[saved[1]]);
+    return routes(url, options);
+  };
+  app.startFusionEvidenceJob = async () => {};
+  app.sleep = () => new Promise((resolve) => { app.resume = resolve; });
+  app.open = async (run) => {
+    app.location.search = `?run=${run}`;
+    await app.loadSharedRun();
+  };
+  // Opens the gene's section on the run on screen; `answer` finishes its request.
+  app.expand = async () => {
+    const count = app.jobs.length;
+    const request = app.enrichAnnotationOnDemand(app.state.currentResult.annotations[0]);
+    await waitFor(() => app.jobs.length === count + 1, "enrichment request");
+    return { request, answer: (body) => app.jobs[count].finish(body) };
+  };
+  return app;
+}
+
+const GONE = "90000001";
+const listing = (run_id) => ({
+  run_id, annotations: [{ ...STATES.reuse, citations: [GONE, "90000002"] }],
+  annotation_tumor_types: { SYNREUSE: null }, fusion_evidence: [], genes_annotated: 1,
+});
+const cites = (app) => Array.from(app.state.currentResult.annotations[0].citations);
+const retracting = (extra = {}) => ({
+  ...complete({ ...STATES.reuse, citations: ["90000002"], ...extra }), retracted_pmids: { SYNREUSE: [GONE] },
+});
+
+// Run B is submitted, saved run A is opened while B polls, a retraction is learned
+// in A, then B's next status takes the screen back: B -> A -> B.
+async function test_a_retraction_learned_in_a_saved_run_never_filters_the_job_that_takes_the_screen_back() {
+  const progress = { ...listing("job-b"), run_id: undefined };
+  const app = runningApp({
+    statuses: {
+      "job-b": [
+        { job_id: "job-b", status: "running", fusions_processed: 1, genes_completed: 1, annotations: progress.annotations },
+        { job_id: "job-b", status: "complete", fusions_processed: 1, genes_completed: 1, result: listing("run-b") },
+      ],
+    },
+    runs: { "run-a": listing("run-a") },
+  });
+  app.state.inputMode = "single";
+  app.state.queue = [{ fusion: "SYNREUSE" }];
+  const submitted = app.runAnnotation();
+  await waitFor(() => app.state.currentResult?.run_id === "job-b" && app.resume, "B's first status");
+
+  await app.open("run-a");
+  assert.strictEqual(app.state.currentResult.run_id, "run-a");
+  const learned = await app.expand();
+  learned.answer(retracting());
+  await learned.request;
+  assert.deepStrictEqual(cites(app), ["90000002"], "removed from A");
+  // A second section of A is still loading when B takes the screen back.
+  const late = await app.expand();
+
+  app.resume();
+  await submitted;
+  assert.strictEqual(app.state.currentResult.run_id, "run-b");
+  assert.deepStrictEqual(cites(app), [GONE, "90000002"], "B is not filtered with A's retraction");
+  late.answer(retracting({ gene_class: "From run A" }));
+  assert.strictEqual(await late.request, null, "A's late response is dropped");
+  assert.ok(!app.state.currentResult.annotations[0].gene_class, "and does not land on B");
+  assert.deepStrictEqual(cites(app), [GONE, "90000002"]);
+
+  await app.open("run-a");
+  assert.deepStrictEqual(cites(app), ["90000002"], "A still knows its retraction");
+}
+
+// The rerun started, but its first status could not be read: run A, still on
+// screen, keeps its result and its retractions.
+async function test_a_rerun_whose_first_status_fails_keeps_the_run_on_screen() {
+  const app = runningApp({
+    statuses: { "job-r": [{ http: 503 }] },
+    runs: { "run-a": listing("run-a") },
+    rerun: { run: "run-a", job: { job_id: "job-r", status_url: "/v1/annotate/jobs/job-r", fusions: [] } },
+  });
+  await app.open("run-a");
+  const learned = await app.expand();
+  learned.answer(retracting());
+  await learned.request;
+  const shown = app.state.currentResult;
+
+  await app.rerunSavedRun("run-a");
+  assert.deepStrictEqual(app.polled, ["job-r"]);
+  assert.strictEqual(app.state.currentResult, shown, "run A's result is kept");
+  assert.strictEqual(app.state.isRunning, false);
+  // A later refresh of its saved record must not bring the paper back.
+  const stale = { ...STATES.reuse, citations: [GONE, "90000002"] };
+  app.replaceCurationRecord(app.geneCurationSubject(stale), stale);
+  assert.deepStrictEqual(cites(app), ["90000002"]);
+}
+
+// A job's progress renders carry its job_id, its result the run_id: one run.
+async function test_a_retraction_learned_while_a_job_runs_stays_with_its_result() {
+  const progress = listing(undefined).annotations;
+  const app = runningApp({
+    statuses: {
+      "job-b": [
+        { job_id: "job-b", status: "running", fusions_processed: 1, genes_completed: 1, annotations: progress },
+        { job_id: "job-b", status: "running", fusions_processed: 1, genes_completed: 1, annotations: progress },
+        { job_id: "job-b", status: "complete", fusions_processed: 1, genes_completed: 1, result: listing("run-b") },
+      ],
+    },
+  });
+  app.state.inputMode = "single";
+  app.state.queue = [{ fusion: "SYNREUSE" }];
+  const submitted = app.runAnnotation();
+  await waitFor(() => app.state.currentResult?.run_id === "job-b" && app.resume, "first status");
+  const learned = await app.expand();
+  learned.answer(retracting());
+  await learned.request;
+  assert.deepStrictEqual(cites(app), ["90000002"]);
+  // Asked for while the job ran, answered after its result arrived.
+  const pending = await app.expand();
+  const resume = app.resume;
+  app.resume = null;
+  resume();
+  await waitFor(() => app.resume, "second status");
+  assert.deepStrictEqual(cites(app), ["90000002"], "a later progress render");
+  app.resume();
+  await submitted;
+  assert.strictEqual(app.state.currentResult.run_id, "run-b");
+  assert.deepStrictEqual(cites(app), ["90000002"], "the completed result");
+  pending.answer({ ...complete({ ...STATES.reuse, gene_class: "Kinase" }), retracted_pmids: { SYNREUSE: ["90000002"] } });
+  await pending.request;
+  assert.strictEqual(app.state.currentResult.annotations[0].gene_class, "Kinase", "still this run's response");
+  assert.deepStrictEqual(cites(app), []);
+  assert.ok(app.knownRetractions("run-b", "SYNREUSE").has("90000002"));
 }
 
 async function test_a_confirmed_revert_shows_the_saved_original() {
@@ -734,6 +889,9 @@ runTests("OncoTagger UI", [
   test_a_retracted_paper_never_comes_back,
   test_a_failed_submission_keeps_the_retractions_of_the_run_on_screen,
   test_retractions_do_not_leak_into_the_next_run,
+  test_a_retraction_learned_in_a_saved_run_never_filters_the_job_that_takes_the_screen_back,
+  test_a_rerun_whose_first_status_fails_keeps_the_run_on_screen,
+  test_a_retraction_learned_while_a_job_runs_stays_with_its_result,
   test_a_confirmed_revert_shows_the_saved_original,
   test_a_confirmed_revert_of_an_edit_saved_here,
   test_a_revert_made_here_whose_reload_failed_is_completed,

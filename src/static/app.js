@@ -84,8 +84,11 @@ const state = {
     allowedDomains: [],
   },
   enrichmentByGene: new Map(),
-  // gene -> Set of PMIDs the server confirmed as retracted, for the displayed run.
-  retractedByGene: new Map(),
+  // run id -> gene -> Set of PMIDs the server confirmed as retracted for that run
+  // (see knownRetractions). Kept for the session, so going back to a run keeps them.
+  retractionsByRun: new Map(),
+  // job_id -> run_id: a job's progress renders and its completed result are one run.
+  runAliases: new Map(),
   // Breakpoint fields from the most recent submission, keyed by the exact
   // fusion string as submitted (matches GeneAnnotation.fusions entries) —
   // needed by the on-demand /v1/fusion-context lookup, since breakpoint
@@ -524,7 +527,6 @@ function clearQueue() {
 function clearResults() {
   invalidateFusionEvidenceJobs();
   invalidateEnrichments();
-  forgetRetractions();
   invalidateAnnotationRetryJobs();
   resetFusionEvidenceSections();
   resetGeneIndexFilters();
@@ -1118,7 +1120,9 @@ async function runAnnotation() {
   }
 }
 
-async function pollAnnotationJob(statusUrl) {
+// `onFirstStatus` runs just before the job's first status replaces the run on
+// screen; until then that run stays as it is.
+async function pollAnnotationJob(statusUrl, { onFirstStatus = () => {} } = {}) {
   let firstStatus = true;
   while (true) {
     const response = await fetch(statusUrl);
@@ -1132,12 +1136,15 @@ async function pollAnnotationJob(statusUrl) {
     // Progress renders carry the job_id as run_id; the completed result has
     // the real run_id. Adopt it as the same OpenEvidence run before the
     // completed result is first rendered, so its timed-out/failed keys stay.
-    if (status.result?.run_id) adoptOpenEvidenceRunId(status.job_id, status.result.run_id);
+    if (status.result?.run_id) {
+      adoptOpenEvidenceRunId(status.job_id, status.result.run_id);
+      adoptRunId(status.job_id, status.result.run_id);
+    }
 
     // Until now the previous run was still on screen and could be expanded.
     if (firstStatus) {
       invalidateEnrichments();
-      forgetRetractions();
+      onFirstStatus();
     }
     firstStatus = false;
     const partial = reconcileAnnotationResult(state.currentResult, status.result || {
@@ -1709,7 +1716,7 @@ async function retryFailedAnnotations(kind) {
     });
     state.currentResult = {
       ...state.currentResult,
-      annotations: merged.map(withoutKnownRetractions),
+      annotations: merged.map((annotation) => withoutKnownRetractions(annotation, currentRunKey())),
       genes_annotated: merged.length,
     };
     state.annotationRetryStatus = null;
@@ -1848,9 +1855,11 @@ async function pollFusionEvidenceJob(
 
 // Enrichment adds to genes already shown; it never adds a gene. `polled` is the
 // curated version on screen when the response was asked for (shownCuratedVersion).
-function mergeAnnotations(existing, enriched, polled = null) {
-  const byGene = new Map((existing || []).map((annotation) => [annotation.gene, withoutKnownRetractions(annotation)]));
-  (enriched || []).map(withoutKnownRetractions).forEach((annotation) => {
+// `run` is the run both belong to, and `learned` the response's retracted_pmids.
+function mergeAnnotations(existing, enriched, polled = null, run = currentRunKey(), learned = {}) {
+  const filter = (annotation) => withoutKnownRetractions(annotation, run, learned);
+  const byGene = new Map((existing || []).map((annotation) => [annotation.gene, filter(annotation)]));
+  (enriched || []).map(filter).forEach((annotation) => {
     const previous = byGene.get(annotation.gene);
     if (!previous) return;
     if (previous.external_assessment) {
@@ -1881,18 +1890,53 @@ function fillReusedVerdict(previous, incoming) {
   return filled;
 }
 
-// Adds an enrichment response's confirmed retractions ({ gene: [pmid] }) to those
-// already known for the displayed run. They are never forgotten while it is shown.
-function rememberRetractions(byGene) {
-  Object.entries(byGene || {}).forEach(([gene, pmids]) => {
-    state.retractedByGene.set(gene, new Set([...(state.retractedByGene.get(gene) || []), ...pmids]));
+// Run identity. A job's progress renders carry its job_id as run_id until its
+// completed result brings the real run_id: one run, whose retractions carry over.
+// A rerun or a new submission is a new job, so a different run. A result without
+// an id has no identity: nothing is remembered for it, and an enrichment response
+// is filtered only with its own retractions (see mergeAnnotations).
+function canonicalRunId(id) {
+  return id ? state.runAliases.get(id) || id : null;
+}
+
+function runKey(result) {
+  return canonicalRunId(result?.run_id);
+}
+
+function currentRunKey() {
+  return runKey(state.currentResult);
+}
+
+function adoptRunId(jobId, runId) {
+  if (!jobId || !runId || jobId === runId) return;
+  state.runAliases.set(jobId, runId);
+  const learned = state.retractionsByRun.get(jobId);
+  state.retractionsByRun.delete(jobId);
+  learned?.forEach((pmids, gene) => rememberRetractions(runId, { [gene]: [...pmids] }));
+}
+
+// Adds confirmed retractions ({ gene: [pmid] }) to those known for `run`, the run
+// they were learned for. They are never forgotten, and never apply to another run.
+function rememberRetractions(run, byGene) {
+  const key = canonicalRunId(run);
+  if (!key || !byGene) return;
+  if (!state.retractionsByRun.has(key)) state.retractionsByRun.set(key, new Map());
+  const genes = state.retractionsByRun.get(key);
+  Object.entries(byGene).forEach(([gene, pmids]) => {
+    genes.set(gene, new Set([...(genes.get(gene) || []), ...pmids]));
   });
 }
 
-// Every gene record put on screen goes through this, so a response or a saved
-// run from before the retraction was known can't bring the paper back.
-function withoutKnownRetractions(annotation) {
-  return withoutRetractedPapers(annotation, state.retractedByGene.get(annotation?.gene) || new Set());
+function knownRetractions(run, gene) {
+  return state.retractionsByRun.get(canonicalRunId(run))?.get(gene) || new Set();
+}
+
+// Every gene record put on screen goes through this with the run it belongs to,
+// so a response or a saved run from before the retraction was known can't bring
+// the paper back. `learned`: retractions not remembered yet, as in rememberRetractions.
+function withoutKnownRetractions(annotation, run, learned = {}) {
+  const gene = annotation?.gene;
+  return withoutRetractedPapers(annotation, new Set([...knownRetractions(run, gene), ...(learned[gene] || [])]));
 }
 
 // The browser's strip_retracted_pmids_from_annotation (src/pipeline/result_sanitizer.py),
@@ -2008,21 +2052,21 @@ function invalidateEnrichments() {
   state.enrichmentByGene = new Map();
 }
 
-// The known retractions belong to the run on screen. Called only where another
-// run (or none) actually takes its place, never for a submission that may fail.
-function forgetRetractions() {
-  state.retractedByGene = new Map();
-}
-
+// A request belongs to the run on screen when it is made. Its response is stale
+// whenever another run is shown, even if that run's job took the screen back
+// without invalidating anything (a saved run opened while a job polls).
 async function enrichAnnotationOnDemand(annotation, label = "details") {
   if (!canEnrichAnnotation(annotation)) return null;
   const { gene } = annotation;
-  if (state.enrichmentByGene.has(gene)) return state.enrichmentByGene.get(gene).promise;
+  const run = currentRunKey();
+  const sameRun = () => canonicalRunId(run) === currentRunKey();
+  const pending = state.enrichmentByGene.get(gene);
+  if (pending && canonicalRunId(pending.run) === currentRunKey()) return pending.promise;
 
-  const request = {};
-  const stale = () => state.enrichmentByGene.get(gene) !== request;
+  const request = { run };
+  const stale = () => state.enrichmentByGene.get(gene) !== request || !sameRun();
   state.enrichmentByGene.set(gene, request);
-  request.promise = submitAnnotationEnrichment(annotation, label, stale)
+  request.promise = submitAnnotationEnrichment(annotation, label, stale, run)
     .catch((error) => {
       if (stale()) return null;
       throw error;
@@ -2034,7 +2078,7 @@ async function enrichAnnotationOnDemand(annotation, label = "details") {
 }
 
 // Resolves to null, changing nothing, once `stale()`.
-async function submitAnnotationEnrichment(annotation, label, stale = () => false) {
+async function submitAnnotationEnrichment(annotation, label, stale = () => false, run = currentRunKey()) {
   const localBackend = elements.annotateLocalBackend.value || undefined;
   const body = { annotations: [annotation] };
   if (localBackend) body.local_backend = localBackend;
@@ -2063,13 +2107,15 @@ async function submitAnnotationEnrichment(annotation, label, stale = () => false
   }
 
   const job = await response.json();
-  const enriched = await pollAnnotationEnrichmentJob(job.status_url, annotation.gene, stale);
+  const enriched = await pollAnnotationEnrichmentJob(job.status_url, annotation.gene, stale, run);
   if (stale()) return null;
   setMessage(`${annotation.gene} ${label} enriched.`, "info");
   return enriched;
 }
 
-async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false) {
+// `run`: the run the request was made for, which its retractions are learned for
+// even when another run is on screen by the time they arrive.
+async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false, run = currentRunKey()) {
   while (true) {
     if (stale()) return null;
     const subject = geneCurationSubject({ gene });
@@ -2080,17 +2126,18 @@ async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false)
       throw new Error(response.statusText || "Unable to load enrichment job status");
     }
     const status = await response.json();
+    rememberRetractions(run, status.retracted_pmids);
     if (stale()) return null;
     if (status.status === "failed") {
       throw new Error(status.error || "Enrichment job failed");
     }
 
-    rememberRetractions(status.retracted_pmids);
     const annotations = status.annotations || [];
     if (annotations.length) {
       state.currentResult = {
         ...state.currentResult,
-        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations, polled),
+        annotations: mergeAnnotations(
+          state.currentResult?.annotations || [], annotations, polled, run, status.retracted_pmids || {}),
       };
     }
 
@@ -2182,13 +2229,16 @@ async function loadSharedRun() {
     }
     invalidateFusionEvidenceJobs();
     invalidateEnrichments();
-    forgetRetractions();
     invalidateAnnotationRetryJobs();
     resetFusionEvidenceSections();
     resetGeneIndexFilters();
-    state.currentResult = result;
+    // A run opened again keeps the retractions learned for it before.
+    state.currentResult = {
+      ...result,
+      annotations: (result.annotations || []).map((annotation) => withoutKnownRetractions(annotation, runKey(result))),
+    };
     state.openedRunId = result.run_id || sharedRunId;
-    renderAnnotationResult(result);
+    renderAnnotationResult(state.currentResult);
     syncRerunControls();
     setMessage("Shared run restored.", "info");
   } catch (error) {
@@ -2238,7 +2288,7 @@ async function rerunSavedRun(runId, forceRefresh = false) {
   clearMessage();
   setMessage(forceRefresh ? "Rerunning this run with refreshed results..." : "Rerunning this run...", "info");
 
-  let started = false;
+  let replaced = false;
   try {
     const response = await fetch(`/v1/runs/${encodeURIComponent(runId)}/rerun`, {
       method: "POST",
@@ -2257,21 +2307,23 @@ async function rerunSavedRun(runId, forceRefresh = false) {
     }
 
     const job = await response.json();
-    started = true;
-    invalidateFusionEvidenceJobs();
-    invalidateEnrichments();
-    invalidateAnnotationRetryJobs();
-    resetFusionEvidenceSections();
-    resetGeneIndexFilters();
     const inputs = job.fusions || [];
-    inputs.forEach((item) => {
-      if (item.fusion) state.lastInputsByFusion[item.fusion] = item;
+    // The opened run stays as it is until the rerun's first status replaces it.
+    const result = await pollAnnotationJob(job.status_url, {
+      onFirstStatus: () => {
+        replaced = true;
+        invalidateFusionEvidenceJobs();
+        invalidateAnnotationRetryJobs();
+        resetFusionEvidenceSections();
+        resetGeneIndexFilters();
+        inputs.forEach((item) => {
+          if (item.fusion) state.lastInputsByFusion[item.fusion] = item;
+        });
+        state.currentRunInputs = inputs.map((item) => ({ ...item }));
+        state.fusionEvidenceStatus = null;
+        state.currentResult = null;
+      },
     });
-    state.currentRunInputs = inputs.map((item) => ({ ...item }));
-    state.fusionEvidenceStatus = null;
-    forgetRetractions();
-    state.currentResult = null;
-    const result = await pollAnnotationJob(job.status_url);
     state.openedRunId = result?.run_id || null;
     // The new run belongs to the caller, so (like a fresh submission) they
     // may retry its failed lookups without a GET /v1/runs/{id}/access check.
@@ -2292,8 +2344,8 @@ async function rerunSavedRun(runId, forceRefresh = false) {
     }
     setMessage("Rerun complete. Review fields before exporting.", "info");
   } catch (error) {
-    if (!started) {
-      // Rejected before a job started: the opened run is still shown intact.
+    if (!replaced) {
+      // Failed before the rerun's first status: the opened run is still shown intact.
       updateExportState();
       elements.shareRun.disabled = !state.currentResult?.run_id;
     }
