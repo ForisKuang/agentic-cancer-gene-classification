@@ -514,6 +514,9 @@ async def test_assessment_store_refuses_a_server_without_tls_before_auth(
     for name in ("db_password", "mysql_password"):
         monkeypatch.setattr(settings, name, "hunter2-secret")
     monkeypatch.setattr(settings, "mysql_ssl_ca", ca_file)
+    # Undo conftest's guard, so a plain create_pool would reach fake_server (which
+    # replaces the socket opener: no real MySQL) and be caught authenticating.
+    monkeypatch.setattr(aiomysql, "create_pool", aiomysql.pool.create_pool)
     caplog.set_level("DEBUG")
     with pytest.raises(Exception) as refused:
         await AssessmentStore.create()
