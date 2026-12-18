@@ -895,8 +895,12 @@ async function test_a_conflict_preview_leaves_out_papers_retracted_for_the_run()
   await waitFor(() => byData(app.root("curation-status"), "curation", "reload-conflict").length, "conflict");
   oneByData(app.root("curation-status"), "curation", "reload-conflict").click();
   await waitFor(() => byData(app.root("curation-status"), "curation", "conflict-preview").length, "preview");
-  app.rememberRetractions("run-1", { ALK: ["9"] });
-  app.showLearnedRetractions();
+  for (const action of ["accept-conflict", "reload-conflict"]) {
+    oneByData(app.root("curation-status"), "curation", action).focus();
+    app.rememberRetractions("run-1", { ALK: [action === "accept-conflict" ? "9" : "11"] });
+    app.showLearnedRetractions();
+    assert.strictEqual(app.document.activeElement, oneByData(app.root("curation-status"), "curation", action));
+  }
   const shown = oneByData(app.root("curation-status"), "curation", "conflict-preview").querySelectorAll("dd")
     .map((dd) => dd.textContent);
   assert.deepStrictEqual(shown.filter((text) => /\b9\b/.test(text)), ["Retracted: PMID 9"], `preview: ${shown.join(" | ")}`);

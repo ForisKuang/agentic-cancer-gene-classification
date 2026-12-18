@@ -2595,7 +2595,12 @@ async def _retry_preflight(
             subset, changed = await sanitize_annotation_result(subset)
         except Exception:
             logger.exception("Failed to check retry citations for run %s", run_id)
-            changed = False
+            uncited_inputs = [item for item in inputs if not _names_a_cited_row(stored, [item])]
+            if uncited_inputs:
+                _validate_retry_inputs(stored, uncited_inputs, kind)
+            raise HTTPException(
+                status_code=503, detail="PubMed retraction check unavailable; please retry later."
+            ) from None
         candidate = dict(stored)
         if changed:
             candidate["annotations"] = list(rows)
@@ -2624,8 +2629,8 @@ async def _launch_run_retry_job(
     *, sanitize_preflight: bool = False,
 ) -> str:
     """Re-annotate only `request.fusions` in the background, then merge the
-    completed annotations into the existing run under its row lock. Nothing is
-    written to the run unless the whole job succeeds."""
+    completed annotations into the existing run under its row lock only on success.
+    Targeted retraction cleanup may persist even if the job later fails."""
     job_id = str(uuid.uuid4())
     job = AnnotationJobStatusResponse(
         job_id=job_id,
