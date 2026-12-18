@@ -2023,6 +2023,8 @@ function retractedInCurationSession(session) {
 const CURATION_PMID_KEYS = new Set(["evidence", "precedent", "pmid", "pmids", "citations"]);
 
 function renderCurationStatus(session, node) {
+  const active = document.activeElement;
+  const focusKey = active && node.contains(active) ? curationFocusKey(active) : null;
   const parts = [];
   const retracted = retractedInCurationSession(session);
   if (retracted.length) {
@@ -2073,6 +2075,7 @@ function renderCurationStatus(session, node) {
   }
   node.replaceChildren(...parts);
   curationShow(node, parts.length > 0);
+  if (focusKey && !curationFocusByKey(node, focusKey)) curationById("curation-title")?.focus();
 }
 
 // `payload` without the papers in `retracted`, and the PMIDs that left out.

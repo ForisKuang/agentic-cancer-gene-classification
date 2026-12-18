@@ -343,7 +343,7 @@ def test_no_result_retry_defaults_to_force_refresh(monkeypatch, fresh_jobs, over
     assert seen[0]["force_refresh"] is expected
 
 
-@pytest.mark.parametrize("retracted,status", [({"111"}, 200), (set(), 422), (None, 422)])
+@pytest.mark.parametrize("retracted,status", [({"111"}, 200), (set(), 422), (None, 503)])
 def test_a_gene_whose_last_citation_is_now_retracted_can_be_rechecked(
     monkeypatch, fresh_jobs, retracted, status
 ):
@@ -375,6 +375,42 @@ def test_a_gene_whose_last_citation_is_now_retracted_can_be_rechecked(
     else:
         assert store.updated_runs == []
 
+
+
+
+def test_recheck_pubmed_failure_reports_unavailable_and_saves_nothing(monkeypatch, fresh_jobs):
+    async def unavailable(pmids):
+        raise ConnectionError("PubMed down")
+
+    monkeypatch.setattr(result_sanitizer, "find_retracted_pmids", unavailable)
+    stored = _stored_run(annotations=[{"gene": "BRAF", "citations": ["111"]}])
+    store = _FakeRunStore(copy.deepcopy(stored))
+    _use_store(monkeypatch, store)
+    response = TestClient(main.app).post(
+        "/v1/runs/run-1/retry", json={"kind": "no_result", "inputs": ["BRAF"]})
+    assert response.status_code == 503
+    assert "retraction check unavailable" in response.json()["detail"].lower()
+    assert store.updated_runs == []
+    assert store.stored == stored
+
+
+def test_failed_recheck_documents_persisted_retraction_cleanup(monkeypatch, fresh_jobs):
+    async def retracted(pmids):
+        return {"111"} & set(pmids)
+
+    async def failed_pipeline(*args, **kwargs):
+        raise RuntimeError("pipeline failed")
+
+    monkeypatch.setattr(result_sanitizer, "find_retracted_pmids", retracted)
+    monkeypatch.setattr(main, "run_pipeline", failed_pipeline)
+    stored = _stored_run(annotations=[{"gene": "BRAF", "citations": ["111"]}])
+    store = _FakeRunStore(copy.deepcopy(stored))
+    _use_store(monkeypatch, store)
+    client = TestClient(main.app)
+    response = client.post("/v1/runs/run-1/retry", json={"kind": "no_result", "inputs": ["BRAF"]})
+    assert _poll(client, response.json()["status_url"])["status"] == "failed"
+    assert store.stored["annotations"][0]["citations"] == []
+    assert "retraction cleanup may persist" in main._launch_run_retry_job.__doc__.lower()
 
 
 def test_rejected_retry_does_not_sanitize_unrelated_rows(monkeypatch, fresh_jobs):
