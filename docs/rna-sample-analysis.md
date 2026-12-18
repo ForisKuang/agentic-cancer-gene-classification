@@ -168,8 +168,11 @@ then higher `a`, then symbol. Unmeasured fixed genes appear after scored fixed g
 1. **Fixed** shows up to six cancer-specific genes, including low or unmeasured genes. Bladder
    shows NECTIN4, TACSTD2, ERBB2, ERBB3, EGFR and CD274. CD274 is shown for immunotherapy
    context and retains `a = 0` and the `no_adc` tier. Other cancers use workbook pan targets
-   or fall back to their subtype targets.
+   or fall back to their subtype targets. Genes beyond `max_fixed` can compete for the other
+   sections if eligible.
 2. **Lineage** takes up to four genes with `a > 0`, `l > 0` and declared-cohort `z > 0`.
+   Samples without a declared cohort have no lineage section. Linked genes keep their `l`
+   credit and can qualify for the outlier section using pooled z.
 3. **Actionable outlier** fills the remaining slots up to 15 total with `a > 0` and `z >= 1`,
    in score order. The report can show fewer than 15 genes.
 
@@ -185,7 +188,12 @@ its score components and its selection or exclusion reason.
 | `lineage_called`, `lineage_runner_up`, `lineage_near_threshold` | `sample_analysis/config.py` | Sets each group's ranking credit and the display-only near-threshold window. |
 | `weights`, `tier_weights`, `outlier_z_cap`, `expression_midpoint_tpm`, `mad_scale`, `z_scale_floor`, `low_z` | `sample_analysis/config.py` | Sets component weights, z scaling, the expression midpoint, and the low-expression flags. |
 
-Paths in the table are relative to `src/expression_context/`. Bump `AnalysisConfig.version` whenever
+Paths in the table are relative to `src/expression_context/`. The fixed-list JSON uses knowledge-base
+cancer IDs such as `bladder` as keys. Each value maps HGNC gene symbols to nonempty display
+rationales, with at most `max_fixed` genes per cancer ID. Use the ranking version in the filename,
+as in `fixed_targets.v2.json` for version 2.
+
+Bump `AnalysisConfig.version` whenever
 a setting, fixed list, or ranking rule changes. Stored analyses keep the config, sections, and
 reasons recorded at analysis time. Rerun a sample to apply the current ranking.
 

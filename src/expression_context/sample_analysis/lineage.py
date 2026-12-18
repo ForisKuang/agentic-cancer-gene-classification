@@ -12,7 +12,6 @@ negated for markers expected to be low. It is read in two separate ways:
 
 from __future__ import annotations
 
-from math import fsum
 from typing import Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from src.expression_context.adc_knowledge import (
@@ -92,7 +91,7 @@ def score_group(cancer: CancerType, group: LineageGroup,
     return LineageGroupScore(
         name=group.name,
         subtypes=list(group.subtypes),
-        score=fsum(capped.values()) / n_measured if n_measured else None,
+        score=sum(m.contribution or 0.0 for m in markers) if n_measured else None,
         n_markers=len(markers),
         n_measured=n_measured,
         callable=(n_measured >= config.lineage_min_markers

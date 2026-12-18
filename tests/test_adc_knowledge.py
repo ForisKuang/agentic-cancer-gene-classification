@@ -1,4 +1,5 @@
 import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -8,6 +9,7 @@ import pytest
 from scripts.convert_rna_adc_knowledge import (
     DATA, OUTPUT, PROGRAMS, WORKBOOK, convert, hgnc_symbols, parse_markers,
 )
+from src.expression_context import adc_knowledge
 from src.expression_context.adc_knowledge import (
     Actionability,
     _tier,
@@ -68,6 +70,40 @@ def test_snapshot_and_lookup():
     gcb = get_cancer_type("DLBC").subtypes[0]
     assert gcb.approved_adcs == ()
     assert "See pan-B row" in gcb.notes
+
+
+@pytest.fixture
+def fixed_target_file(tmp_path, monkeypatch):
+    approved = adc_knowledge._DATA / "hgnc_approved_symbols.txt"
+    (tmp_path / approved.name).write_bytes(approved.read_bytes())
+    knowledge = load_knowledge()
+    monkeypatch.setattr(adc_knowledge, "load_knowledge", lambda: knowledge)
+    monkeypatch.setattr(adc_knowledge, "_DATA", tmp_path)
+    adc_knowledge._fixed_target_overrides.cache_clear()
+    yield tmp_path / "fixed_targets.v2.json"
+    adc_knowledge._fixed_target_overrides.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "contents, error, message",
+    [
+        ('{"bladder":{"INVALID_GENE":"reason"}}', ValueError, "Invalid fixed target"),
+        ('{"unknown":{"NECTIN4":"reason"}}', ValueError, "Unknown cancer ID"),
+        ('{"bladder":{"NECTIN4":" "}}', ValueError, "Invalid fixed target"),
+        ('{"bladder":', json.JSONDecodeError, "Expecting value"),
+        (None, FileNotFoundError, "fixed_targets.v2.json"),
+        ('{"bladder":{},"bladder":{}}', ValueError, "Duplicate JSON key"),
+        ('{"bladder":{"NECTIN4":"one","NECTIN4":"two"}}', ValueError, "Duplicate JSON key"),
+        (json.dumps({"bladder": dict.fromkeys(
+            ("NECTIN4", "TACSTD2", "ERBB2", "ERBB3", "EGFR", "CD274", "DLL3"), "reason",
+        )}), ValueError, "exceed max_fixed"),
+    ],
+)
+def test_invalid_fixed_target_file_is_rejected(fixed_target_file, contents, error, message):
+    if contents is not None:
+        fixed_target_file.write_text(contents)
+    with pytest.raises(error, match=message):
+        adc_knowledge.fixed_target_rationale("bladder", "NECTIN4")
 
 
 def test_bladder_targets_and_lineage():

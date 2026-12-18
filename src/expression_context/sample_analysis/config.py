@@ -77,11 +77,15 @@ class AnalysisConfig(BaseModel):
     program_min_margin: float = Field(default=0.25, ge=0)
 
     # --- ranking
+    # Relative contributions of outlier, actionability, and lineage to the score.
     weights: RankWeights = Field(default_factory=RankWeights)
+    # Actionability component for each ADC tier.
     tier_weights: Dict[Actionability, float] = Field(default_factory=_tier_weights)
     # Upper z bound before normalization of the outlier score component.
     outlier_z_cap: float = Field(default=4.0, gt=0)
+    # Lineage component for a marker or target linked to the called group.
     lineage_called: float = Field(default=1.0, ge=0, le=1)
+    # Lineage component for a gene linked only to the credited runner-up.
     lineage_runner_up: float = Field(default=0.5, ge=0, le=1)
     # e = sigmoid(log2(TPM+1) - log2(expression_midpoint_tpm + 1))
     expression_midpoint_tpm: float = Field(default=10.0, gt=0)

@@ -409,14 +409,20 @@ def test_near_threshold_includes_its_endpoints(monkeypatch, z, status):
     assert not _call(dict.fromkeys("ABC", outside)).near_threshold
 
 
+def test_lineage_group_score_matches_main_exactly(monkeypatch):
+    _groups(monkeypatch, one=["A", "B", "C"])
+    call = _call(dict.fromkeys("ABC", 0.99))
+    # Recorded on a8dfa0f, which sums the individual marker contributions.
+    assert call.groups[0].score == 0.99
+
+
 @pytest.mark.parametrize("second, credited", [(1.0, True), (0.99, False), (0.0, False), (-0.5, False)])
 def test_runner_up_is_reported_whatever_its_score(monkeypatch, second, credited):
     _groups(monkeypatch, one=["A", "B", "C"], two=["D", "E", "F"], three=["G", "H", "I"],
             sparse=["J", "K", "L"])
     call = _call({**dict.fromkeys("ABC", 2), **dict.fromkeys("DEF", second),
                   **dict.fromkeys("GHI", -2), "J": 1.5})
-    assert (call.call, call.runner_up) == ("one", "two")
-    assert call.margin == pytest.approx(2 - second)
+    assert (call.call, call.runner_up, call.margin) == ("one", "two", 2 - second)
     assert call.runner_up_credited is credited
     if second in (1.0, 0.99):
         assert call.near_threshold

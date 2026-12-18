@@ -1,5 +1,6 @@
 """Workbook-backed RNA subtype, diagnostic lineage, and ADC target annotations."""
 
+import json
 import re
 from collections import defaultdict
 from enum import StrEnum
@@ -308,16 +309,31 @@ def _tier(cancer: CancerType, programs: tuple[TherapeuticProgram, ...]) -> Actio
     raise ValueError(f"Unmapped ADC statuses: {statuses}")
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key in fixed targets: {key}")
+        obj[key] = value
+    return obj
+
+
 @cache
 def _fixed_target_overrides() -> dict[str, dict[str, str]]:
-    overrides = TypeAdapter(dict[str, dict[str, str]]).validate_json(
-        (_DATA / "fixed_targets.v2.json").read_bytes()
+    # AnalysisConfig also imports Actionability from this module.
+    from src.expression_context.sample_analysis.config import DEFAULT_CONFIG
+
+    path = _DATA / f"fixed_targets.v{DEFAULT_CONFIG.version}.json"
+    overrides = TypeAdapter(dict[str, dict[str, str]]).validate_python(
+        json.loads(path.read_bytes(), object_pairs_hook=_unique_json_object), strict=True
     )
     approved = set((_DATA / "hgnc_approved_symbols.txt").read_text().splitlines())
     cancer_ids = {cancer.id for cancer in load_knowledge().cancer_types}
     for cancer_id, targets in overrides.items():
         if cancer_id not in cancer_ids:
             raise ValueError(f"Unknown cancer ID in fixed targets: {cancer_id}")
+        if len(targets) > DEFAULT_CONFIG.max_fixed:
+            raise ValueError(f"Fixed targets for {cancer_id} exceed max_fixed ({DEFAULT_CONFIG.max_fixed})")
         for symbol, reason in targets.items():
             if symbol not in approved or not reason.strip():
                 raise ValueError(f"Invalid fixed target for {cancer_id}: {symbol}")
