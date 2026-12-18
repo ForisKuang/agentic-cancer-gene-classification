@@ -348,7 +348,7 @@ def test_a_gene_whose_last_citation_is_now_retracted_can_be_rechecked(
     monkeypatch, fresh_jobs, retracted, status
 ):
     """The browser shows it as a no-result; the saved run still has the citation.
-    A failed retraction check (None) removes nothing."""
+    A failed retraction check (None) returns 503 and removes nothing."""
     async def find_retracted(pmids):
         if retracted is None:
             raise ConnectionError("PubMed is down")
@@ -394,23 +394,60 @@ def test_recheck_pubmed_failure_reports_unavailable_and_saves_nothing(monkeypatc
     assert store.stored == stored
 
 
+@pytest.mark.parametrize(
+    "inputs,status", [(["BRAF", "EML4::ALK"], 422), (["BRAF", "KRAS"], 503), (["KRAS"], 200)]
+)
+def test_recheck_validates_uncited_inputs_when_pubmed_unavailable(
+    monkeypatch, fresh_jobs, inputs, status
+):
+    async def unavailable(pmids):
+        raise ConnectionError("PubMed down")
+
+    monkeypatch.setattr(result_sanitizer, "find_retracted_pmids", unavailable)
+    _ok_pipeline(monkeypatch, annotations=[_annotation("KRAS", insufficient_evidence=True)])
+    stored = _stored_run(annotations=[
+        {"gene": "BRAF", "insufficient_evidence": False, "citations": ["111"]},
+        {"gene": "KRAS", "insufficient_evidence": True, "citations": []},
+    ])
+    store = _FakeRunStore(copy.deepcopy(stored))
+    _use_store(monkeypatch, store)
+    client = TestClient(main.app)
+    response = client.post("/v1/runs/run-1/retry", json={"kind": "no_result", "inputs": inputs})
+    assert response.status_code == status
+    if status == 200:
+        assert _poll(client, response.json()["status_url"])["status"] == "complete"
+    else:
+        assert store.updated_runs == []
+        assert store.stored == stored
+
+
 def test_failed_recheck_documents_persisted_retraction_cleanup(monkeypatch, fresh_jobs):
     async def retracted(pmids):
         return {"111"} & set(pmids)
 
     async def failed_pipeline(*args, **kwargs):
+        await kwargs["on_annotation"](_annotation(
+            "BRAF", insufficient_evidence=False, gene_summary="Partial pipeline result"))
         raise RuntimeError("pipeline failed")
 
     monkeypatch.setattr(result_sanitizer, "find_retracted_pmids", retracted)
     monkeypatch.setattr(main, "run_pipeline", failed_pipeline)
-    stored = _stored_run(annotations=[{"gene": "BRAF", "citations": ["111"]}])
+    stored = _stored_run(annotations=[
+        {"gene": "BRAF", "citations": ["111"], "insufficient_evidence": False,
+         "gene_summary": "Original"},
+        {"gene": "TP53", "citations": ["111"], "insufficient_evidence": False},
+    ])
     store = _FakeRunStore(copy.deepcopy(stored))
     _use_store(monkeypatch, store)
     client = TestClient(main.app)
     response = client.post("/v1/runs/run-1/retry", json={"kind": "no_result", "inputs": ["BRAF"]})
     assert _poll(client, response.json()["status_url"])["status"] == "failed"
     assert store.stored["annotations"][0]["citations"] == []
-    assert "retraction cleanup may persist" in main._launch_run_retry_job.__doc__.lower()
+    assert store.stored["annotations"][0]["insufficient_evidence"] is True
+    assert store.stored["annotations"][0]["gene_summary"] == "Original"
+    assert store.stored["annotations"][1] == stored["annotations"][1]
+    assert store.stored["fusion_evidence"] == stored["fusion_evidence"]
+    assert len(store.updated_runs) == 1
 
 
 def test_rejected_retry_does_not_sanitize_unrelated_rows(monkeypatch, fresh_jobs):

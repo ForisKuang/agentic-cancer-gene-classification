@@ -2595,6 +2595,9 @@ async def _retry_preflight(
             subset, changed = await sanitize_annotation_result(subset)
         except Exception:
             logger.exception("Failed to check retry citations for run %s", run_id)
+            uncited_inputs = [item for item in inputs if not _names_a_cited_row(stored, [item])]
+            if uncited_inputs:
+                _validate_retry_inputs(stored, uncited_inputs, kind)
             raise HTTPException(
                 status_code=503, detail="PubMed retraction check unavailable; please retry later."
             ) from None
