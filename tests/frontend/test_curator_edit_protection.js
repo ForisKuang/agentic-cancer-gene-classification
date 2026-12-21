@@ -509,4 +509,228 @@ test("retry_targets_written_leaves_out_every_row_the_server_reports", () => {
   assert.deepStrictEqual([...targets], ["BRAF"]);
 });
 
+// ---------------------------------------------------------------------------
+// Interleavings: 300 seeded sequences of local saves and reverts (with fresh,
+// delayed and failed refreshes), remote saves (some releasing sections), remote
+// reverts, enrichment and job-poll answers delivered in any order, refreshes and
+// conflict reloads, on an ordinary gene and on a reused OncoTagger verdict.
+// After every step:
+// (1) the curator version on screen never goes down, except to the pipeline
+//     version after the server really reverted a version at least as new;
+// (2) every curator-ownable field on screen equals the server's record for the
+//     version on screen (the pipeline record when none);
+// (3) a conflict reload moves the draft's expected version only to the version
+//     on screen.
+// ---------------------------------------------------------------------------
+
+function seeded(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const OWNABLE = [
+  "cancer_associated", "cancer_association_rationale", "citations", "insufficient_evidence",
+  "curated", "curation_version", "curated_by", "curated_fields",
+];
+
+function ownable(record) {
+  return {
+    cancer_associated: record.cancer_associated,
+    cancer_association_rationale: record.cancer_association_rationale,
+    citations: [...(record.citations || [])],
+    insufficient_evidence: Boolean(record.insufficient_evidence),
+    curated: record.curated === true,
+    curation_version: record.curated === true ? record.curation_version || 0 : 0,
+    curated_by: record.curated === true ? record.curated_by : null,
+    curated_fields: record.curated === true ? [...(record.curated_fields || [])].sort() : [],
+  };
+}
+
+// The server's record for override `ov` (null: the pipeline record), overlaid
+// as the server does it.
+function serverRecord(pipeline, ov) {
+  if (!ov) return { ...pipeline };
+  const record = { ...pipeline };
+  const payload = ov.payload;
+  if (payload.cancer_association_rationale !== undefined) record.cancer_association_rationale = payload.cancer_association_rationale;
+  if (payload.citations) {
+    record.citations = payload.citations;
+    record.insufficient_evidence = !payload.citations.length;
+  }
+  if (typeof payload.cancer_associated === "boolean") {
+    record.cancer_associated = payload.cancer_associated;
+    record.insufficient_evidence = false;
+  }
+  return {
+    ...record, curated: true, curated_by: ov.by, curated_at: ov.at, curation_version: ov.version,
+    curated_fields: Object.keys(payload), recheck_allowed: false,
+  };
+}
+
+function randomPayload(rand, version) {
+  const payload = {};
+  if (rand() < 0.5) payload.cancer_associated = rand() < 0.5;
+  if (rand() < 0.6) payload.cancer_association_rationale = `Rationale v${version}.`;
+  if (rand() < 0.6) payload.citations = rand() < 0.3 ? [] : [String(800000 + version)];
+  if (!Object.keys(payload).length) payload.cancer_association_rationale = `Rationale v${version}.`;
+  return payload;
+}
+
+async function runInterleaving(seed, pipeline, steps = 30) {
+  const rand = seeded(seed);
+  const pick = (list) => list[Math.floor(rand() * list.length)];
+  const server = { ov: null, maxVersion: 0, versions: new Map(), reverts: [] };
+  const current = () => serverRecord(pipeline, server.ov);
+  const runOf = (record) => ({
+    run_id: "run-1", annotation_tumor_types: { ALK: "LUAD" }, annotations: [record], fusion_evidence: [],
+  });
+  let runAnswer = null;
+  const app = loadCurationApp({
+    routes: async (method, url) => {
+      if (method === "GET" && url.startsWith("/v1/curation/gene/ALK")) {
+        return [200, server.ov
+          ? { version: server.ov.version, override: { curator_email: server.ov.by, updated_at: server.ov.at, payload: server.ov.payload } }
+          : { version: 0, override: null }];
+      }
+      if (method === "GET" && url === "/v1/annotate/run-1") return runAnswer ? runAnswer() : [500, { detail: "down" }];
+      return undefined;
+    },
+  });
+  show(app, [{ ...pipeline }]);
+  const subject = subjectOf(app, "ALK");
+  const shown = () => app.state.currentResult.annotations[0];
+  const shownVersion = () => (shown().curated === true ? shown().curation_version || 0 : 0);
+  // A refresh's answer. The server computes it after the request arrives (so
+  // after the page noted the version on screen), but other things happen while
+  // it is in flight: remote saves and reverts, enrichment answers landing. It
+  // then answers with the state as it was on arrival (a delayed answer), the
+  // state now, or a failure.
+  const someRunAnswer = () => async () => {
+    const arrival = current();
+    const meanwhile = Math.floor(rand() * 4);
+    for (let i = 0; i < meanwhile; i += 1) {
+      const name = pick(["remoteSave", "remoteRevert", "deliver", "requestEnrichment", "remoteSaveSeenByEnrichment"]);
+      log.push(`    meanwhile: ${name}`);
+      await ops[name]();
+      // What reached the screen while the request was in flight counts too.
+      peak = Math.max(peak, shownVersion());
+      log.push(`      (shown v${shownVersion()})`);
+    }
+    const r = rand();
+    if (r < 0.4) return [200, runOf(current())];
+    if (r < 0.8) return [200, runOf(arrival)];
+    return [500, { detail: "down" }];
+  };
+  const pending = [];
+  const log = [];
+  let session = null;
+  const serverSave = (by) => {
+    const version = ++server.maxVersion;
+    server.ov = { version, by, at: `2026-12-${String((version % 28) + 1).padStart(2, "0")}T00:00:00Z`, payload: randomPayload(rand, version) };
+    server.versions.set(version, current());
+    return server.ov;
+  };
+  const ops = {
+    async remoteSave() { serverSave("b@x"); },
+    async remoteRevert() {
+      if (!server.ov) return;
+      server.reverts.push(server.ov.version);
+      server.ov = null;
+    },
+    async localSave() {
+      if (shownVersion() !== (server.ov?.version || 0)) return; // the PUT's expected_version
+      const ov = serverSave("a@x");
+      runAnswer = someRunAnswer();
+      await app.showSavedCuration(subject, {
+        version: ov.version, override: { curator_email: ov.by, updated_at: ov.at, payload: ov.payload },
+      });
+    },
+    async localRevert() {
+      if (!server.ov || shownVersion() !== server.ov.version) return;
+      server.reverts.push(server.ov.version);
+      const version = server.ov.version;
+      server.ov = null;
+      runAnswer = someRunAnswer();
+      await app.showRevertedCuration(subject, version);
+    },
+    async requestEnrichment() {
+      pending.push({ kind: "enrich", record: current(), polled: app.shownCuratedVersion(subject, shown()) });
+    },
+    async requestJobPoll() { pending.push({ kind: "poll", record: current() }); },
+    // Another browser saves, and an enrichment answer shows that version here.
+    async remoteSaveSeenByEnrichment() {
+      serverSave("b@x");
+      const result = app.state.currentResult;
+      const polled = app.shownCuratedVersion(subject, shown());
+      app.state.currentResult = { ...result, annotations: app.mergeAnnotations(result.annotations, [current()], polled) };
+    },
+    async deliver() {
+      if (!pending.length) return;
+      const [answer] = pending.splice(Math.floor(rand() * pending.length), 1);
+      log.push(`  (delivers ${answer.kind} v${answer.record.curated ? answer.record.curation_version : 0})`);
+      const result = app.state.currentResult;
+      app.state.currentResult = answer.kind === "enrich"
+        ? { ...result, annotations: app.mergeAnnotations(result.annotations, [answer.record], answer.polled) }
+        : app.reconcileAnnotationResult(result, runOf(answer.record));
+    },
+    async refresh() {
+      runAnswer = someRunAnswer();
+      await app.retryCurationRefresh(subject, { disabled: false });
+    },
+    async conflictReload() {
+      if (!session) {
+        app.openCurationDialog(subject);
+        session = app.curationState.sessions.get(app.curationSubjectId(subject));
+        if (!session) return;
+      }
+      runAnswer = someRunAnswer();
+      const before = session.baseVersion;
+      await app.reloadAfterCurationConflict(session);
+      if (session.baseVersion !== before) {
+        assert.strictEqual(session.baseVersion, shownVersion(),
+          `(3) the expected version moved to v${session.baseVersion}, but v${shownVersion()} is on screen`);
+      }
+    },
+  };
+  const names = Object.keys(ops);
+  // The highest curator version on screen at any point since the last check:
+  // after the previous step and after every event inside this one.
+  let peak = 0;
+  for (let step = 0; step < steps; step += 1) {
+    const name = pick(names);
+    log.push(`${step}: ${name} (server v${server.ov?.version || 0}, shown v${shownVersion()})`);
+    try {
+      await ops[name]();
+      const now = shownVersion();
+      if (now < peak) {
+        assert.ok(shown().curated !== true && server.reverts.some((from) => from >= peak),
+          `(1) the version on screen went down from v${peak} to v${now} without a revert of it`);
+      }
+      const expected = now ? server.versions.get(now) : pipeline;
+      assert.deepStrictEqual(ownable(shown()), ownable(expected), `(2) what is on screen isn't the server's v${now}`);
+    } catch (error) {
+      throw new Error(
+        `seed ${seed}, ${pipeline.external_assessment ? "reused verdict" : "ordinary gene"}:\n${log.join("\n")}\n${error.message}`,
+      );
+    }
+    peak = shownVersion();
+  }
+}
+
+const PIPELINE_GENE = geneAnnotation({ cancer_association_rationale: "Pipeline.", citations: ["111"] });
+
+test("interleavings_keep_the_three_invariants_for_an_ordinary_gene", async () => {
+  for (let seed = 1; seed <= 150; seed += 1) await runInterleaving(seed, PIPELINE_GENE);
+});
+
+test("interleavings_keep_the_three_invariants_for_a_reused_verdict", async () => {
+  for (let seed = 1001; seed <= 1150; seed += 1) await runInterleaving(seed, { ...PIPELINE_GENE, ...REUSED });
+});
+
 runTests("curator edit protection", tests);
