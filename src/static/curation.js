@@ -2334,7 +2334,8 @@ function renderCurationStatus(session, node) {
       className: "curation-error",
       dataset: { curation: "retracted-in-draft" },
       text: `PMID${several ? "s" : ""} ${retracted.join(", ")} ${several ? "have" : "has"} been confirmed as retracted ` +
-        `and ${several ? "are" : "is"} still in this draft. Remove ${several ? "them" : "it"} before saving.`,
+        `and ${several ? "are" : "is"} still in this draft. Remove ${several ? "them" : "it"} from any section you add or change; ` +
+        `a section you leave unchanged keeps ${several ? "them" : "it"} stored but hidden, and can still be saved.`,
     }));
   }
   const job = session.job;

@@ -948,13 +948,21 @@ async function test_an_open_editor_names_a_retracted_pmid_still_in_its_draft() {
   assert.strictEqual(input.selectionEnd, 5);
   const notice = () => byData(app.root("curation-status"), "curation", "retracted-in-draft")[0]?.textContent || "";
   await waitFor(() => notice(), "notice");
-  assert.match(notice(), /PMID 111 has been confirmed as retracted and is still in this draft/);
+  // The server's rule: only a section the save adds or changes must drop the paper.
+  assert.strictEqual(notice(), "PMID 111 has been confirmed as retracted and is still in this draft. " +
+    "Remove it from any section you add or change; a section you leave unchanged keeps it stored but hidden, and can still be saved.");
   assert.deepStrictEqual([...session.lists.evidence], ["111", "222"], "the draft is not changed");
 
   app.closeCurationDialog();
   app.openCurationDialog(geneSubject(app), { focus: "evidence" });
   assert.strictEqual(app.curationState.sessions.get("gene|ALK|luad"), session, "the same session");
   assert.match(notice(), /PMID 111/, "still named when reopened");
+
+  app.rememberRetractions("run-1", { ALK: ["222"] });
+  app.showLearnedRetractions();
+  assert.strictEqual(notice(), "PMIDs 111, 222 have been confirmed as retracted and are still in this draft. " +
+    "Remove them from any section you add or change; a section you leave unchanged keeps them stored but hidden, and can still be saved.");
+  assert.deepStrictEqual([...session.lists.evidence], ["111", "222"], "the draft is still not changed");
 }
 
 // Browser A shows ALK v3 (citations 333); browser B reverts it to the pipeline
