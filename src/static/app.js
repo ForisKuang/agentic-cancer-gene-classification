@@ -1911,10 +1911,18 @@ function mergeAnnotations(existing, enriched, polled = null) {
     if (!previous) return;
     const subject = geneCurationSubject(annotation);
     if (previous.external_assessment) {
-      // A reused OncoTagger verdict only gains its missing lazy fields.
-      byGene.set(annotation.gene, automatedUpdateKind(subject, previous, annotation, polled) === "revert"
-        ? restoredPipelineRecord(subject, previous, annotation)
-        : fillReusedVerdict(previous, annotation));
+      // A reused OncoTagger verdict keeps its external_assessment (label, papers
+      // block) and gains only its missing lazy fields, under the same rule as any
+      // other gene: a strictly newer curator's version adopts that version's
+      // curator-owned fields, and a confirmed revert restores the server's record.
+      const kind = automatedUpdateKind(subject, previous, annotation, polled);
+      const filled = fillReusedVerdict(previous, annotation);
+      let merged = filled;
+      if (kind === "revert") merged = { ...previous, ...annotation };
+      else if (kind === "current" && curationMark(annotation) === true) {
+        merged = withCuratorOwnedFields(subject, annotation, filled);
+      }
+      byGene.set(annotation.gene, reconcileAutomatedUpdate(subject, previous, annotation, merged, polled));
       return;
     }
     const merged = keepExternalEvidence(previous, { ...previous, ...annotation }, annotation);

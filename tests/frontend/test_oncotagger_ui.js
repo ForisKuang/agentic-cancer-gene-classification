@@ -806,6 +806,76 @@ async function test_a_newer_curator_version_adding_a_paper_adds_it() {
   assert.ok(csv.includes("90000071") && csv.includes("90000072"), "the CSV export");
 }
 
+// The same with a genuine reused OncoTagger verdict (curatedVersion: an
+// external_assessment under the curator's version). A strictly newer curator's
+// version wins: its curator-owned fields are adopted, while the verdict keeps its
+// external_assessment (label, papers block); the same or an older version changes
+// nothing the curator owns.
+async function reusedEdit(before, after) {
+  const { app, shown } = await enrichWhile(before, after);
+  const card = app.root("results-window").querySelectorAll(".annotation-card")
+    .find((node) => node.allText.includes("SYNCUR"));
+  const text = `${card.allText} ${card.querySelectorAll("a").map((a) => a.href || "").join(" ")}`;
+  const linked = new Set([...text.matchAll(/pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)/g)].map((m) => m[1]));
+  return { linked, csv: app.annotationResultToCsv(app.shownResult()), shown };
+}
+
+function assertKeepsTheVerdict(shown) {
+  assert.deepStrictEqual(plain(shown.external_assessment), plain(ORIGINAL.external_assessment), "the reused verdict");
+}
+
+async function test_a_newer_curator_version_of_a_reused_verdict_replaces_its_paper() {
+  const { linked, csv, shown } = await reusedEdit(
+    curatedVersion(1, { citations: ["90000077"] }), curatedVersion(2, { citations: ["90000078"] }),
+  );
+  assert.deepStrictEqual(plain(shown.citations), ["90000078"]);
+  assert.strictEqual(shown.curation_version, 2);
+  assert.strictEqual(shown.cancer_association_rationale, "Curator's v2.");
+  assert.ok(linked.has("90000078") && !linked.has("90000077"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000078") && !csv.includes("90000077"), "the CSV export");
+  assertKeepsTheVerdict(shown);
+}
+
+async function test_a_newer_curator_version_of_a_reused_verdict_adds_a_paper() {
+  const { linked, csv, shown } = await reusedEdit(
+    curatedVersion(1, { citations: ["90000077"] }), curatedVersion(2, { citations: ["90000077", "90000079"] }),
+  );
+  assert.ok(linked.has("90000077") && linked.has("90000079"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000077") && csv.includes("90000079"), "the CSV export");
+  assertKeepsTheVerdict(shown);
+}
+
+async function test_a_newer_curator_version_of_a_reused_verdict_removes_a_paper() {
+  const { linked, csv, shown } = await reusedEdit(
+    curatedVersion(1, { citations: ["90000077", "90000079"] }), curatedVersion(2, { citations: ["90000077"] }),
+  );
+  assert.ok(linked.has("90000077") && !linked.has("90000079"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000077") && !csv.includes("90000079"), "the CSV export");
+  assertKeepsTheVerdict(shown);
+}
+
+async function test_the_same_curator_version_of_a_reused_verdict_changes_nothing_it_owns() {
+  const { linked, csv, shown } = await reusedEdit(
+    curatedVersion(1, { citations: ["90000077"] }), curatedVersion(1, { citations: ["90000078"] }),
+  );
+  assert.deepStrictEqual(plain(shown.citations), ["90000077"]);
+  assert.ok(linked.has("90000077") && !linked.has("90000078"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000077") && !csv.includes("90000078"), "the CSV export");
+  assertKeepsTheVerdict(shown);
+}
+
+async function test_an_older_curator_version_of_a_reused_verdict_changes_nothing_it_owns() {
+  const { linked, csv, shown } = await reusedEdit(
+    curatedVersion(2, { citations: ["90000077"] }), curatedVersion(1, { citations: ["90000078"] }),
+  );
+  assert.deepStrictEqual(plain(shown.citations), ["90000077"]);
+  assert.strictEqual(shown.curation_version, 2);
+  assert.strictEqual(shown.cancer_association_rationale, "Curator's v2.");
+  assert.ok(linked.has("90000077") && !linked.has("90000078"), `the card links ${[...linked]}`);
+  assert.ok(!csv.includes("90000078"), "the CSV export");
+  assertKeepsTheVerdict(shown);
+}
+
 // Reported retracted: left out on this run's card, but kept in the stored edit
 // (see test_a_newer_edit_carried_into_another_run_keeps_the_papers_only_its_own_run_lost).
 async function test_a_paper_reported_retracted_leaves_the_card_but_not_the_stored_edit() {
@@ -1104,6 +1174,11 @@ runTests("OncoTagger UI", [
   test_a_same_version_answer_listing_another_paper_does_not_add_it,
   test_a_newer_curator_version_removing_a_paper_removes_it,
   test_a_newer_curator_version_adding_a_paper_adds_it,
+  test_a_newer_curator_version_of_a_reused_verdict_replaces_its_paper,
+  test_a_newer_curator_version_of_a_reused_verdict_adds_a_paper,
+  test_a_newer_curator_version_of_a_reused_verdict_removes_a_paper,
+  test_the_same_curator_version_of_a_reused_verdict_changes_nothing_it_owns,
+  test_an_older_curator_version_of_a_reused_verdict_changes_nothing_it_owns,
   test_a_paper_reported_retracted_leaves_the_card_but_not_the_stored_edit,
   test_a_confirmed_revert_shows_the_saved_original,
   test_a_confirmed_revert_of_an_edit_saved_here,

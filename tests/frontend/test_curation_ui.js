@@ -957,6 +957,77 @@ async function test_an_open_editor_names_a_retracted_pmid_still_in_its_draft() {
   assert.match(notice(), /PMID 111/, "still named when reopened");
 }
 
+// Browser A shows ALK v3 (citations 333); browser B reverts it to the pipeline
+// version (111). A's save conflicts and A reloads the latest version in the page.
+// `run` is the saved run as the server then serves it.
+async function revertedElsewhereThenReloaded(run) {
+  const puts = [];
+  const V3 = {
+    version: 3,
+    override: { curator_email: "b@x", updated_at: "2026-10-10T00:00:00Z", payload: { citations: ["333"] } },
+  };
+  let current = V3;
+  const app = loadCurationApp({
+    routes: jobRoutes({
+      current: () => current,
+      extra: async (method, url, reqBody) => {
+        if (method === "PUT") {
+          puts.push(reqBody);
+          return [409, { detail: { current_version: 0 } }];
+        }
+        if (method === "GET" && url === "/v1/annotate/run-1") return run;
+        return undefined;
+      },
+    }),
+  });
+  render(app, geneResult({
+    citations: ["333"], curated: true, curated_by: "b@x", curated_at: "2026-10-10T00:00:00Z",
+    curation_version: 3, curated_fields: ["citations"],
+  }));
+  await toDraft(app);
+  const session = app.curationState.sessions.get("gene|ALK|luad");
+  assert.strictEqual(session.baseVersion, 3);
+  current = { version: 0, override: null }; // B reverted
+  footerButton(app, "save").click();
+  await waitFor(() => byData(app.root("curation-status"), "curation", "reload-conflict").length, "conflict");
+  oneByData(app.root("curation-status"), "curation", "reload-conflict").click();
+  await waitFor(() => !app.curationState.busy && /Loaded|couldn't/.test(
+    byData(app.root("curation-status"), "curation", "message")[0]?.textContent || ""), "reloaded");
+  return {
+    app, session, puts,
+    shown: app.state.currentResult.annotations[0],
+    message: oneByData(app.root("curation-status"), "curation", "message").textContent,
+  };
+}
+
+async function test_reload_after_a_revert_in_another_browser_shows_the_pipeline_version() {
+  const { session, shown, message } = await revertedElsewhereThenReloaded([200, geneResult({ citations: ["111"] })]);
+  assert.strictEqual(shown.curated, false);
+  assert.deepStrictEqual([...shown.citations], ["111"], "the reverted (pipeline) content is on screen");
+  assert.strictEqual(session.baseVersion, 0, "the save now targets the revert");
+  assert.match(message, /reverted to pipeline output.*The results now show it/);
+}
+
+// The run can't confirm the revert: the server couldn't look overrides up
+// (curation_unavailable), or still serves v3. Nothing stale is reported as
+// current, and the save keeps targeting v3.
+async function test_reload_that_cannot_show_the_revert_keeps_the_expected_version() {
+  const unavailable = geneResult({
+    citations: ["111"],
+    quality_flags: [{ code: "curation_unavailable", label: "Curator edits unavailable", severity: "critical" }],
+  });
+  const stillV3 = geneResult({
+    citations: ["333"], curated: true, curated_by: "b@x", curation_version: 3, curated_fields: ["citations"],
+  });
+  for (const [label, run] of [["unavailable", [200, unavailable]], ["still v3", [200, stillV3]], ["down", [500, { detail: "x" }]]]) {
+    const { session, shown, message } = await revertedElsewhereThenReloaded(run);
+    assert.strictEqual(session.baseVersion, 3, `${label}: not advanced`);
+    assert.match(message, /couldn't be refreshed.*still targets v3/, `${label}: ${message}`);
+    assert.ok(!/The results now show it/.test(message), label);
+    assert.deepStrictEqual([...shown.citations], ["333"], `${label}: what is shown is unchanged`);
+  }
+}
+
 async function test_conflict_reload_with_failed_run_refresh_requires_reviewing_preview() {
   const puts = [];
   let current = { version: 0, override: null };
@@ -1646,6 +1717,8 @@ runTests("curation UI", [
   test_failed_conflict_reload_keeps_expected_version,
   test_focus_trap_and_inert_background,
   test_revert_with_failed_reload_shows_pending_refresh,
+  test_reload_after_a_revert_in_another_browser_shows_the_pipeline_version,
+  test_reload_that_cannot_show_the_revert_keeps_the_expected_version,
   test_conflict_reload_with_failed_run_refresh_requires_reviewing_preview,
   test_conflict_with_revert_and_failed_refresh_keeps_version,
   test_a_conflict_preview_leaves_out_papers_retracted_for_the_run,

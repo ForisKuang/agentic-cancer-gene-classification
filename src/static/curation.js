@@ -1368,14 +1368,33 @@ async function reloadCurationSubject(subject) {
   if (subject.type === "fusion_partner") return reloadPartnerCurationViews(subject);
   const runId = state.currentResult?.run_id;
   if (!runId || !findCurationRecord(subject)) return null;
+  // The version on screen as the request goes out: the server looks overrides up
+  // when it answers, so an uncurated answer to it proves a revert since, made
+  // here or in another browser (curationRevertConfirmed).
+  const polled = shownCuratedVersion(subject, findCurationRecord(subject));
   const response = await fetch(`/v1/annotate/${encodeURIComponent(runId)}`);
   if (!response.ok) return null;
   const result = await response.json();
   const found = findCurationRecord(subject, result);
   if (!found || state.currentResult?.run_id !== runId) return null;
+  const shown = findCurationRecord(subject);
+  const kind = automatedUpdateKind(subject, shown, found, polled);
   // Asked for after this save or revert: an answer behind it keeps what is shown.
-  const fresh = reconcileCuratedRecord(subject, findCurationRecord(subject), found);
-  return replaceCurationRecord(subject, fresh) ? fresh : null;
+  const fresh = reconcileCuratedRecord(subject, shown, found, polled);
+  if (!replaceCurationRecord(subject, fresh)) return null;
+  // Refreshed only when the server's version is what is now shown; an answer the
+  // rule kept off the screen (behind what is shown) is not a refresh.
+  return kind === "behind" ? null : fresh;
+}
+
+// Whether the record on screen for `subject` is the version `current` (the
+// curation GET's answer): curated at that version, or uncurated when there is no
+// override.
+function curationShowsVersion(subject, current) {
+  const record = findCurationRecord(subject);
+  if (!record) return false;
+  if (!current?.override) return curationMark(record) === false;
+  return record.curated === true && (record.curation_version || 0) === current.version;
 }
 
 // Re-renders what shows `subject`: its registered partner-precedent lookups,
@@ -1681,8 +1700,9 @@ async function reloadAfterCurationConflict(session) {
     const changes = override
       ? `v${current.version} by ${override.curator_email} on ${formatCurationDate(override.updated_at)}`
       : `v${current.version} (the curated version was reverted to pipeline output)`;
-    if (refreshed) {
-      // The latest content is on screen, so saving over it is an informed choice.
+    if (refreshed && curationShowsVersion(session.subject, current)) {
+      // The latest content is on screen, so saving over it is an informed choice;
+      // only now does the save target it.
       refreshCurationView(session.subject);
       session.baseVersion = current.version;
       session.message = {
