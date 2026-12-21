@@ -637,7 +637,15 @@ function seeded(seed) {
 // curation.py: apply_override, apply_fusion_override).
 // test_the_model_covers_every_curator_ownable_section checks these sections
 // are exactly the page's (CURATED_SECTION_FIELDS).
-const card = (pmid, version) => ({ pmid, evidence_type: "functional", selected_reason: `Card v${version}.`, quote: null });
+// Evidence types and how the preview must name them, written out here rather than
+// taken from the page. A version's papers have different types.
+const EVIDENCE_TYPE_NAMES = {
+  clinical: "clinical", preclinical: "preclinical", case_report: "case report", review: "review", other: "other",
+};
+const typeOf = (n) => Object.keys(EVIDENCE_TYPE_NAMES)[n % 5];
+const card = (pmid, version, nth = 0) => ({
+  pmid, evidence_type: typeOf(version + nth), selected_reason: `Card v${version}.`, quote: null,
+});
 const MODEL_SECTIONS = {
   gene: {
     cancer_association_rationale: {
@@ -649,7 +657,7 @@ const MODEL_SECTIONS = {
       overlay: (rec, value) => { rec.citations = value; rec.insufficient_evidence = !value.length; },
     },
     evidence_cards: {
-      sample: (rand, v) => (rand() < 0.3 ? [] : [card(String(810000 + v), v)]),
+      sample: (rand, v) => (rand() < 0.3 ? [] : [card(String(810000 + v), v), card(String(815000 + v), v, 1)]),
       overlay: (rec, value) => { rec.evidence_cards = value; },
     },
     supporting_quotes: {
@@ -659,11 +667,12 @@ const MODEL_SECTIONS = {
     therapeutic_precedent: {
       sample: (rand, v) => ({
         summary: `Precedent v${v}.`,
-        precedents: rand() < 0.3 ? [] : [{ pmid: String(830000 + v), quote: null, therapies: ["alectinib"], evidence_type: "clinical" }],
+        precedents: rand() < 0.3 ? [] : [830000 + v, 835000 + v].map((pmid, nth) => (
+          { pmid: String(pmid), quote: null, therapies: ["alectinib"], evidence_type: typeOf(v + nth) })),
       }),
       overlay: (rec, value, ov) => {
         rec.clinical_actionability = value.precedents.length
-          ? { summary: value.summary, pmids: value.precedents.map((item) => item.pmid), curated: true, curated_by: ov.by }
+          ? { summary: value.summary, pmids: value.precedents.map((item) => item.pmid), evidence: value.precedents, curated: true, curated_by: ov.by }
           : null;
       },
     },
@@ -686,7 +695,7 @@ const MODEL_SECTIONS = {
       overlay: (rec, value) => { rec.pmids = value; rec.retrieved_count = value.length; },
     },
     evidence_cards: {
-      sample: (rand, v) => (rand() < 0.3 ? [] : [card(String(850000 + v), v)]),
+      sample: (rand, v) => (rand() < 0.3 ? [] : [card(String(850000 + v), v), card(String(855000 + v), v, 1)]),
       overlay: (rec, value) => { rec.evidence_cards = value.map((item) => ({ ...item, fusion: rec.fusion })); },
     },
   },
@@ -695,9 +704,14 @@ const MODEL_SECTIONS = {
 // How a field is compared: what matters of it on screen.
 const PROJECTIONS = {
   clinical_actionability: (value) => (value
-    ? { summary: value.summary, pmids: [...(value.pmids || [])], curated: value.curated === true, curated_by: value.curated_by || null }
+    ? {
+      summary: value.summary, pmids: [...(value.pmids || [])], curated: value.curated === true, curated_by: value.curated_by || null,
+      evidence: (value.evidence || []).map((item) => ({ pmid: item.pmid, evidence_type: item.evidence_type })),
+    }
     : null),
-  evidence_cards: (value) => (value || []).map((item) => ({ pmid: item.pmid, selected_reason: item.selected_reason || null })),
+  evidence_cards: (value) => (value || []).map((item) => ({
+    pmid: item.pmid, evidence_type: item.evidence_type, selected_reason: item.selected_reason || null,
+  })),
   supporting_quotes: (value) => (value || []).map((item) => ({ pmid: item.pmid, quote: item.quote })),
   insufficient_evidence: (value) => Boolean(value),
 };
@@ -744,7 +758,14 @@ function randomPayload(type, rand, version) {
   return payload;
 }
 
-// Every string a preview must show for a section set to `value`.
+// The papers a section's value lists with an evidence type.
+const classifiedPapers = (value) => (Array.isArray(value) ? value : value?.precedents || []).filter((item) => item?.evidence_type);
+
+// The evidence types named in a preview entry ("preclinical" doesn't name "clinical").
+const typesNamed = (text) => Object.values(EVIDENCE_TYPE_NAMES).filter((name) => new RegExp(`\\b${name}\\b`).test(text));
+
+// Every string a preview must show for a section set to `value`; evidence types
+// are checked in their own paper's entry (classifiedPapers).
 function previewStrings(value) {
   if (typeof value === "string") return [value];
   if (Array.isArray(value)) return value.flatMap(previewStrings);
@@ -1031,6 +1052,13 @@ async function runInterleaving(seed, domain, counts, steps = 30) {
           previewStrings(value).forEach((item) => {
             assert.ok(text.includes(item), `(3) the preview of v${version} leaves out ${section}'s "${item}"`);
           });
+          classifiedPapers(value).forEach(({ pmid, evidence_type: type }) => {
+            const own = entries.filter(([name, line]) => name === section && line.includes(`PMID ${pmid}`)).map(([, line]) => line);
+            assert.strictEqual(own.length, 1, `(3) the preview of v${version} has one ${section} entry for PMID ${pmid}`);
+            assert.deepStrictEqual(typesNamed(own[0]), [EVIDENCE_TYPE_NAMES[type]],
+              `(3) the preview of v${version} shows PMID ${pmid}, classified ${type}, as: ${own[0]}`);
+            counts.classified += 1;
+          });
         }
       });
       const accept = byData(app.root("curation-status"), "curation", "accept-conflict")[0];
@@ -1090,10 +1118,10 @@ test("the_model_covers_every_curator_ownable_section", () => {
 });
 
 async function interleavings(domain, first, last) {
-  const counts = { transitions: 0, reloads: 0, previews: 0, callConflicts: 0 };
+  const counts = { transitions: 0, reloads: 0, previews: 0, callConflicts: 0, classified: 0 };
   for (let seed = first; seed <= last; seed += 1) await runInterleaving(seed, domain, counts);
   // Every writer and transition the model claims to cover happened.
-  assert.ok(counts.transitions && counts.reloads && counts.previews, JSON.stringify(counts));
+  assert.ok(counts.transitions && counts.reloads && counts.previews && counts.classified, JSON.stringify(counts));
   if (domain.type === "gene") assert.ok(counts.callConflicts, JSON.stringify(counts));
   return counts;
 }

@@ -1192,6 +1192,49 @@ async function test_every_curator_ownable_section_has_preview_coverage() {
   written.forEach((section) => assert.ok(section in tables.fields.gene, `a draft writes ${section}`));
 }
 
+async function test_a_conflict_preview_tells_precedents_apart_by_evidence_type() {
+  const precedent = { pmid: "789", therapies: ["alectinib"], quote: "Q." };
+  const { app } = await conflictWithOppositeCall({
+    therapeutic_precedent: {
+      summary: "S.", precedents: [{ ...precedent, evidence_type: "clinical" }, { ...precedent, evidence_type: "case_report" }],
+    },
+  });
+  assert.deepStrictEqual(previewEntries(app).filter(([term]) => term === "Precedent").map(([, text]) => text), [
+    "PMID 789 — clinical — alectinib — “Q.”",
+    "PMID 789 — case report — alectinib — “Q.”",
+  ]);
+}
+
+// Every value an editor draft writes, at any depth, for every subject type:
+// changing just that value changes what the preview shows.
+async function test_a_conflict_preview_shows_every_value_a_draft_writes() {
+  const app = loadCurationApp();
+  const card = { pmid: "11", evidence_type: "clinical", selected_reason: "Reason.", quote: "Card quote." };
+  const written = (type) => JSON.parse(JSON.stringify(app.curationEditedSections({
+    subject: { type },
+    submitted: { include: { evidence: true, precedent: true }, lists: { evidence: ["11", "12"] } },
+    draft: {
+      rationale: "Rationale.", rationaleShown: "", rationaleStored: "", wellSupported: true, cards: [card],
+      quotes: [{ pmid: "11", quote: "Supporting quote." }],
+      precedent: { summary: "Summary.", items: [{ pmid: "13", quote: "Q.", therapies: "a, b", evidence_type: "review" }] },
+    },
+  })));
+  const leaves = (value, path = []) => (value && typeof value === "object"
+    ? Object.entries(value).flatMap(([key, item]) => leaves(item, [...path, key])) : [path]);
+  const preview = (type, payload) => JSON.stringify(app.curationPreviewSections({ type }, payload, geneAnnotation()));
+  for (const type of Object.keys(app.curationSectionTables().fields)) {
+    const payload = type === "gene" ? { ...written(type), cancer_associated: true } : written(type);
+    const missing = leaves(payload).filter((path) => {
+      const changed = JSON.parse(JSON.stringify(payload));
+      const parent = path.slice(0, -1).reduce((node, key) => node[key], changed);
+      const key = path[path.length - 1];
+      parent[key] = typeof parent[key] === "boolean" ? !parent[key] : key === "evidence_type" ? "preclinical" : `${parent[key]}9`;
+      return preview(type, changed) === preview(type, payload);
+    });
+    assert.deepStrictEqual(missing.map((path) => path.join(".")), [], `${type}: values the preview leaves out`);
+  }
+}
+
 async function test_conflict_reload_with_failed_run_refresh_requires_reviewing_preview() {
   const puts = [];
   let current = { version: 0, override: null };
@@ -1889,6 +1932,8 @@ runTests("curation UI", [
   test_a_conflict_preview_says_when_the_other_version_sets_no_call,
   test_a_conflict_preview_missing_a_section_cannot_be_confirmed,
   test_every_curator_ownable_section_has_preview_coverage,
+  test_a_conflict_preview_tells_precedents_apart_by_evidence_type,
+  test_a_conflict_preview_shows_every_value_a_draft_writes,
   test_conflict_reload_with_failed_run_refresh_requires_reviewing_preview,
   test_conflict_with_revert_and_failed_refresh_keeps_version,
   test_a_conflict_preview_leaves_out_papers_retracted_for_the_run,

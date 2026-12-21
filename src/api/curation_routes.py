@@ -41,6 +41,7 @@ from src.pipeline.curation import (
     parse_payload,
     payload_fields,
     payload_pmids,
+    unchanged_sections,
 )
 from src.pipeline.curation_store import (
     CurationReplaceRejected,
@@ -171,12 +172,17 @@ async def _fetch_pubmed(pmids: List[str]) -> Dict[str, LiteratureRecord]:
     return {record.pmid: record for record in records}
 
 
-def _invalid_pmids(pmids: List[str], records: Dict[str, LiteratureRecord]) -> List[Dict[str, str]]:
+def _invalid_pmids(
+    pmids: List[str], records: Dict[str, LiteratureRecord], changed_pmids: List[str]
+) -> List[Dict[str, str]]:
+    """The PMIDs a save can't use. A retracted one counts only when a section the
+    save adds or changes lists it (`changed_pmids`)."""
     invalid = []
     for pmid in pmids:
         record = records.get(pmid)
         if record is not None and literature._is_retracted_publication(record):
-            invalid.append({"pmid": pmid, "reason": "retracted"})
+            if pmid in changed_pmids:
+                invalid.append({"pmid": pmid, "reason": "retracted"})
         elif record is None or not record.abstract.strip():
             # efetch drops records without an abstract, so the two look alike.
             invalid.append({"pmid": pmid, "reason": "not_found_or_no_abstract"})
@@ -301,7 +307,10 @@ async def save_curation(
     current_user: AuthenticatedUser = Depends(require_curator),
 ) -> CurationResponse:
     """Save a curator override. PMIDs must exist in PubMed with an abstract and
-    not be retracted (422 lists offenders); 409 when expected_version is stale."""
+    not be retracted (422 lists offenders); 409 when expected_version is stale.
+
+    Sections identical to the stored override's are kept exactly as stored, and
+    a paper retracted since doesn't block the save when only they list it."""
     key, tt = _subject(subject_type, subject_key, tumor_type)
     store = _store(http_request)
     try:
@@ -318,22 +327,32 @@ async def save_curation(
 
     pmids = payload_pmids(payload)
     records = await _fetch_pubmed(pmids) if pmids else {}
-    invalid = _invalid_pmids(pmids, records)
+    stored = await _store_call(store.get_curated_override(subject_type, key, tt))
+    unchanged = unchanged_sections(subject_type, payload, stored.payload if stored else None)
+    changed_pmids = payload_pmids(payload.model_copy(update=dict.fromkeys(unchanged)))
+    invalid = _invalid_pmids(pmids, records, changed_pmids)
     if invalid:
         raise HTTPException(
             status_code=422,
             detail={"message": "Some PMIDs cannot be used as curated evidence.", "invalid_pmids": invalid},
         )
     _fill_from_pubmed(payload, records, key)
+    values = payload.model_dump(mode="json", exclude_none=True)
+    values.update({name: stored.payload[name] for name in unchanged})
 
     snapshot = await _pipeline_pmids_snapshot(store, subject_type, key, tt)
     try:
+        # Sections are kept only from the version being replaced. Versions are never
+        # reused, so when this passes, the store's own check of expected_version, in
+        # the save transaction, guarantees that `stored` is the row it replaces.
+        if unchanged and stored.version != request.expected_version:
+            raise CurationVersionConflict(stored.version)
         override = await _store_call(
             store.save_curated_override(
                 subject_type=subject_type,
                 subject_key=key,
                 tumor_type=tt,
-                payload=payload.model_dump(mode="json", exclude_none=True),
+                payload=values,
                 curator_email=current_user.email,
                 expected_version=request.expected_version,
                 pipeline_pmids_snapshot=snapshot,

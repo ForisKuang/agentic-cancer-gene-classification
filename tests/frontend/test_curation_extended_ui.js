@@ -323,6 +323,32 @@ async function test_a_failed_call_save_refresh_never_falls_back_over_a_newer_ver
   await callSavedHereWhileANewerVersionArrives(() => [500, { detail: "down" }]);
 }
 
+// The server left retracted 666 out of the precedent on screen; the stored section
+// still lists it, and a call save keeps that section. The refresh then fails.
+async function test_a_failed_call_save_refresh_never_shows_a_left_out_retracted_paper() {
+  const precedents = ["666", "789"].map((pmid) => ({ pmid, therapies: [], evidence_type: "clinical", title: `Paper ${pmid}` }));
+  const current = {
+    version: 4, override: { ...OVERRIDE_META, payload: { therapeutic_precedent: { summary: "S.", precedents } } },
+  };
+  const app = loadCurationApp({ routes: callRoutes({ current: () => current, onWrite: () => undefined }) });
+  render(app, {
+    curated: true, curation_version: 4, curated_fields: ["therapeutic_precedent"],
+    clinical_actionability: { summary: "S.", confidence_score: 1, pmids: ["789"], evidence: [precedents[1]], score_components: [], curated: true },
+    quality_flags: [{ code: "curated_retracted_pmids_removed", label: "Retracted PMIDs removed", severity: "critical",
+      detail: "Removed retracted PMID(s) from the curator's version: 666." }],
+  });
+  oneByData(app.root("results-window"), "curation", "edit-call").click();
+  const select = oneByData(app.root("curation-aux-body"), "curation", "cancer-associated");
+  select.value = "false";
+  select.fire("change");
+  oneByData(app.root("curation-aux-footer"), "curation", "save-call").click();
+  await waitFor(() => app.root("curation-aux-modal").classList.contains("hidden"), "call saved");
+  const shown = app.state.currentResult.annotations[0];
+  assert.deepStrictEqual([...shown.clinical_actionability.pmids], ["789"], "666 stays hidden");
+  assert.ok(shown.quality_flags.some((flag) => flag.code === "curated_retracted_pmids_removed"), "and explained");
+  assert.match(oneByData(app.root("results-window"), "flag", "pending_refresh").allText, /Saved — refresh pending/);
+}
+
 async function test_call_only_conflict_and_no_op() {
   const writes = [];
   let current = { version: 3, override: { ...OVERRIDE_META, payload: { citations: ["111"], cancer_associated: true } } };
@@ -973,6 +999,7 @@ runTests("curation extended UI", [
   test_call_only_conflict_and_no_op,
   test_a_delayed_call_save_refresh_never_puts_an_older_version_back,
   test_a_failed_call_save_refresh_never_falls_back_over_a_newer_version,
+  test_a_failed_call_save_refresh_never_shows_a_left_out_retracted_paper,
   test_sole_call_removal_delete_race_retry_keeps_new_section,
   test_call_control_on_no_result_cards_and_hidden_from_viewers,
   test_call_removal_with_failed_reload_shows_pending_not_pipeline,

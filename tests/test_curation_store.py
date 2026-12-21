@@ -9,9 +9,13 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 
+import httpx
 import pymysql
 import pytest
 
+from src import main
+from src.api import curation_routes
+from src.models.schema import LiteratureRecord
 from src.pipeline import curation_store
 from src.pipeline.curation_store import CurationStorageContention, CurationVersionConflict
 from src.pipeline.run_store import RunStore
@@ -198,6 +202,35 @@ async def test_save_get_conflict_revert_history_roundtrip(mysql_store):
     assert [(e.version, e.action) for e in history] == [(4, "save"), (3, "revert"), (2, "save"), (1, "save")]
     assert history[1].payload is None and history[1].note == "undo"
     assert history[3].payload == {"citations": ["111"]} and history[3].note == "first"
+
+
+async def test_api_save_keeps_a_stored_section_whose_paper_was_since_retracted(mysql_store, monkeypatch):
+    async def efetch(pmids, _client, **_kwargs):
+        return [
+            LiteratureRecord(
+                pmid=pmid, title="Title now", abstract="Abstract now.", journal="J",
+                publication_types=["Retracted Publication" if pmid == "666" else "Journal Article"],
+            )
+            for pmid in pmids
+        ]
+
+    monkeypatch.setattr(curation_routes.literature, "_efetch", efetch)
+    monkeypatch.setattr(main.app.state, "run_store", mysql_store, raising=False)
+    precedent = {"summary": "S.", "precedents": [
+        {"pmid": "666", "therapies": ["crizotinib"], "evidence_type": "clinical", "title": "Title when saved"}]}
+    await _save(mysql_store, 0, {"citations": ["222"], "therapeutic_precedent": precedent})
+    url = "/v1/curation/gene/CURTEST1?tumor_type=luad"
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+        loaded = (await api.get(url)).json()["override"]["payload"]
+        kept = {"expected_version": 1, "payload": {**loaded, "citations": ["111"]}}
+        saved = await api.put(url, json=kept)
+        assert saved.status_code == 200, saved.text
+        assert (await api.put(url, json=kept)).status_code == 409
+        edited = {"expected_version": 2, "payload": {**loaded, "therapeutic_precedent": {**precedent, "summary": "E."}}}
+        assert (await api.put(url, json=edited)).status_code == 422
+    current = await mysql_store.get_curated_override("gene", "CURTEST1", "luad")
+    assert current.version == 2 and current.payload == {"citations": ["111"], "therapeutic_precedent": precedent}
 
 
 async def test_concurrent_first_saves_yield_one_winner_and_conflicts(mysql_store):
