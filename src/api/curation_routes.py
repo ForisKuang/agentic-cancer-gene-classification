@@ -107,6 +107,15 @@ class CurationResponse(BaseModel):
     override: Optional[CuratedOverride] = None
 
 
+class CurationSaveResponse(CurationResponse):
+    kept_retracted_pmids: List[str] = Field(
+        description=(
+            "PMIDs now retracted that the saved override still lists, in sections this save left as stored. "
+            "Served results leave them out, so `override` must not be shown as is when there are any."
+        ),
+    )
+
+
 class CurationHistoryResponse(BaseModel):
     subject_type: SubjectTypeParam
     subject_key: str
@@ -297,7 +306,7 @@ def _removal_guard(removed_pmids: List[str], pmids: List[str]) -> ReplaceCheck:
     return check
 
 
-@router.put("/{subject_type}/{subject_key}", response_model=CurationResponse)
+@router.put("/{subject_type}/{subject_key}", response_model=CurationSaveResponse)
 async def save_curation(
     request: CurationSaveRequest,
     http_request: Request,
@@ -305,12 +314,13 @@ async def save_curation(
     subject_key: str = Path(...),
     tumor_type: Optional[str] = Query(default=None),
     current_user: AuthenticatedUser = Depends(require_curator),
-) -> CurationResponse:
+) -> CurationSaveResponse:
     """Save a curator override. PMIDs must exist in PubMed with an abstract and
     not be retracted (422 lists offenders); 409 when expected_version is stale.
 
     Sections identical to the stored override's are kept exactly as stored, and
-    a paper retracted since doesn't block the save when only they list it."""
+    a paper retracted since doesn't block the save when only they list it; the
+    response names such papers in `kept_retracted_pmids`."""
     key, tt = _subject(subject_type, subject_key, tumor_type)
     store = _store(http_request)
     try:
@@ -383,8 +393,13 @@ async def save_curation(
             "pmids_count": len(pmids),
         },
     )
-    return CurationResponse(
-        subject_type=subject_type, subject_key=key, tumor_type=tt, version=override.version, override=override
+    return CurationSaveResponse(
+        subject_type=subject_type,
+        subject_key=key,
+        tumor_type=tt,
+        version=override.version,
+        override=override,
+        kept_retracted_pmids=[pmid for pmid in pmids if literature._is_retracted_publication(records[pmid])],
     )
 
 

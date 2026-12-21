@@ -522,6 +522,19 @@ def test_save_keeps_an_unchanged_section_that_lists_a_since_retracted_paper(
         assert saved.payload[section] != stored.get(section)
 
 
+def test_a_save_answer_names_only_the_retracted_papers_it_kept(client, store):
+    first = client.put(_ALK, json={"payload": {"citations": ["222"]}})
+    assert first.json()["kept_retracted_pmids"] == []
+
+    _store_override(store, STORED_GENE)
+    kept = client.put(_ALK, json={"expected_version": 1, "payload": {**STORED_GENE, "cancer_associated": False}})
+    assert kept.status_code == 200 and kept.json()["kept_retracted_pmids"] == ["666"]  # not 222 or 333
+
+    without = {"citations": ["222"], "therapeutic_precedent": {"summary": "S.", "precedents": [{"pmid": "333"}]}}
+    removed = client.put(_ALK, json={"expected_version": 2, "payload": without})
+    assert removed.status_code == 200 and removed.json()["kept_retracted_pmids"] == []
+
+
 async def test_a_kept_retracted_paper_stays_hidden_where_the_gene_is_served(client, store, monkeypatch):
     _store_override(store, STORED_GENE)
     resp = client.put(_ALK, json={"expected_version": 1, "payload": {**STORED_GENE, "cancer_associated": False}})

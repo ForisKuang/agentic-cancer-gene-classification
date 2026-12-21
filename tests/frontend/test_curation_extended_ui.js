@@ -349,6 +349,97 @@ async function test_a_failed_call_save_refresh_never_shows_a_left_out_retracted_
   assert.match(oneByData(app.root("results-window"), "flag", "pending_refresh").allText, /Saved — refresh pending/);
 }
 
+// The page shows v3 (precedent 789, no retraction flag). v4, saved elsewhere, also
+// lists 666, retracted since. The call save is confirmed over v4 and keeps its
+// precedent; only the server's answer to the save says that 666 is retracted.
+async function test_a_call_save_over_an_unseen_version_never_shows_its_retracted_paper() {
+  const precedents = ["666", "789"].map((pmid) => ({ pmid, therapies: [], evidence_type: "clinical", title: `Paper ${pmid}` }));
+  const current = {
+    version: 4, override: { ...OVERRIDE_META, payload: { therapeutic_precedent: { summary: "S.", precedents } } },
+  };
+  const puts = [];
+  const app = loadCurationApp({
+    routes: callRoutes({
+      current: () => current,
+      onWrite: (method, url, reqBody) => {
+        puts.push(reqBody);
+        return [200, {
+          version: 5, override: { ...OVERRIDE_META, payload: reqBody.payload }, kept_retracted_pmids: ["666"],
+        }];
+      },
+    }),
+  });
+  render(app, {
+    curated: true, curation_version: 3, curated_fields: ["therapeutic_precedent"],
+    clinical_actionability: { summary: "S.", confidence_score: 1, pmids: ["789"], evidence: [precedents[1]], score_components: [], curated: true },
+  });
+  oneByData(app.root("results-window"), "curation", "edit-call").click();
+  const select = oneByData(app.root("curation-aux-body"), "curation", "cancer-associated");
+  select.value = "false";
+  select.fire("change");
+  const save = oneByData(app.root("curation-aux-footer"), "curation", "save-call");
+  save.click();
+  await waitFor(() => /now v4/.test(oneByData(app.root("curation-aux-body"), "curation", "call-error").textContent), "v4 found");
+  await waitFor(() => !app.curationState.busy, "idle");
+  assert.strictEqual(puts.length, 0);
+  save.click();
+  await waitFor(() => app.root("curation-aux-modal").classList.contains("hidden"), "call saved");
+  assert.strictEqual(puts[0].expected_version, 4);
+  assert.deepStrictEqual(puts[0].payload.therapeutic_precedent.precedents.map((item) => item.pmid), ["666", "789"], "kept as stored");
+  const shown = app.state.currentResult.annotations[0];
+  assert.deepStrictEqual([...shown.clinical_actionability.pmids], ["789"], "666 is never shown");
+  assert.match(oneByData(app.root("results-window"), "flag", "pending_refresh").allText, /Saved — refresh pending/);
+}
+
+// The fallback every save path shares, per subject type, when the refresh fails:
+// a save whose answer reports a kept retracted paper waits for the server; any
+// other save, or an older server's answer without the field, is shown as saved.
+async function test_the_save_fallback_waits_only_when_the_server_reports_a_retracted_paper() {
+  const cards = ["666", "789"].map((pmid) => ({ pmid, title: `Paper ${pmid}`, selected_reason: "r", evidence_type: "clinical" }));
+  const lists = { evidence_cards: [cards[1]], quality_flags: [], curated: false };
+  const cases = {
+    gene: {
+      show: (app) => render(app, { ...lists, citations: ["789"] }),
+      subject: (app) => app.geneCurationSubject(app.state.currentResult.annotations[0]),
+      field: "citations",
+    },
+    fusion: {
+      show: (app) => {
+        app.state.currentResult = {
+          run_id: "run-1", genes_annotated: 0, fusions_processed: 1, annotation_tumor_types: {}, annotations: [],
+          fusion_evidence: [{ ...lists, fusion: "EML4::ALK", tumor_type: "LUAD", interpretation: "Old.", pmids: ["789"], retrieved_count: 1 }],
+        };
+      },
+      subject: (app) => app.fusionCurationSubject(app.state.currentResult.fusion_evidence[0]),
+      field: "pmids",
+    },
+    fusion_partner: {
+      show: (app) => renderPartner(app, { ...PARTNER, ...lists, pmids: ["789"] }, { tumorType: "NSCLC", agnostic: false }),
+      subject: (app) => app.partnerCurationSubject(PARTNER),
+      field: "pmids",
+    },
+  };
+  for (const [type, { show, subject: subjectOf, field }] of Object.entries(cases)) {
+    for (const [label, extra, pending] of [
+      ["reported", { kept_retracted_pmids: ["666"] }, true],
+      ["none reported", { kept_retracted_pmids: [] }, false],
+      ["older server", {}, false],
+    ]) {
+      const app = loadCurationApp();
+      show(app);
+      const subject = subjectOf(app);
+      const saved = { version: 1, override: { ...OVERRIDE_META, payload: { [field]: ["666", "789"], evidence_cards: cards } }, ...extra };
+      const refreshed = await app.showSavedCuration(subject, saved);
+      assert.strictEqual(refreshed.status, "failed", `${type}: the refresh fails`);
+      const record = app.findCurationRecord(subject);
+      const expected = pending ? ["789"] : ["666", "789"];
+      assert.deepStrictEqual([...record[field]], expected, `${type}, ${label}`);
+      assert.deepStrictEqual(record.evidence_cards.map((item) => item.pmid), expected, `${type}, ${label}: cards`);
+      assert.strictEqual(app.curationState.pendingRefresh.has(app.curationSubjectId(subject)), pending, `${type}, ${label}: pending`);
+    }
+  }
+}
+
 async function test_call_only_conflict_and_no_op() {
   const writes = [];
   let current = { version: 3, override: { ...OVERRIDE_META, payload: { citations: ["111"], cancer_associated: true } } };
@@ -1000,6 +1091,8 @@ runTests("curation extended UI", [
   test_a_delayed_call_save_refresh_never_puts_an_older_version_back,
   test_a_failed_call_save_refresh_never_falls_back_over_a_newer_version,
   test_a_failed_call_save_refresh_never_shows_a_left_out_retracted_paper,
+  test_a_call_save_over_an_unseen_version_never_shows_its_retracted_paper,
+  test_the_save_fallback_waits_only_when_the_server_reports_a_retracted_paper,
   test_sole_call_removal_delete_race_retry_keeps_new_section,
   test_call_control_on_no_result_cards_and_hidden_from_viewers,
   test_call_removal_with_failed_reload_shows_pending_not_pipeline,

@@ -1276,12 +1276,17 @@ function applySavedCurationFallback(subject, saved) {
   const candidate = curatedRecordFromOverride(subject, record, saved);
   const shown = showCurationRecord(subject, record, candidate, { source: "save_fallback" });
   if (shown.outcome !== "shown") return;
-  // Nor when it lists a paper the server left out of the record on screen as
-  // retracted (a section the save didn't change keeps it): it would show again.
-  const leftOut = new Set((record.quality_flags || [])
-    .filter((flag) => flag.code === "curated_retracted_pmids_removed").flatMap(curationNewerPmids));
+  // Nor when it lists a retracted paper (a section the save didn't change keeps it),
+  // which only the server's version leaves out. The save's answer names them; an
+  // older server sends no list, but rejects such saves. The record on screen can
+  // name one too: the save's PubMed data may be cached from before the retraction.
+  const retracted = new Set([
+    ...(saved.kept_retracted_pmids || []),
+    ...(record.quality_flags || [])
+      .filter((flag) => flag.code === "curated_retracted_pmids_removed").flatMap(curationNewerPmids),
+  ]);
   if (curationRemovedSections(record, saved.override?.payload).length ||
-      curationPayloadWithout(saved.override?.payload || {}, leftOut).removed.length) {
+      curationPayloadWithout(saved.override?.payload || {}, retracted).removed.length) {
     curationState.pendingRefresh.add(id);
     curationState.pendingRefreshKind.set(id, "save");
     return;

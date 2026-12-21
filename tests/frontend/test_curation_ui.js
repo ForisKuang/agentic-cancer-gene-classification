@@ -1093,7 +1093,7 @@ async function test_a_failed_post_save_refresh_never_falls_back_over_a_newer_ver
 // A changes the call to No; B saves v4 with the call Yes; A's save conflicts and
 // the results can't be refreshed. The preview must show v4's call before A can
 // confirm it, and only the confirmed PUT targets v4.
-async function conflictWithOppositeCall(v4Payload) {
+async function conflictWithOppositeCall(v4Payload, answer = {}) {
   const puts = [];
   let current = { version: 0, override: null };
   const app = loadCurationApp({
@@ -1102,7 +1102,7 @@ async function conflictWithOppositeCall(v4Payload) {
       extra: async (method, url, reqBody) => {
         if (method === "PUT") {
           puts.push(reqBody);
-          return [200, { version: 5, override: { curator_email: "a@x", updated_at: "2026-10-12T00:00:00Z", payload: reqBody.payload } }];
+          return [200, { version: 5, override: { curator_email: "a@x", updated_at: "2026-10-12T00:00:00Z", payload: reqBody.payload }, ...answer }];
         }
         if (method === "GET" && url === "/v1/annotate/run-1") return [500, { detail: "run store down" }];
         return undefined;
@@ -1145,6 +1145,21 @@ async function test_a_conflict_preview_shows_the_other_curators_call_before_it_c
   await waitFor(() => puts.length, "PUT");
   assert.strictEqual(puts[0].expected_version, 4);
   assert.strictEqual(puts[0].payload.cancer_associated, false, "A's call, saved knowingly over v4's Yes");
+}
+
+// The evidence edit keeps v4's precedent, which lists 666, retracted since: only
+// the server's answer to the save says so, and the refresh after it fails.
+async function test_an_editor_save_over_a_previewed_version_never_shows_its_retracted_paper() {
+  const { app, puts } = await conflictWithOppositeCall(
+    { therapeutic_precedent: { summary: "S.", precedents: [{ pmid: "666", therapies: ["x"] }, { pmid: "789", therapies: ["y"] }] } },
+    { kept_retracted_pmids: ["666"] },
+  );
+  oneByData(app.root("curation-status"), "curation", "accept-conflict").click();
+  footerButton(app, "save").click();
+  await waitFor(() => puts.length && app.root("curation-modal").classList.contains("hidden"), "saved");
+  assert.deepStrictEqual(puts[0].payload.therapeutic_precedent.precedents.map((item) => item.pmid), ["666", "789"], "kept as stored");
+  assert.ok(!JSON.stringify(app.state.currentResult).includes('"666"'), "666 is never put on screen");
+  assert.match(oneByData(app.root("results-window"), "flag", "pending_refresh").allText, /Saved — refresh pending/);
 }
 
 // Every section of the list is shown, set or not: a v4 that sets no call says so.
@@ -1937,6 +1952,7 @@ runTests("curation UI", [
   test_a_delayed_post_save_refresh_never_puts_an_older_version_back,
   test_a_failed_post_save_refresh_never_falls_back_over_a_newer_version,
   test_a_conflict_preview_shows_the_other_curators_call_before_it_can_be_confirmed,
+  test_an_editor_save_over_a_previewed_version_never_shows_its_retracted_paper,
   test_a_conflict_preview_says_when_the_other_version_sets_no_call,
   test_a_conflict_preview_missing_a_section_cannot_be_confirmed,
   test_every_curator_ownable_section_has_preview_coverage,
