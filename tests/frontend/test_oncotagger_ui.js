@@ -208,10 +208,11 @@ function test_enrichment_merge_keeps_a_reused_verdict() {
   const app = loadCurationApp({ auth: { can_curate: false } });
   const curated = { ...STATES.reuse, curated: true, curation_version: 3,
     curated_fields: ["citations"], citations: ["90000001"] };
+  // The same curator version again: an automatic answer never replaces what the
+  // curator set (reconcileAutomatedUpdate), whatever it lists. A paper it reports
+  // retracted is left out of what is shown (shownResult), not of the stored edit.
   const incoming = { ...curated, citations: ["90000002"] };
-  assert.deepStrictEqual([...app.mergeAnnotations([curated], [incoming])[0].citations], ["90000002"]);
-  assert.deepStrictEqual([...app.mergeAnnotations([curated], [incoming], null,
-    { [curated.gene]: ["90000001"] })[0].citations], ["90000001", "90000002"]);
+  assert.deepStrictEqual([...app.mergeAnnotations([curated], [incoming])[0].citations], ["90000001"]);
   for (const record of [curated, (({ external_assessment, ...plain }) => plain)(curated)]) {
     for (const missing of [null, undefined]) {
       const partial = { ...record, citations: missing };
@@ -763,29 +764,30 @@ async function test_a_failed_submission_keeps_the_opened_run_rerunnable() {
 }
 
 // A curated ordinary gene (assessment mode off, no external record) coming back in
-// the same curator version: the card and the CSV export follow the server's lists.
+// the same curator version: the card and the CSV export keep the curator's lists as
+// they are on screen; only a newer version, a confirmed revert, or a retraction the
+// server reports changes them (reconcileAutomatedUpdate).
 async function curatedEdit(before, after, retracted_pmids) {
   const { app } = await enrichWhile(curatedPlain(1, before), curatedPlain(1, after), () => {}, retracted_pmids);
   const csv = app.annotationResultToCsv(app.shownResult());
   return { linked: linkedByCard(app).SYNPLAIN, csv };
 }
 
-// The server removed one of the curator's papers without reporting it retracted
-// (a gene without an external record, before the server reported those): it
-// stays removed, on the card and in the export.
-async function test_a_paper_the_server_removed_from_a_curated_edit_stays_removed() {
+// An answer for the same curator version that lacks one of the curator's papers,
+// without reporting it retracted (a partial answer): the paper stays, on the card
+// and in the export.
+async function test_a_same_version_answer_missing_a_curated_paper_keeps_it() {
   const { linked, csv } = await curatedEdit(["90000071", "90000072"], ["90000072"]);
-  assert.ok(!linked.has("90000071"), `the card links ${[...linked]}`);
-  assert.ok(linked.has("90000072"));
-  assert.ok(!csv.includes("90000071") && csv.includes("90000072"), "the CSV export");
+  assert.ok(linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000071") && csv.includes("90000072"), "the CSV export");
 }
 
-// The server now lists a paper the stored copy of the same curator version lacks,
-// and reports nothing as retracted: the paper is shown.
-async function test_a_paper_the_server_supplies_for_a_curated_edit_is_shown() {
+// An answer for the same curator version listing a paper the curator's version on
+// screen lacks: it is not added to the curator's list.
+async function test_a_same_version_answer_listing_another_paper_does_not_add_it() {
   const { linked, csv } = await curatedEdit(["90000072"], ["90000071", "90000072"]);
-  assert.ok(linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
-  assert.ok(csv.includes("90000071"), "the CSV export");
+  assert.ok(!linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
+  assert.ok(!csv.includes("90000071"), "the CSV export");
 }
 
 // Reported retracted: left out on this run's card, but kept in the stored edit
@@ -1082,8 +1084,8 @@ runTests("OncoTagger UI", [
   test_a_newer_edit_carried_into_another_run_keeps_the_papers_only_its_own_run_lost,
   test_a_retraction_read_after_leaving_and_reopening_its_run_still_reaches_its_card,
   test_a_failed_submission_keeps_the_opened_run_rerunnable,
-  test_a_paper_the_server_removed_from_a_curated_edit_stays_removed,
-  test_a_paper_the_server_supplies_for_a_curated_edit_is_shown,
+  test_a_same_version_answer_missing_a_curated_paper_keeps_it,
+  test_a_same_version_answer_listing_another_paper_does_not_add_it,
   test_a_paper_reported_retracted_leaves_the_card_but_not_the_stored_edit,
   test_a_confirmed_revert_shows_the_saved_original,
   test_a_confirmed_revert_of_an_edit_saved_here,

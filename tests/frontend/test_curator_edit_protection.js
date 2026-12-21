@@ -1,6 +1,10 @@
-// A curator's version of an ordinary (non-OncoTagger) gene is never replaced on
-// screen by an automated response that is behind it, and re-check is offered
-// only where the server allows it. Run via tests/test_frontend_curator_edit_protection.py.
+// A curator's version of a gene (ordinary or OncoTagger) is never replaced on
+// screen by an automatic answer that is behind it, whichever path brings it (an
+// enrichment response, a job or fusion-evidence poll, a refresh); retries are
+// offered only where the server allows them; and a curation outage reads as
+// "can't check right now", never as curated. Every case is its own test, so one
+// failure can't hide another; cases about the new recheck_allowed field are kept
+// apart from behaviour cases. Run via tests/test_frontend_curator_edit_protection.py.
 "use strict";
 
 const assert = require("assert");
@@ -23,18 +27,31 @@ function geneAnnotation(overrides = {}) {
   };
 }
 
+const PRECEDENT = {
+  confidence_score: 1, confidence_level: "high", summary: "Curator precedent.", confidence_explanation: "Curator.",
+  pmids: ["444"], score_components: [], evidence: [{ pmid: "444", title: "Precedent" }], curated: true,
+};
+
 // ALK as curated in another browser (v3): this page never saved it, it only
-// received it (a run reload or a newer poll), so it has no local version for it.
+// received it (a run reload or a newer answer), so it has no local version for it.
+// No recheck_allowed: behaviour cases don't depend on the new field.
 const CURATED_ELSEWHERE = geneAnnotation({
   cancer_association_rationale: "Curator v3.",
   citations: ["333"],
+  evidence_cards: [{ pmid: "333", title: "Curated card" }],
+  clinical_actionability: PRECEDENT,
   curated: true,
   curated_by: "other@mskcc.org",
   curated_at: "2026-12-01T00:00:00Z",
   curation_version: 3,
-  curated_fields: ["cancer_association_rationale", "citations"],
-  recheck_allowed: false,
+  curated_fields: ["cancer_association_rationale", "citations", "evidence_cards", "therapeutic_precedent"],
 });
+
+const REUSED = {
+  external_assessment: {
+    producer: "oncotagger", bucket: "I", assessment_id: "a1", rationale_status: "ok", papers: [], fetched_pmids: [],
+  },
+};
 
 function show(app, annotations, resultOverrides = {}) {
   app.state.currentResult = {
@@ -52,101 +69,203 @@ const subjectOf = (app, gene) => app.geneCurationSubject({ gene });
 const polledNow = (app, gene) =>
   app.shownCuratedVersion(subjectOf(app, gene), app.findCurationRecord(subjectOf(app, gene)));
 const alkIn = (annotations) => annotations.find((a) => a.gene === "ALK");
+const plain = (value) => JSON.parse(JSON.stringify(value));
 
-// Problem 1: a late response (section expansion) answered before another
-// browser's newer save must not replace that newer version.
-function test_late_older_curated_response_keeps_newer_version_saved_elsewhere() {
-  const app = loadCurationApp();
-  show(app, [CURATED_ELSEWHERE]);
-  assert.strictEqual(app.curationState.localVersions.size, 0, "saved in another browser");
-
-  const late = geneAnnotation({
-    cancer_association_rationale: "Curator v2.", citations: ["222"], curated: true,
-    curated_by: "cur@mskcc.org", curation_version: 2, curated_fields: ["cancer_association_rationale", "citations"],
-    gene_class: "Kinase",
-  });
-  const merged = alkIn(app.mergeAnnotations(app.state.currentResult.annotations, [late], polledNow(app, "ALK")));
-
-  assert.strictEqual(merged.curation_version, 3);
-  assert.strictEqual(merged.cancer_association_rationale, "Curator v3.");
-  assert.deepStrictEqual([...merged.citations], ["333"]);
-  assert.strictEqual(merged.curated_by, "other@mskcc.org");
-  assert.strictEqual(merged.gene_class, "Kinase", "what was asked for is still added");
-
-  // A newer version from the server still wins.
-  const newer = alkIn(app.mergeAnnotations([CURATED_ELSEWHERE], [{ ...late, curation_version: 4, cancer_association_rationale: "Curator v4." }]));
-  assert.strictEqual(newer.curation_version, 4);
-  assert.strictEqual(newer.cancer_association_rationale, "Curator v4.");
+function enrich(app, incoming, polled = polledNow(app, "ALK")) {
+  return alkIn(app.mergeAnnotations(app.state.currentResult.annotations, [incoming], polled));
 }
 
-// Problem 1, uncurated form: a response computed before the gene was curated
-// at all, asked for while the page showed no curator's version.
-function test_late_pipeline_response_does_not_replace_a_curators_version() {
-  const app = loadCurationApp();
-  show(app, [CURATED_ELSEWHERE]);
-  const before = geneAnnotation({ gene_summary: "Generated summary.", cancer_association_rationale: "Generated rationale." });
-
-  const merged = alkIn(app.mergeAnnotations(app.state.currentResult.annotations, [before], null));
-
+function assertCuratorsV3(merged) {
   assert.strictEqual(merged.curated, true);
   assert.strictEqual(merged.curation_version, 3);
-  assert.strictEqual(merged.cancer_association_rationale, "Curator v3.", "generated text is not shown as the curator's");
-  assert.deepStrictEqual([...merged.citations], ["333"]);
-  assert.strictEqual(merged.gene_summary, "Generated summary.", "a field the curator doesn't own is added");
+  assert.strictEqual(merged.curated_by, "other@mskcc.org");
+  assert.strictEqual(merged.cancer_association_rationale, "Curator v3.");
+  assert.deepStrictEqual(plain(merged.citations), ["333"]);
+  assert.deepStrictEqual(plain(merged.evidence_cards), [{ pmid: "333", title: "Curated card" }]);
+  assert.deepStrictEqual(plain(merged.clinical_actionability), PRECEDENT);
+  assert.strictEqual(merged.insufficient_evidence, false);
 }
 
-// An older curator's version in a job poll (reconcileAnnotationResult) is kept out too.
-function test_job_poll_with_older_curated_version_keeps_the_newer_one() {
+const tests = [];
+const test = (name, fn) => {
+  Object.defineProperty(fn, "name", { value: name });
+  tests.push(fn);
+};
+
+// ---------------------------------------------------------------------------
+// Late answers: an older or unversioned answer never displaces a newer version
+// ---------------------------------------------------------------------------
+
+test("enrichment_older_curated_version_keeps_newer_saved_elsewhere", () => {
+  const app = loadCurationApp();
+  show(app, [CURATED_ELSEWHERE]);
+  const merged = enrich(app, geneAnnotation({
+    cancer_association_rationale: "Curator v2.", citations: ["222"], curated: true, curated_by: "cur@mskcc.org",
+    curation_version: 2, curated_fields: ["cancer_association_rationale", "citations"], gene_class: "Kinase",
+  }));
+  assertCuratorsV3(merged);
+  assert.strictEqual(merged.gene_class, "Kinase", "what was asked for is still added");
+});
+
+test("enrichment_uncurated_answer_from_before_the_save_keeps_the_curators_version", () => {
+  const app = loadCurationApp();
+  show(app, [CURATED_ELSEWHERE]);
+  // Asked for while the page showed no curator's version (polled null).
+  const merged = enrich(app, geneAnnotation({ gene_summary: "Generated summary." }), null);
+  assertCuratorsV3(merged);
+  assert.strictEqual(merged.gene_summary, "Generated summary.", "a field the curator doesn't own is added");
+});
+
+test("job_poll_uncurated_late_answer_keeps_a_version_saved_elsewhere", () => {
+  const app = loadCurationApp();
+  show(app, [CURATED_ELSEWHERE]);
+  const previous = app.state.currentResult;
+  const poll = { ...previous, annotations: [geneAnnotation({ citations: [], insufficient_evidence: true })] };
+  assertCuratorsV3(alkIn(app.reconcileAnnotationResult(previous, poll).annotations));
+});
+
+test("job_poll_older_curated_version_keeps_the_newer_one", () => {
   const app = loadCurationApp();
   show(app, [CURATED_ELSEWHERE]);
   const previous = app.state.currentResult;
   const poll = { ...previous, annotations: [geneAnnotation({ curated: true, curation_version: 2, cancer_association_rationale: "Curator v2." })] };
+  assertCuratorsV3(alkIn(app.reconcileAnnotationResult(previous, poll).annotations));
+});
 
-  const reconciled = alkIn(app.reconcileAnnotationResult(previous, poll).annotations);
-
-  assert.strictEqual(reconciled.curation_version, 3);
-  assert.strictEqual(reconciled.cancer_association_rationale, "Curator v3.");
-}
-
-// Explicit actions still work: a revert the server confirms (the same version was
-// on screen when the poll was sent) shows the pipeline version.
-function test_confirmed_revert_still_shows_the_pipeline_version() {
+test("fusion_evidence_poll_uncurated_answer_keeps_a_curated_fusion", () => {
   const app = loadCurationApp();
-  show(app, [CURATED_ELSEWHERE]);
-  const reverted = geneAnnotation({ cancer_association_rationale: "Pipeline rationale.", curated: false, curation_version: null });
+  const curated = {
+    fusion: "EML4::ALK", tumor_type: "LUAD", interpretation: "Curator's.", pmids: ["555"], retrieved_count: 1,
+    evidence_cards: [], quality_flags: [], curated: true, curation_version: 2, curated_fields: ["interpretation", "pmids"],
+  };
+  const poll = { ...curated, interpretation: "Generated.", pmids: [], retrieved_count: 0, curated: false, curation_version: null, curated_fields: [] };
+  const [kept] = app.reconcileFusionEvidence([curated], [poll]);
+  assert.strictEqual(kept.interpretation, "Curator's.");
+  assert.deepStrictEqual(plain(kept.pmids), ["555"]);
+  assert.strictEqual(kept.curated, true);
+});
 
-  const merged = alkIn(app.mergeAnnotations(app.state.currentResult.annotations, [reverted], polledNow(app, "ALK")));
+test("refresh_after_a_save_here_keeps_it_over_an_older_answer", async () => {
+  const older = geneAnnotation({ curated: true, curation_version: 3, cancer_association_rationale: "Curator v3." });
+  const app = loadCurationApp({
+    routes: async (method, url) => (method === "GET" && url === "/v1/annotate/run-1"
+      ? [200, { run_id: "run-1", annotation_tumor_types: { ALK: "LUAD" }, annotations: [older], fusion_evidence: [] }]
+      : undefined),
+  });
+  const saved = geneAnnotation({ curated: true, curation_version: 4, cancer_association_rationale: "Saved here v4." });
+  show(app, [saved]);
+  const subject = app.geneCurationSubject(saved);
+  app.curationState.localVersions.set(app.curationSubjectId(subject), { version: 4, revertedFrom: 0 });
+  await app.reloadCurationSubject(subject);
+  const shown = app.state.currentResult.annotations[0];
+  assert.strictEqual(shown.curation_version, 4);
+  assert.strictEqual(shown.cancer_association_rationale, "Saved here v4.");
+});
 
-  assert.strictEqual(merged.curated, false);
-  assert.strictEqual(merged.cancer_association_rationale, "Pipeline rationale.");
-  assert.deepStrictEqual([...merged.citations], ["111"]);
-}
+// ---------------------------------------------------------------------------
+// The same curator version: a partial answer never clears what the curator set
+// ---------------------------------------------------------------------------
 
-// Problem 2: a partial response that isn't marked curated, with empty or no
-// citations, must not clear the curator's citations.
-function test_partial_uncurated_response_never_clears_curated_citations() {
-  const app = loadCurationApp();
-  for (const citations of [[], null, undefined]) {
+const SAME_VERSION_PARTIALS = {
+  "citations empty": { citations: [] },
+  "citations null": { citations: null },
+  "citations omitted": { citations: undefined },
+  "rationale empty string": { cancer_association_rationale: "" },
+  "rationale null": { cancer_association_rationale: null },
+  "rationale omitted": { cancer_association_rationale: undefined },
+  "evidence cards empty": { evidence_cards: [] },
+  "evidence cards omitted": { evidence_cards: undefined },
+  "precedent null": { clinical_actionability: null },
+  "insufficient evidence flipped": { insufficient_evidence: true },
+};
+
+Object.entries(SAME_VERSION_PARTIALS).forEach(([label, change]) => {
+  test(`same_version_answer_with_${label.replace(/ /g, "_")}_keeps_the_curators_field`, () => {
+    const app = loadCurationApp();
+    show(app, [CURATED_ELSEWHERE]);
+    const partial = { ...CURATED_ELSEWHERE, gene_class: "Kinase", ...change };
+    Object.keys(change).forEach((key) => { if (change[key] === undefined) delete partial[key]; });
+    const merged = enrich(app, partial);
+    assertCuratorsV3(merged);
+    assert.strictEqual(merged.gene_class, "Kinase");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Uncurated partial answers (e.g. while overrides couldn't be looked up)
+// ---------------------------------------------------------------------------
+
+[["empty", []], ["null", null], ["omitted", undefined]].forEach(([label, citations]) => {
+  test(`uncurated_partial_answer_with_citations_${label}_never_clears_them`, () => {
+    const app = loadCurationApp();
     show(app, [CURATED_ELSEWHERE]);
     const partial = geneAnnotation({
       citations, insufficient_evidence: true, gene_class: "Kinase",
       quality_flags: [{ code: "curation_unavailable", label: "Curator edits unavailable", severity: "critical" }],
     });
     if (citations === undefined) delete partial.citations;
-
-    const merged = alkIn(app.mergeAnnotations(app.state.currentResult.annotations, [partial], polledNow(app, "ALK")));
-
-    assert.deepStrictEqual([...merged.citations], ["333"], `citations ${JSON.stringify(citations)}`);
-    assert.strictEqual(merged.curated, true);
-    assert.strictEqual(merged.insufficient_evidence, false);
-    assert.strictEqual(merged.recheck_allowed, false);
+    const merged = enrich(app, partial);
+    assertCuratorsV3(merged);
     assert.strictEqual(merged.gene_class, "Kinase");
-  }
-}
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Explicit and newer: still applied
+// ---------------------------------------------------------------------------
+
+test("newer_curated_version_from_the_server_wins", () => {
+  const app = loadCurationApp();
+  show(app, [CURATED_ELSEWHERE]);
+  const merged = enrich(app, { ...CURATED_ELSEWHERE, curation_version: 4, cancer_association_rationale: "Curator v4.", citations: [] });
+  assert.strictEqual(merged.curation_version, 4);
+  assert.strictEqual(merged.cancer_association_rationale, "Curator v4.");
+  assert.deepStrictEqual(plain(merged.citations), []);
+});
+
+test("confirmed_revert_shows_the_pipeline_version", () => {
+  const app = loadCurationApp();
+  show(app, [CURATED_ELSEWHERE]);
+  const merged = enrich(app, geneAnnotation({ curated: false, curation_version: null }));
+  assert.strictEqual(merged.curated, false);
+  assert.strictEqual(merged.cancer_association_rationale, "Pipeline rationale.");
+  assert.deepStrictEqual(plain(merged.citations), ["111"]);
+});
+
+// ---------------------------------------------------------------------------
+// OncoTagger genes: the same ordering rule
+// ---------------------------------------------------------------------------
+
+const REUSED_CURATED = { ...CURATED_ELSEWHERE, ...REUSED };
+
+test("oncotagger_same_version_partial_answer_keeps_the_curators_citations", () => {
+  const app = loadCurationApp();
+  show(app, [REUSED_CURATED]);
+  assertCuratorsV3(enrich(app, { ...REUSED_CURATED, citations: [], insufficient_evidence: true }));
+});
+
+test("oncotagger_older_version_then_newer_saved_elsewhere_keeps_the_newer", () => {
+  const app = loadCurationApp();
+  show(app, [REUSED_CURATED]);
+  assertCuratorsV3(enrich(app, { ...REUSED_CURATED, curation_version: 2, cancer_association_rationale: "Curator v2.", citations: ["222"] }));
+});
+
+test("oncotagger_confirmed_revert_still_restores_the_verdict", () => {
+  const app = loadCurationApp();
+  show(app, [REUSED_CURATED]);
+  const original = geneAnnotation({ ...REUSED, curated: false, curation_version: null, curated_fields: [] });
+  const merged = enrich(app, original);
+  assert.strictEqual(merged.curated, false);
+  assert.strictEqual(merged.cancer_association_rationale, "Pipeline rationale.");
+});
+
+// ---------------------------------------------------------------------------
+// Retry offers (behaviour: records without the new field)
+// ---------------------------------------------------------------------------
 
 const walk = (root) => [root, ...root.children.flatMap(walk)];
-const recheckButton = (app) => walk(app.root("results-window"))
-  .find((node) => String(node.className || "").split(" ").includes("recheck-no-result-genes"));
+const byClass = (app, name) => walk(app.root("results-window"))
+  .find((node) => String(node.className || "").split(" ").includes(name));
 
 function renderNoResult(app, annotations) {
   show(app, annotations);
@@ -155,54 +274,87 @@ function renderNoResult(app, annotations) {
   app.renderAnnotationResult(app.state.currentResult);
 }
 
-// Problem 3: a curated gene whose curator cleared its citations is a no-result
-// as served, but the server says it is not re-checkable: no offer.
-function test_curated_gene_without_citations_is_not_offered_a_recheck() {
+const CLEARED = geneAnnotation({
+  citations: [], insufficient_evidence: true, curated: true, curated_by: "cur@mskcc.org",
+  curated_at: "2026-12-01T00:00:00Z", curation_version: 2, curated_fields: ["citations"],
+});
+const FAILED_CURATED = geneAnnotation({
+  error: "Synthesis error: timeout", insufficient_evidence: true, curated: true, curated_by: "cur@mskcc.org",
+  curated_at: "2026-12-01T00:00:00Z", curation_version: 2, curated_fields: ["cancer_associated"],
+});
+const PLAIN_NO_RESULT = geneAnnotation({ gene: "BRAF", citations: [], insufficient_evidence: true });
+const PLAIN_FAILED = geneAnnotation({ gene: "KRAS", error: "Synthesis error: timeout", insufficient_evidence: true });
+
+test("curated_gene_with_no_citations_is_not_offered_a_recheck", () => {
   const app = loadCurationApp();
-  const cleared = geneAnnotation({
-    citations: [], insufficient_evidence: true, curated: true, curated_by: "cur@mskcc.org",
-    curated_at: "2026-12-01T00:00:00Z", curation_version: 2, curated_fields: ["citations"], recheck_allowed: false,
-  });
-  renderNoResult(app, [cleared]);
+  renderNoResult(app, [CLEARED]);
   assert.strictEqual(app.state.resultsViewMode, "noresult");
-  assert.strictEqual(recheckButton(app), undefined);
-  assert.ok(app.root("results-window").allText.includes("Curated by cur@mskcc.org"), "shown as curated");
-  assert.deepStrictEqual(app.recheckNoResultAnnotations([cleared]), []);
+  assert.strictEqual(byClass(app, "recheck-no-result-genes"), undefined);
+});
 
-  // Same as saved here (the page's own copy of a save's result).
-  const { recheck_allowed: _omitted, ...legacy } = cleared;
-  assert.deepStrictEqual(app.recheckNoResultAnnotations([legacy]), [], "a curator's version, whoever sent it");
-
-  // The server's word decides, not the citations: a gene it can't vouch for isn't offered either.
-  const unknown = geneAnnotation({ citations: [], insufficient_evidence: true, recheck_allowed: false });
-  assert.deepStrictEqual(app.recheckNoResultAnnotations([unknown]), []);
-
-  // An uncurated no-result gene still is.
-  const plain = geneAnnotation({ gene: "BRAF", citations: [], insufficient_evidence: true });
-  renderNoResult(app, [cleared, plain]);
-  assert.ok(recheckButton(app), "offered for BRAF");
-  assert.deepStrictEqual(app.recheckNoResultAnnotations([cleared, plain]).map((a) => a.gene), ["BRAF"]);
-}
-
-// A save made here (its fallback record) is not re-checkable either.
-function test_saved_curated_record_is_not_recheckable() {
+test("curated_gene_with_no_citations_shows_as_curated", () => {
   const app = loadCurationApp();
-  const record = geneAnnotation({ citations: ["111"] });
+  renderNoResult(app, [CLEARED]);
+  assert.ok(app.root("results-window").allText.includes("Curated by cur@mskcc.org"));
+});
+
+test("curated_failed_gene_is_not_offered_a_failed_annotation_retry", () => {
+  const app = loadCurationApp();
+  renderNoResult(app, [FAILED_CURATED]);
+  assert.strictEqual(byClass(app, "retry-failed-annotations"), undefined);
+  assert.deepStrictEqual(app.retryableErrorAnnotations([FAILED_CURATED]), []);
+});
+
+test("uncurated_genes_are_still_offered_both_retries", () => {
+  const app = loadCurationApp();
+  renderNoResult(app, [CLEARED, FAILED_CURATED, PLAIN_NO_RESULT, PLAIN_FAILED]);
+  assert.ok(byClass(app, "recheck-no-result-genes"));
+  assert.ok(byClass(app, "retry-failed-annotations"));
+  assert.deepStrictEqual(app.recheckNoResultAnnotations([CLEARED, PLAIN_NO_RESULT]).map((a) => a.gene), ["BRAF"]);
+  assert.deepStrictEqual(app.retryableErrorAnnotations([FAILED_CURATED, PLAIN_FAILED]).map((a) => a.gene), ["KRAS"]);
+});
+
+test("a_save_made_here_is_not_offered_a_recheck", () => {
+  const app = loadCurationApp();
   const saved = app.curatedRecordFromOverride(
-    { type: "gene", key: "ALK", tumorType: "LUAD", label: "ALK" }, record,
+    { type: "gene", key: "ALK", tumorType: "LUAD", label: "ALK" }, geneAnnotation(),
     { version: 1, override: { curator_email: "cur@mskcc.org", updated_at: "2026-12-01T00:00:00Z", payload: { citations: [] } } },
   );
   assert.strictEqual(saved.insufficient_evidence, true);
-  assert.strictEqual(saved.recheck_allowed, false);
   assert.deepStrictEqual(app.recheckNoResultAnnotations([saved]), []);
-}
+});
 
-runTests("curator edit protection", [
-  test_late_older_curated_response_keeps_newer_version_saved_elsewhere,
-  test_late_pipeline_response_does_not_replace_a_curators_version,
-  test_job_poll_with_older_curated_version_keeps_the_newer_one,
-  test_confirmed_revert_still_shows_the_pipeline_version,
-  test_partial_uncurated_response_never_clears_curated_citations,
-  test_curated_gene_without_citations_is_not_offered_a_recheck,
-  test_saved_curated_record_is_not_recheckable,
-]);
+// ---------------------------------------------------------------------------
+// The server's recheck_allowed field
+// ---------------------------------------------------------------------------
+
+const OUTAGE = [{ code: "curation_unavailable", label: "Curator edits unavailable", severity: "critical" }];
+
+test("field_recheck_allowed_false_is_never_offered_either_retry", () => {
+  const app = loadCurationApp();
+  const noResult = { ...PLAIN_NO_RESULT, recheck_allowed: false };
+  const failed = { ...PLAIN_FAILED, recheck_allowed: false };
+  renderNoResult(app, [noResult, failed]);
+  assert.strictEqual(byClass(app, "recheck-no-result-genes"), undefined);
+  assert.strictEqual(byClass(app, "retry-failed-annotations"), undefined);
+});
+
+test("field_curation_outage_reads_as_try_again_not_as_curated", () => {
+  const app = loadCurationApp();
+  renderNoResult(app, [{ ...PLAIN_NO_RESULT, recheck_allowed: false, quality_flags: OUTAGE }]);
+  const text = app.root("results-window").allText;
+  const note = byClass(app, "annotation-retry-unavailable");
+  assert.ok(note, "a note says why it can't be re-checked");
+  assert.ok(note.textContent.includes("couldn't be checked right now") && note.textContent.includes("BRAF"));
+  assert.ok(note.textContent.includes("Try again"));
+  assert.ok(!text.includes("Curated by"), "not shown as a curator's");
+  assert.strictEqual(byClass(app, "recheck-no-result-genes"), undefined);
+});
+
+test("field_a_curated_gene_gets_no_outage_note", () => {
+  const app = loadCurationApp();
+  renderNoResult(app, [{ ...CLEARED, recheck_allowed: false }]);
+  assert.strictEqual(byClass(app, "annotation-retry-unavailable"), undefined);
+});
+
+runTests("curator edit protection", tests);

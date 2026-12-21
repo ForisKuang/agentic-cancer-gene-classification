@@ -1149,27 +1149,14 @@ async function pollAnnotationJob(statusUrl, { onFirstStatus = () => {} } = {}) {
       onFirstStatus();
     }
     firstStatus = false;
-    const partial = reconcileAnnotationResult(state.currentResult, status.result || {
-      run_id: status.job_id,
-      timestamp: "",
-      fusions_processed: status.fusions_processed,
-      genes_annotated: status.genes_total || status.genes_completed,
-      annotations: status.annotations || [],
-      // Completed genes' tumor context, so enrichment started mid-run gets the
-      // right tumor-scoped curator override.
-      annotation_tumor_types: status.annotation_tumor_types || {},
-      fusion_evidence: state.currentResult?.fusion_evidence || [],
-      timings_ms: status.timings_ms || {},
-    });
+    // A save/revert made here, or a curator's version on screen, survives it.
+    const partial = reconcileAnnotationResult(state.currentResult, polledResult(status));
     state.currentResult = partial;
     renderAnnotationResult(partial);
     updateExportState({ annotationExportDisabled: status.status !== "complete" });
     elements.shareRun.disabled = status.status !== "complete";
 
     if (status.status === "complete") {
-      // A save/revert made while this job ran must survive its final result.
-      state.currentResult = reconcileAnnotationResult(state.currentResult, status.result);
-      renderAnnotationResult(state.currentResult);
       return state.currentResult;
     }
 
@@ -1177,6 +1164,22 @@ async function pollAnnotationJob(statusUrl, { onFirstStatus = () => {} } = {}) {
     setMessage(`Annotation running: ${status.genes_completed}/${total} genes complete.`, "info");
     await sleep(1500);
   }
+}
+
+// An annotation job status as a result: its completed result, or the progress so far.
+function polledResult(status) {
+  return status.result || {
+    run_id: status.job_id,
+    timestamp: "",
+    fusions_processed: status.fusions_processed,
+    genes_annotated: status.genes_total || status.genes_completed,
+    annotations: status.annotations || [],
+    // Completed genes' tumor context, so enrichment started mid-run gets the
+    // right tumor-scoped curator override.
+    annotation_tumor_types: status.annotation_tumor_types || {},
+    fusion_evidence: state.currentResult?.fusion_evidence || [],
+    timings_ms: status.timings_ms || {},
+  };
 }
 
 function isFusionInputValue(value) {
@@ -1474,9 +1477,10 @@ function isTransientAnnotationError(message) {
 
 // Error rows the server can plausibly fix on a retry. Deterministic rejections
 // (bad accession, mismatched transcript) are deliberately excluded.
+// Never a gene the server marks as not to be retried (recheckAllowed).
 function retryableErrorAnnotations(annotations) {
   return (annotations || []).filter(
-    (annotation) => annotation.error && isTransientAnnotationError(annotation.error),
+    (annotation) => annotation.error && isTransientAnnotationError(annotation.error) && recheckAllowed(annotation),
   );
 }
 
@@ -1499,6 +1503,16 @@ function recheckNoResultAnnotations(annotations) {
 function recheckAllowed(annotation) {
   if (annotation.recheck_allowed === false) return false;
   return annotation.recheck_allowed === true || !annotation.curated;
+}
+
+// Rows that would be retried but for a curation lookup that failed (the server
+// fails closed: recheck_allowed false, curation_unavailable). Not a curator's:
+// shown as pipeline output that can be retried once the check works again.
+function curationUncheckedRetries(annotations) {
+  return (annotations || []).filter((annotation) => !annotation.curated &&
+    annotation.recheck_allowed === false &&
+    (annotation.quality_flags || []).some((flag) => flag.code === "curation_unavailable") &&
+    (isRetryEligible(annotation, "noresult") || isRetryEligible(annotation, "errors")));
 }
 
 // Same normalization as the server's _normalized_retry_token.
@@ -1612,9 +1626,9 @@ function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches =
     }
     if (annotationRank(annotation) < annotationRank(shownAnnotation(merged[first], run))) return;
     const resolvedInputs = mergedResolvedInputs(merged[first], annotation);
-    merged[first] = resolvedInputs.length
-      ? { ...annotation, resolved_inputs: resolvedInputs }
-      : annotation;
+    const written = resolvedInputs.length ? { ...annotation, resolved_inputs: resolvedInputs } : annotation;
+    // A retried row is an automatic update like any other (reconcileAutomatedUpdate).
+    merged[first] = reconcileAutomatedUpdate(geneCurationSubject(written), merged[first], written);
     updated.add(normalizedRetryToken(rowGene));
     rest.reverse().forEach((index) => {
       if (annotationRank(shownAnnotation(merged[index], run)) <= annotationRank(annotation)) merged.splice(index, 1);
@@ -1872,58 +1886,33 @@ async function pollFusionEvidenceJob(
 // Enrichment adds to genes already shown; it never adds a gene. `polled` is the
 // curated version on screen when the response was asked for (shownCuratedVersion).
 // Both inputs and the output are records as kept in state, never shownResult()'s.
-// `retracted`: the response's retracted_pmids ({ gene: [pmid] }).
-function mergeAnnotations(existing, enriched, polled = null, retracted = {}) {
+// How a curator's version on screen is kept is decided by reconcileAutomatedUpdate
+// (curation.js), the same as for every other automatic update. Papers the response
+// reports retracted are learned by the caller (rememberRetractions) and left out
+// of what is shown, not out of the stored record.
+function mergeAnnotations(existing, enriched, polled = null) {
   const byGene = new Map((existing || []).map((annotation) => [annotation.gene, annotation]));
   (enriched || []).forEach((annotation) => {
     const previous = byGene.get(annotation.gene);
     if (!previous) return;
-    const reported = new Set((retracted[annotation.gene] || []).map(String));
-    annotation = completeCuratedPaperFields(previous, annotation, reported);
-    if (previous.external_assessment) {
-      const subject = geneCurationSubject(annotation);
-      byGene.set(annotation.gene, curationRevertConfirmed(subject, previous, annotation, polled)
-        ? restoredPipelineRecord(subject, previous, annotation)
-        : fillReusedVerdict(previous, annotation, reported));
-      return;
-    }
-    const merged = keepReportedCuratedPapers(
-      previous, keepExternalEvidence(previous, { ...previous, ...annotation }, annotation),
-      reported);
     const subject = geneCurationSubject(annotation);
-    // A response that doesn't carry the curator's version on screen, or a newer
-    // one, only adds what it was asked for: the curated content stays.
-    if (curationResponseIsBehind(subject, previous, annotation, polled)) {
-      byGene.set(annotation.gene, withCuratedKeys(subject, previous, merged));
+    if (previous.external_assessment) {
+      // A reused OncoTagger verdict only gains its missing lazy fields.
+      byGene.set(annotation.gene, automatedUpdateKind(subject, previous, annotation, polled) === "revert"
+        ? restoredPipelineRecord(subject, previous, annotation)
+        : fillReusedVerdict(previous, annotation));
       return;
     }
-    // A response computed before a curator save here must not undo it.
-    byGene.set(annotation.gene, reconcileCuratedRecord(subject, previous, merged));
+    const merged = keepExternalEvidence(previous, { ...previous, ...annotation }, annotation);
+    byGene.set(annotation.gene, reconcileAutomatedUpdate(subject, previous, annotation, merged, polled));
   });
   return Array.from(byGene.values()).sort((a, b) => a.gene.localeCompare(b.gene));
 }
 
-// A partial response must not erase a curated field. A null precedent is
-// authoritative only when the server reports every previous paper retracted.
-function completeCuratedPaperFields(previous, incoming, retracted) {
-  if (!previous.curated || !incoming.curated ||
-      (previous.curation_version || 0) !== (incoming.curation_version || 0)) return incoming;
-  const completed = { ...incoming };
-  (previous.curated_fields || []).forEach((section) => {
-    const field = CURATED_PAPER_FIELDS[section];
-    if (!field || incoming[field] != null) return;
-    const pmids = previous.clinical_actionability?.pmids || [];
-    const confirmedEmpty = field === "clinical_actionability" && incoming[field] === null &&
-      pmids.length > 0 && pmids.every((pmid) => retracted.has(String(pmid)));
-    if (!confirmedEmpty) completed[field] = previous[field];
-  });
-  return completed;
-}
-
 // A reused OncoTagger verdict only gains the lazy fields still missing here;
-// nothing shown is replaced. Retracted papers are left out by shownResult(), and a
-// confirmed curator revert is handled before this (see mergeAnnotations).
-function fillReusedVerdict(previous, incoming, retracted = new Set()) {
+// nothing shown is replaced, a curator's content included. Retracted papers are
+// left out by shownResult(), and a confirmed revert is handled before this.
+function fillReusedVerdict(previous, incoming) {
   const filled = { ...previous };
   const curated = new Set([...(previous.curated_fields || []), ...(incoming.curated_fields || [])]);
   ["supporting_quotes", "evidence_cards", ...lazyAnnotationFields].forEach((field) => {
@@ -1931,14 +1920,6 @@ function fillReusedVerdict(previous, incoming, retracted = new Set()) {
     const missing = Array.isArray(filled[field]) ? !filled[field].length : !hasFieldValue(filled, field);
     if (missing && incoming[field] !== undefined) filled[field] = incoming[field];
   });
-  if (previous.curated && incoming.curated &&
-      (previous.curation_version || 0) === (incoming.curation_version || 0)) {
-    (previous.curated_fields || []).forEach((section) => {
-      const field = CURATED_PAPER_FIELDS[section];
-      if (field && field in incoming) filled[field] = incoming[field];
-    });
-    return keepReportedCuratedPapers(previous, filled, retracted);
-  }
   return filled;
 }
 
@@ -2118,80 +2099,6 @@ function newerEvidenceFlagWithoutPapers(flag, retracted) {
   return kept.length ? { ...flag, detail: flag.detail.replace(pmids.join(", "), kept.join(", ")) } : null;
 }
 
-// The paper lists of a curator's edit, by the section that sets them.
-const CURATED_PAPER_FIELDS = {
-  citations: "citations", evidence_cards: "evidence_cards", supporting_quotes: "supporting_quotes",
-  therapeutic_precedent: "clinical_actionability",
-};
-
-// A curator's edit coming back (same version) is stored as the server sends it,
-// except that a paper the server removed and reported retracted in this response
-// is kept in the stored record: shownResult() leaves it out for this run only, and
-// the edit can still be carried into another run (reconcileCuratedRecord) with
-// every paper that run has not learned is retracted. Anything else the server
-// removed stays removed, and anything it supplies is kept.
-function keepReportedCuratedPapers(previous, merged, retracted) {
-  const sameEdit = previous.curated && merged.curated &&
-    (merged.curation_version || 0) === (previous.curation_version || 0);
-  if (!sameEdit || !retracted.size) return merged;
-  const kept = { ...merged };
-  (previous.curated_fields || []).forEach((section) => {
-    const field = CURATED_PAPER_FIELDS[section];
-    if (!field) return;
-    kept[field] = field === "clinical_actionability"
-      ? precedentWithReported(previous[field], merged[field], retracted)
-      : listWithReported(previous[field], merged[field], retracted, PAPERS_OF[field]);
-  });
-  return kept;
-}
-
-const pmidPapers = (pmid) => [String(pmid)];
-const itemPapers = (item) => [String(item?.pmid)];
-const componentPapers = (component) => (component?.pmids || []).map(String);
-const PAPERS_OF = { citations: pmidPapers, evidence_cards: itemPapers, supporting_quotes: itemPapers };
-
-// `server`'s list plus the items of `previous` it lacks whose papers are in
-// `retracted`, in `previous`'s order where the two agree.
-function listWithReported(previous, server, retracted, papersOf) {
-  if (!Array.isArray(previous)) return server;
-  const supplied = Array.isArray(server) ? server : [];
-  const key = (item) => JSON.stringify(papersOf(item));
-  const suppliedKeys = new Set(supplied.map(key));
-  const restored = previous.filter((item) => !suppliedKeys.has(key(item)) &&
-    papersOf(item).some((pmid) => retracted.has(pmid)));
-  if (!restored.length) return server;
-  const out = [];
-  const used = new Set();
-  previous.forEach((item) => {
-    if (restored.includes(item)) {
-      out.push(item);
-      return;
-    }
-    const match = supplied.find((candidate) => !used.has(candidate) && key(candidate) === key(item));
-    if (match) {
-      out.push(match);
-      used.add(match);
-    }
-  });
-  supplied.forEach((item) => { if (!used.has(item)) out.push(item); });
-  return out;
-}
-
-// The same rule for a curator's precedent, which the server drops once none of its
-// papers is left.
-function precedentWithReported(previous, server, retracted) {
-  if (!previous) return server;
-  const base = server || { ...previous, pmids: [], evidence: [], score_components: [] };
-  const next = {
-    ...base,
-    pmids: listWithReported(previous.pmids, base.pmids, retracted, pmidPapers),
-    evidence: listWithReported(previous.evidence, base.evidence, retracted, itemPapers),
-    score_components: listWithReported(previous.score_components, base.score_components, retracted, componentPapers),
-  };
-  if (!server && !next.pmids?.length) return server;
-  return ["pmids", "evidence", "score_components"].every((field) => next[field] === base[field]) ? server : next;
-}
-
 // An evidence-only gene's record and flag survive a response without them.
 function keepExternalEvidence(previous, merged, incoming) {
   if (!previous.external_evidence || incoming.external_evidence) return merged;
@@ -2308,7 +2215,7 @@ async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false,
     if (annotations.length) {
       state.currentResult = {
         ...state.currentResult,
-        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations, polled, status.retracted_pmids || {}),
+        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations, polled),
       };
     }
 
@@ -3165,6 +3072,15 @@ function renderNoResultView(hiddenAnnotations) {
     }
 
     list.appendChild(actions);
+  }
+  const unchecked = curationUncheckedRetries(hiddenAnnotations);
+  if (state.canModifyRun && unchecked.length) {
+    const note = document.createElement("p");
+    note.className = "annotation-retry-unavailable";
+    note.setAttribute("role", "status");
+    note.textContent = `Curator edits couldn't be checked right now, so ${unchecked.map((a) => a.gene).join(", ")} ` +
+      "can't be re-checked or retried yet. Try again in a moment.";
+    list.appendChild(note);
   }
 
   hiddenAnnotations.forEach((annotation, index) => {
