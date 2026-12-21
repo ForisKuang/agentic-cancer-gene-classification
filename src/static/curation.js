@@ -43,7 +43,7 @@ const CURATOR_CALL_FLAG = "curator_set_cancer_association";
 const CURATION_GENE_KEYS = [
   "cancer_associated", "cancer_association_rationale", "citations", "evidence_cards", "supporting_quotes",
   "clinical_actionability", "insufficient_evidence", "quality_flags",
-  "curated", "curated_by", "curated_at", "curation_version", "curated_fields",
+  "curated", "curated_by", "curated_at", "curation_version", "curated_fields", "recheck_allowed",
 ];
 const CURATION_FUSION_KEYS = [
   "interpretation", "well_supported", "pmids", "retrieved_count", "evidence_cards", "quality_flags",
@@ -243,8 +243,14 @@ function replaceCurationRecord(subject, next) {
 }
 
 // Keeps locally saved/reverted curated content when a poll or enrichment
-// response computed before that save (older curation_version) arrives late.
+// response computed before that save (older curation_version) arrives late, and
+// a newer curator's version on screen, saved here or not, over an older one.
 function reconcileCuratedRecord(subject, existing, incoming) {
+  // An older curator's version than the one on screen, wherever that was saved.
+  if (existing?.curated && incoming?.curated &&
+      (incoming.curation_version || 0) < (existing.curation_version || 0)) {
+    return withCuratedKeys(subject, existing, incoming);
+  }
   const local = curationState.localVersions.get(curationSubjectId(subject));
   if (!local || !existing || !incoming) return incoming;
   const version = incoming.curation_version || 0;
@@ -256,12 +262,28 @@ function reconcileCuratedRecord(subject, existing, incoming) {
     if (!local.revertedFrom) curationState.pendingRefresh.delete(curationSubjectId(subject));
     return incoming;
   }
+  return withCuratedKeys(subject, existing, incoming);
+}
+
+// `incoming` with the curator-owned keys of `existing`, as they are there.
+function withCuratedKeys(subject, existing, incoming) {
   const merged = { ...incoming };
   (subject.type === "gene" ? CURATION_GENE_KEYS : CURATION_FUSION_KEYS).forEach((key) => {
     if (key in existing) merged[key] = existing[key];
     else delete merged[key];
   });
   return merged;
+}
+
+// Whether `incoming`, an enrichment response for the record `shown`, is behind the
+// curator's version on screen, wherever that was saved: it carries an older
+// version, or none without proving a revert (curationRevertConfirmed). Missing or
+// empty values in such a response never clear the curated content. Versions only
+// grow, across reverts too (curation_history), so an older one is never current.
+function curationResponseIsBehind(subject, shown, incoming, polled) {
+  if (!shown?.curated) return false;
+  if (incoming.curated) return (incoming.curation_version || 0) < (shown.curation_version || 0);
+  return !curationRevertConfirmed(subject, shown, incoming, polled);
 }
 
 // The curated version of `record` on screen, with any save or revert made here;
@@ -1106,6 +1128,8 @@ function curatedRecordFromOverride(subject, record, response) {
     }
   }
   next.curated = true;
+  // As the server serves a curator's gene: never re-checked automatically.
+  if (subject.type === "gene") next.recheck_allowed = false;
   next.curated_by = override.curator_email;
   next.curated_at = override.updated_at;
   next.curation_version = response.version;

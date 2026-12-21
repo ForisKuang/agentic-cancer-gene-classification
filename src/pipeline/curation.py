@@ -287,6 +287,8 @@ def apply_override(
         _add_flag(curated.quality_flags, _curator_call_flag(payload.cancer_associated, pipeline.cancer_associated))
 
     curated.curated = True
+    # A curator's version is never re-checked automatically.
+    curated.recheck_allowed = False
     curated.curated_by = override.curator_email
     curated.curated_at = override.updated_at
     curated.curation_version = override.version
@@ -490,6 +492,8 @@ def flag_curation_unavailable(annotation: GeneAnnotation) -> GeneAnnotation:
 def _flag_gene_unavailable(annotation: GeneAnnotation) -> GeneAnnotation:
     flagged = annotation.model_copy(deep=True)
     _add_flag(flagged.quality_flags, _curation_unavailable_flag())
+    # A curator may own it: not re-checked automatically until that is known.
+    flagged.recheck_allowed = False
     flagged._pipeline_annotation = annotation
     return flagged
 
@@ -637,6 +641,27 @@ async def overlay_annotation_result(result: AnnotationResult, run_store: Any) ->
             or has_curation_unavailable(fusion_evidence),
         }
     )
+
+
+async def recheck_blocked_genes(result: AnnotationResult, run_store: Any) -> Tuple[Set[str], Set[str]]:
+    """(curated, unknown): the genes of `result` (a stored pipeline run, its tumor
+    context resolved) that no automated re-check may touch. `curated` have a
+    CURRENT curator override under the tumor type the run serves them with;
+    `unknown` might (their tumor context is unresolved, or the lookup failed).
+    The same rule as recheck_allowed on served genes, without the retraction check."""
+    unresolved = result._unresolved_tumor_genes
+    tumor_types = _annotation_tumor_types(result)
+    unknown = {a.gene for a in result.annotations if a.gene in unresolved}
+    keyed = [
+        (a.gene, _gene_key(a, tt))
+        for a, tt in zip(result.annotations, tumor_types)
+        if a.gene not in unresolved
+    ]
+    overrides, failed = await _lookup_overrides(run_store, GENE, [key for _, key in keyed if key])
+    if failed:
+        return set(), unknown | {gene for gene, key in keyed if key}
+    curated = {gene for gene, key in keyed if key and (GENE, *key) in overrides}
+    return curated, unknown
 
 
 # ---------------------------------------------------------------------------

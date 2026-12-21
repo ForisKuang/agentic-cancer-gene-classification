@@ -19,7 +19,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from html import escape as html_escape
 from pathlib import Path
-from typing import Any, ClassVar, Coroutine, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, ClassVar, Collection, Coroutine, Dict, List, Literal, Optional, Tuple, Union
 from urllib.parse import parse_qs, quote
 
 import httpx
@@ -122,6 +122,7 @@ from src.pipeline.curation import (
     apply_current_partner_override,
     carry_tumor_context,
     ensure_annotation_tumor_types,
+    recheck_blocked_genes,
     has_curation_unavailable,
     overlay_annotation_result,
     pipeline_original,
@@ -1333,6 +1334,7 @@ def _names_a_cited_row(stored_result: Dict[str, Any], inputs: List[FusionInput])
 
 def _validate_retry_inputs(
     stored_result: Dict[str, Any], inputs: List[FusionInput], kind: RunRetryKind,
+    curator_owned: Collection[str] = (),
 ) -> Tuple[List[FusionInput], Dict[str, str]]:
     """The retry's inputs and the row each one targets, or a 422 for the
     whole request.
@@ -1345,15 +1347,21 @@ def _validate_retry_inputs(
     same way again, so either one rejects the request instead of being
     processed in part.
 
+    `curator_owned` (normalized genes, see _recheck_blocked) are rows a curator
+    owns: they are never eligible, whatever their pipeline row says.
+
     Returns the inputs (one per target row) and a map from each submitted
     spelling (normalized) to its row's key, the row's normalized `gene`. The
     merge writes by that key, never by whatever spelling comes back."""
     rows = stored_result.get("annotations") or []
     eligible_rows: Dict[str, set[str]] = {}
     permanent: set[str] = set()
+    owned: set[str] = set()
     for row in rows:
         row_key = _normalized_retry_token(row.get("gene"))
-        if _is_retry_eligible(row, kind):
+        if row_key in curator_owned:
+            owned |= _annotation_match_keys(row)
+        elif _is_retry_eligible(row, kind):
             for key in _annotation_match_keys(row):
                 eligible_rows.setdefault(key, set()).add(row_key)
         elif _is_permanent_rejection(row):
@@ -1376,6 +1384,8 @@ def _validate_retry_inputs(
             problems.append(f"{item.fusion!r} has breakpoint fields, which only apply to fusions")
         elif token in permanent:
             problems.append(f"{item.fusion!r} was rejected permanently and would fail the same way")
+        elif not matched and token in owned:
+            problems.append(f"{item.fusion!r} has a curator's version, which is never re-checked automatically")
         elif not matched:
             problems.append(f"{item.fusion!r} is not a {label} gene on this run")
         elif len(matched) > 1:
@@ -1444,6 +1454,7 @@ def _merge_retried_annotations(
     kind: RunRetryKind,
     outcomes: Optional[List[RunRetryOutcome]] = None,
     tumor_types: Optional[Dict[str, Optional[str]]] = None,
+    curator_owned: Collection[str] = (),
 ) -> Dict[str, Any]:
     """Merge a gene retry into a stored run, in place.
 
@@ -1467,16 +1478,33 @@ def _merge_retried_annotations(
     `tumor_types` is the retry's AnnotationResult.annotation_tumor_types: each
     row actually replaced gets that tumor context in the run's
     annotation_tumor_types (so its curator override is looked up under the
-    tumor type it was re-annotated with); rows left unchanged keep theirs."""
+    tumor type it was re-annotated with); rows left unchanged keep theirs.
+
+    `curator_owned` (normalized genes) are target rows a curator came to own
+    after the retry was accepted: they are left unchanged, with an outcome."""
     rows = list(stored.get("annotations") or [])
     replaced_context: Dict[str, Optional[str]] = {}
     row_keys = set(targets.values())
     updated_keys: set[str] = set()
     updated_rows: set[str] = set()
+    for row_key in sorted(row_keys & set(curator_owned)):
+        if outcomes is not None:
+            row_gene = next(
+                (str(row.get("gene")) for row in rows if _normalized_retry_token(row.get("gene")) == row_key),
+                row_key,
+            )
+            spelling = next(key for key, target in targets.items() if target == row_key)
+            outcomes.append(RunRetryOutcome(
+                input=spelling,
+                row_gene=row_gene,
+                resolved_gene=None,
+                message=f"{row_gene} was curated during the re-check; the curator's version was kept",
+            ))
+    row_keys -= set(curator_owned)
     for item in incoming:
         keys = _annotation_match_keys(item)
         item_gene = _normalized_retry_token(item.get("gene"))
-        destinations = {targets[key] for key in keys if key in targets} | (keys & row_keys)
+        destinations = ({targets[key] for key in keys if key in targets} | keys) & row_keys
         if not item_gene and not destinations and len(row_keys) == 1:
             # A blank result that names no spelling: a one-gene retry's.
             destinations = set(row_keys)
@@ -2530,16 +2558,31 @@ async def _persist_retried_annotations(
     # Runs hold pipeline output only (curator overrides are overlaid on read).
     incoming = [item.model_dump() for item in pipeline_result(result).annotations]
     outcomes: List[RunRetryOutcome] = []
+    store = http_request.app.state.run_store
+    curator_owned: set[str] = set()
+    if kind == "no_result":
+        # Checked again now: a curator may have saved since the retry was
+        # accepted, and a curator's version is never re-checked automatically.
+        stored_now = await store.get_run(run_id)
+        if stored_now is None:
+            raise RuntimeError("Run not found")
+        current = AnnotationResult(**stored_now)
+        await ensure_annotation_tumor_types(current, store, run_id)
+        curated, unknown = await recheck_blocked_genes(current, store)
+        if unknown & {row.get("gene") for row in stored_now.get("annotations") or []
+                      if _normalized_retry_token(row.get("gene")) in set(targets.values())}:
+            raise RuntimeError(_CURATION_UNCHECKED_DETAIL)
+        curator_owned = {_normalized_retry_token(gene) for gene in curated}
 
     def merge(stored: Dict[str, Any]) -> Dict[str, Any]:
         outcomes.clear()
         # The tumor context is merged under the same row lock as the rows.
         return _merge_retried_annotations(
             stored, incoming, result.warnings, targets, kind, outcomes,
-            tumor_types=result.annotation_tumor_types,
+            tumor_types=result.annotation_tumor_types, curator_owned=curator_owned,
         )
 
-    merged = await http_request.app.state.run_store.merge_run_result(
+    merged = await store.merge_run_result(
         run_id, merge, sync_genes_annotated=True,
     )
     if merged is None:
@@ -2567,9 +2610,30 @@ def _run_retry_request(
     return request
 
 
+_CURATION_UNCHECKED_DETAIL = "Curator edits could not be checked; nothing was re-checked. Please retry."
+
+
+async def _recheck_blocked(
+    store: Any, run_id: str, stored: Dict[str, Any], inputs: List[FusionInput],
+) -> set[str]:
+    """The run's genes (normalized) that a curator owns NOW, so no automated
+    re-check may write them; see curation.recheck_blocked_genes. 503 when an
+    input names a row for which that can't be ruled out."""
+    result = AnnotationResult(**stored)
+    await ensure_annotation_tumor_types(result, store, run_id)
+    curated, unknown = await recheck_blocked_genes(result, store)
+    tokens = {_normalized_retry_token(item.fusion) for item in inputs}
+    if any(
+        tokens & _annotation_match_keys(row)
+        for row in stored.get("annotations") or [] if row.get("gene") in unknown
+    ):
+        raise HTTPException(status_code=503, detail=_CURATION_UNCHECKED_DETAIL)
+    return {_normalized_retry_token(gene) for gene in curated}
+
+
 async def _retry_preflight(
     store: Any, run_id: str, stored: Dict[str, Any], inputs: List[FusionInput],
-    kind: RunRetryKind, *, persist: bool = False,
+    kind: RunRetryKind, *, persist: bool = False, curator_owned: Collection[str] = (),
 ) -> Tuple[List[FusionInput], Dict[str, str]]:
     """Validate against requested genes only; optionally persist after acceptance.
 
@@ -2585,7 +2649,7 @@ async def _retry_preflight(
                 raise HTTPException(status_code=404, detail="Run not found")
             stored, revision = loaded
         if kind != "no_result" or not _names_a_cited_row(stored, inputs):
-            return _validate_retry_inputs(stored, inputs, kind)
+            return _validate_retry_inputs(stored, inputs, kind, curator_owned)
         tokens = {_normalized_retry_token(item.fusion) for item in inputs}
         rows = stored.get("annotations") or []
         indexes = [index for index, row in enumerate(rows) if tokens & _annotation_match_keys(row)]
@@ -2597,7 +2661,7 @@ async def _retry_preflight(
             logger.exception("Failed to check retry citations for run %s", run_id)
             uncited_inputs = [item for item in inputs if not _names_a_cited_row(stored, [item])]
             if uncited_inputs:
-                _validate_retry_inputs(stored, uncited_inputs, kind)
+                _validate_retry_inputs(stored, uncited_inputs, kind, curator_owned)
             raise HTTPException(
                 status_code=503, detail="PubMed retraction check unavailable; please retry later."
             ) from None
@@ -2608,7 +2672,7 @@ async def _retry_preflight(
             # never adds, removes, or reorders annotations.
             for index, annotation in zip(indexes, subset.annotations, strict=True):
                 candidate["annotations"][index] = annotation.model_dump(mode="json")
-        validated = _validate_retry_inputs(candidate, inputs, kind)
+        validated = _validate_retry_inputs(candidate, inputs, kind, curator_owned)
         if not persist or not changed:
             return validated
         if get_revision is None:
@@ -2754,8 +2818,14 @@ async def retry_run_annotations(
     stored = await store.get_run(run_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Run not found")
+    # A curator's version is never re-checked automatically (the page is told
+    # per gene by recheck_allowed); this is the server's own check.
+    curator_owned = (
+        await _recheck_blocked(store, run_id, stored, request.inputs)
+        if request.kind == "no_result" else set()
+    )
     retry_inputs, targets = await _retry_preflight(
-        store, run_id, stored, request.inputs, request.kind,
+        store, run_id, stored, request.inputs, request.kind, curator_owned=curator_owned,
     )
     force_refresh = (
         request.force_refresh if request.force_refresh is not None
@@ -2802,6 +2872,9 @@ async def create_enrichment_job(
     current_user: AuthenticatedUser = Depends(require_auth),
 ) -> EnrichmentJobCreateResponse:
     """Lazily enrich already-returned core annotations in the background."""
+    for item in request.annotations:
+        # Only the server says whether a gene may be re-checked, when it serves it.
+        item.recheck_allowed = None
     job_id = str(uuid.uuid4())
     job = EnrichmentJobStatusResponse(
         job_id=job_id,

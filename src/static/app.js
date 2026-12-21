@@ -1484,14 +1484,21 @@ function retryableErrorAnnotations(annotations) {
 // Re-check them with force_refresh, since a cached low-evidence result would
 // just repeat itself.
 // `annotations`: as shown (shownResult), so a gene whose last citation a learned
-// retraction hid is included; the server strips it from the saved run too. Not
-// when that citation was a curator's: the list is the curator's to change, the
-// saved pipeline row still has a result, and the server would reject the re-check.
+// retraction hid is included; the server strips it from the saved run too. Never
+// a gene the server marks as not re-checkable (a curator's, even one whose
+// curator left it no citations): the server would refuse it.
 function recheckNoResultAnnotations(annotations) {
-  const stored = new Map((state.currentResult?.annotations || []).map((annotation) => [annotation.gene, annotation]));
   return (annotations || []).filter((annotation) => isRetryEligible(annotation, "noresult") &&
-    (!annotation.curated_fields?.includes("citations") ||
-      (stored.get(annotation.gene) || annotation).insufficient_evidence));
+    recheckAllowed(annotation));
+}
+
+// The server decides whether a gene may be re-checked at all: recheck_allowed is
+// false where a curator owns its content (or that can't be ruled out), and it
+// refuses such a re-check. A record from before that field was served is judged
+// by the same rule: a curator's version is never re-checked.
+function recheckAllowed(annotation) {
+  if (annotation.recheck_allowed === false) return false;
+  return annotation.recheck_allowed === true || !annotation.curated;
 }
 
 // Same normalization as the server's _normalized_retry_token.
@@ -1883,8 +1890,15 @@ function mergeAnnotations(existing, enriched, polled = null, retracted = {}) {
     const merged = keepReportedCuratedPapers(
       previous, keepExternalEvidence(previous, { ...previous, ...annotation }, annotation),
       reported);
+    const subject = geneCurationSubject(annotation);
+    // A response that doesn't carry the curator's version on screen, or a newer
+    // one, only adds what it was asked for: the curated content stays.
+    if (curationResponseIsBehind(subject, previous, annotation, polled)) {
+      byGene.set(annotation.gene, withCuratedKeys(subject, previous, merged));
+      return;
+    }
     // A response computed before a curator save here must not undo it.
-    byGene.set(annotation.gene, reconcileCuratedRecord(geneCurationSubject(annotation), previous, merged));
+    byGene.set(annotation.gene, reconcileCuratedRecord(subject, previous, merged));
   });
   return Array.from(byGene.values()).sort((a, b) => a.gene.localeCompare(b.gene));
 }
@@ -3176,6 +3190,11 @@ function renderNoResultView(hiddenAnnotations) {
         </div>
       </header>
     `;
+    // A curator's version with no citations is still the curator's: say so. (An
+    // OncoTagger verdict's card says whose call it is below.)
+    const curationPanel = annotation.curated && !annotation.external_assessment
+      ? renderCurationPanel(geneCurationSubject(annotation), annotation) : null;
+    if (curationPanel) card.appendChild(curationPanel);
     // An OncoTagger verdict stands even when ACGC has no result of its own.
     const external = renderExternalVerdict(annotation);
     if (external) {
