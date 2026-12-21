@@ -670,6 +670,16 @@ async def recheck_blocked_genes(result: AnnotationResult, run_store: Any) -> Tup
     return curated, unknown
 
 
+async def curated_gene_keys(run_store: Any, keys: Iterable[Tuple[str, str]]) -> Optional[Set[Tuple[str, str]]]:
+    """Which of `keys` ((subject_key, tumor_type), as gene_override_key gives them)
+    have a CURRENT curator override; None when that can't be looked up."""
+    wanted = list(dict.fromkeys(keys))
+    overrides, failed = await _lookup_overrides(run_store, GENE, wanted)
+    if failed:
+        return None
+    return {key for key in wanted if (GENE, *key) in overrides}
+
+
 # ---------------------------------------------------------------------------
 # Pipeline-pure results (runs table, job storage)
 # ---------------------------------------------------------------------------

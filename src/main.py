@@ -122,6 +122,7 @@ from src.pipeline.curation import (
     apply_current_partner_override,
     carry_tumor_context,
     ensure_annotation_tumor_types,
+    curated_gene_keys,
     gene_override_key,
     has_curation_unavailable,
     recheck_blocked_genes,
@@ -2667,19 +2668,35 @@ _CURATION_UNCHECKED_DETAIL = "Curator edits could not be checked; nothing was re
 async def _recheck_blocked(
     store: Any, run_id: str, stored: Dict[str, Any], inputs: List[FusionInput],
 ) -> set[str]:
-    """The run's genes (normalized) that a curator owns NOW, so no automated
-    re-check may write them; see curation.recheck_blocked_genes. 503 when an
-    input names a row for which that can't be ruled out."""
+    """The genes (normalized) no automated retry may write NOW: a curator owns
+    them under the tumor type the run serves them with (curation.
+    recheck_blocked_genes), or under the tumor type the retry asks for, which is
+    the one its result would be served and written under. 503 when an input
+    names a row for which that can't be ruled out."""
     result = AnnotationResult(**stored)
     await ensure_annotation_tumor_types(result, store, run_id)
     curated, unknown = await recheck_blocked_genes(result, store)
+    rows = stored.get("annotations") or []
     tokens = {_normalized_retry_token(item.fusion) for item in inputs}
-    if any(
-        tokens & _annotation_match_keys(row)
-        for row in stored.get("annotations") or [] if row.get("gene") in unknown
-    ):
+    if any(tokens & _annotation_match_keys(row) for row in rows if row.get("gene") in unknown):
         raise HTTPException(status_code=503, detail=_CURATION_UNCHECKED_DETAIL)
-    return {_normalized_retry_token(gene) for gene in curated}
+    owned = {_normalized_retry_token(gene) for gene in curated}
+    # The requested tumor type: each input's own gene and the rows it names.
+    requested: Dict[Tuple[str, str], set[str]] = {}
+    for item in inputs:
+        token = _normalized_retry_token(item.fusion)
+        genes = {item.fusion} | {row.get("gene") for row in rows if token in _annotation_match_keys(row)}
+        for gene in genes:
+            key = gene_override_key(gene, item.tumor_type)
+            if key:
+                requested.setdefault(key, set()).update({token, _normalized_retry_token(gene)})
+    if requested:
+        found = await curated_gene_keys(store, requested)
+        if found is None:
+            raise HTTPException(status_code=503, detail=_CURATION_UNCHECKED_DETAIL)
+        for key in found:
+            owned |= requested[key]
+    return owned
 
 
 async def _retry_preflight(

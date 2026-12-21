@@ -295,6 +295,45 @@ async def _guarded_run(store):
     )
 
 
+async def _until_waiting_on_a_lock(store, table, task, timeout=30.0):
+    """Poll until a statement on `table` from another connection is waiting on
+    a lock, while `task` (the statement's caller) hasn't finished. Returns how
+    that was seen: an InnoDB transaction in LOCK WAIT (needs the PROCESS
+    privilege), else, for a user without it, the statement still running on
+    the user's own processlist while this transaction holds its locks."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    precise = True
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            while True:
+                assert not task.done(), "the save finished without waiting on the lock"
+                if precise:
+                    try:
+                        await cursor.execute(
+                            "SELECT COUNT(*) FROM information_schema.innodb_trx "
+                            "WHERE trx_state = 'LOCK WAIT' AND trx_query LIKE %s",
+                            (f"%{table}%",),
+                        )
+                        if (await cursor.fetchone())[0]:
+                            return "innodb_trx LOCK WAIT"
+                    except pymysql.err.OperationalError as error:
+                        if error.args[0] != 1227:  # ER_SPECIFIC_ACCESS_DENIED_ERROR (PROCESS)
+                            raise
+                        precise = False
+                if not precise:
+                    await cursor.execute(
+                        "SELECT COUNT(*) FROM information_schema.processlist "
+                        "WHERE id <> CONNECTION_ID() AND info LIKE %s AND info NOT LIKE %s AND time >= 1",
+                        (f"%{table}%", "%information_schema%"),
+                    )
+                    if (await cursor.fetchone())[0]:
+                        return "processlist"
+                assert asyncio.get_running_loop().time() < deadline, "the save never waited on the lock"
+                # InnoDB refreshes the innodb_trx view only when it hasn't been
+                # read for 0.1s: polling faster would keep reading a stale copy.
+                await asyncio.sleep(0.25)
+
+
 def _write_unless_curated(seen):
     """A mutate that records what it saw and writes only when nothing is curated."""
 
@@ -335,7 +374,8 @@ async def test_a_save_started_after_the_ownership_read_waits_for_the_write(mysql
 
     async def mutate(stored, curated):
         save["task"] = asyncio.create_task(_save(mysql_store, 0, {"citations": ["111"]}))
-        await asyncio.sleep(1.0)
+        # Released only once the save is seen waiting on this transaction's lock.
+        save["evidence"] = await _until_waiting_on_a_lock(mysql_store, "curated_overrides", save["task"])
         save["blocked"] = not save["task"].done()
         return write(stored, curated)
 
@@ -344,6 +384,7 @@ async def test_a_save_started_after_the_ownership_read_waits_for_the_write(mysql
 
     assert seen == [set()]
     assert save["blocked"], "the save did not wait for the automated write"
+    assert save["evidence"] in ("innodb_trx LOCK WAIT", "processlist")
     assert saved.version == 1
     stored = await mysql_store.get_run(_GUARD_RUN)
     assert stored["annotations"][0]["gene_summary"] == "automated"

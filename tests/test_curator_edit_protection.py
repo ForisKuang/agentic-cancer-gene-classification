@@ -163,6 +163,38 @@ def test_retry_of_a_curated_gene_is_refused_even_if_the_page_sends_it(client, st
 
 
 @pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("owned_under", ["luad", "nsclc"], ids=["stored-context", "requested-context"])
+def test_retry_is_refused_under_the_stored_or_the_requested_tumor_type(client, store, monkeypatch, kind, owned_under):
+    """The run serves ALK under LUAD; the retry asks for NSCLC, the tumor type its
+    result would be served and written under. A curator's version under either
+    refuses it, before anything runs."""
+    ran = []
+    _grounded_pipeline(monkeypatch, during=lambda: ran.append(True))
+    _save_run(store, [_row("ALK", kind)], {"ALK": "LUAD"})
+    _curate(store, tumor_type=owned_under)
+    before = copy.deepcopy(store.runs[RUN_ID])
+
+    response = _retry(client, kind, "ALK", tumor_type="NSCLC")
+
+    assert response.status_code == 422, response.text
+    assert "'ALK' has a curator's version" in response.json()["detail"]
+    assert store.runs[RUN_ID] == before and not ran
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_retry_under_a_tumor_type_nobody_curated_still_runs(client, store, monkeypatch, kind):
+    _grounded_pipeline(monkeypatch)
+    _save_run(store, [_row("ALK", kind)], {"ALK": "LUAD"})
+    _curate(store, tumor_type="brca")
+
+    response = _retry(client, kind, "ALK", tumor_type="NSCLC")
+
+    assert response.status_code == 200, response.text
+    assert _poll(client, response.json()["status_url"])["status"] == "complete"
+    assert _rows(store)["ALK"]["gene_summary"] == "Written by the retry."
+
+
+@pytest.mark.parametrize("kind", KINDS)
 def test_retry_is_refused_while_curator_edits_cannot_be_checked(client, store, monkeypatch, kind):
     _grounded_pipeline(monkeypatch)
     _save_run(store, [_row("ALK", kind)], {"ALK": "LUAD"})
