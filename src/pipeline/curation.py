@@ -476,11 +476,17 @@ async def _retracted_among(overrides: Iterable[CuratedOverride], subject_type: s
         return set()
 
 
-def _gene_key(annotation: GeneAnnotation, tumor_type: Optional[str]) -> Optional[Tuple[str, str]]:
+def gene_override_key(gene: Optional[str], tumor_type: Optional[str]) -> Optional[Tuple[str, str]]:
+    """(subject_key, tumor_type) of a gene's override, as stored; None when `gene`
+    is not a single gene symbol (it can have no override)."""
     try:
-        return normalize_subject_key(GENE, annotation.gene), normalize_tumor_type(tumor_type)
+        return normalize_subject_key(GENE, gene or ""), normalize_tumor_type(tumor_type)
     except ValueError:
         return None
+
+
+def _gene_key(annotation: GeneAnnotation, tumor_type: Optional[str]) -> Optional[Tuple[str, str]]:
+    return gene_override_key(annotation.gene, tumor_type)
 
 
 def flag_curation_unavailable(annotation: GeneAnnotation) -> GeneAnnotation:

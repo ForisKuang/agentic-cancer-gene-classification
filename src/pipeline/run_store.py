@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import inspect
 import json
 import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import aiomysql
 import pymysql
@@ -569,8 +570,45 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
         the listing column (for updates that can change the gene count, like
         retrying failed annotations).
         """
+        return await self._merge_run_result(run_id, mutate, sync_genes_annotated=sync_genes_annotated)
+
+    async def merge_run_result_unless_curated(
+        self,
+        run_id: str,
+        mutate: Callable[[Dict[str, Any], Set[Tuple[str, str]]], Optional[Dict[str, Any]]],
+        gene_override_keys: Callable[[Dict[str, Any]], Iterable[Tuple[str, str]]],
+        *,
+        sync_genes_annotated: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """merge_run_result for an automated write that must not touch a gene a
+        curator owns: one transaction locks the run row, then reads which of
+        `gene_override_keys(stored)` ((subject_key, tumor_type), normalized) have a
+        curated_overrides row, with a locking read, and passes that set to
+        `mutate(stored, curated)`.
+
+        The locking read serializes against a curator's save, which locks the same
+        primary key FOR UPDATE before it inserts or updates: a save committed first
+        is seen here, and a save that starts later waits for this commit (a missing
+        row is held by a gap lock, which blocks the save's insert). REPEATABLE READ
+        is set for this transaction so that gap lock is taken whatever the server's
+        default isolation level. Either callback may be a coroutine function; both
+        run inside the transaction. An exception rolls it back: nothing is written."""
+        return await self._merge_run_result(
+            run_id, mutate, sync_genes_annotated=sync_genes_annotated, gene_override_keys=gene_override_keys,
+        )
+
+    async def _merge_run_result(
+        self,
+        run_id: str,
+        mutate: Callable[..., Any],
+        *,
+        sync_genes_annotated: bool,
+        gene_override_keys: Optional[Callable[[Dict[str, Any]], Iterable[Tuple[str, str]]]] = None,
+    ) -> Optional[Dict[str, Any]]:
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cursor:
+                if gene_override_keys is not None:
+                    await cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 await conn.begin()
                 try:
                     await cursor.execute(
@@ -582,7 +620,26 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
                         await conn.rollback()
                         return None
                     stored = json.loads(row[0])
-                    updated = mutate(stored)
+                    if gene_override_keys is None:
+                        updated = mutate(stored)
+                    else:
+                        curated: Set[Tuple[str, str]] = set()
+                        keys = gene_override_keys(stored)
+                        if inspect.isawaitable(keys):
+                            keys = await keys
+                        for key in dict.fromkeys(keys):
+                            # One equality read per key, so exactly that key (or its gap) is locked.
+                            await cursor.execute(
+                                "SELECT version FROM curated_overrides "
+                                "WHERE subject_type = 'gene' AND subject_key = %s AND tumor_type = %s "
+                                "LOCK IN SHARE MODE",
+                                key,
+                            )
+                            if await cursor.fetchone() is not None:
+                                curated.add(key)
+                        updated = mutate(stored, curated)
+                        if inspect.isawaitable(updated):
+                            updated = await updated
                     if updated is None:
                         updated = stored
                     genes_annotated = updated.get("genes_annotated")

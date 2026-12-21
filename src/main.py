@@ -19,7 +19,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from html import escape as html_escape
 from pathlib import Path
-from typing import Any, ClassVar, Collection, Coroutine, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Callable, ClassVar, Collection, Coroutine, Dict, List, Literal, Optional, Tuple, Union
 from urllib.parse import parse_qs, quote
 
 import httpx
@@ -122,8 +122,9 @@ from src.pipeline.curation import (
     apply_current_partner_override,
     carry_tumor_context,
     ensure_annotation_tumor_types,
-    recheck_blocked_genes,
+    gene_override_key,
     has_curation_unavailable,
+    recheck_blocked_genes,
     overlay_annotation_result,
     pipeline_original,
     pipeline_result,
@@ -1480,14 +1481,16 @@ def _merge_retried_annotations(
     annotation_tumor_types (so its curator override is looked up under the
     tumor type it was re-annotated with); rows left unchanged keep theirs.
 
-    `curator_owned` (normalized genes) are target rows a curator came to own
-    after the retry was accepted: they are left unchanged, with an outcome."""
+    `curator_owned` (genes) are those a curator owns, read in the same
+    transaction as this write: a target row of one, or a row the retry would
+    turn into one, is left unchanged, with an outcome."""
     rows = list(stored.get("annotations") or [])
     replaced_context: Dict[str, Optional[str]] = {}
     row_keys = set(targets.values())
     updated_keys: set[str] = set()
     updated_rows: set[str] = set()
-    for row_key in sorted(row_keys & set(curator_owned)):
+    owned = {_normalized_retry_token(gene) for gene in curator_owned}
+    for row_key in sorted(row_keys & owned):
         if outcomes is not None:
             row_gene = next(
                 (str(row.get("gene")) for row in rows if _normalized_retry_token(row.get("gene")) == row_key),
@@ -1498,9 +1501,9 @@ def _merge_retried_annotations(
                 input=spelling,
                 row_gene=row_gene,
                 resolved_gene=None,
-                message=f"{row_gene} was curated during the re-check; the curator's version was kept",
+                message=f"{row_gene} was curated while this ran; the curator's version was kept",
             ))
-    row_keys -= set(curator_owned)
+    row_keys -= owned
     for item in incoming:
         keys = _annotation_match_keys(item)
         item_gene = _normalized_retry_token(item.get("gene"))
@@ -1542,6 +1545,17 @@ def _merge_retried_annotations(
                             f"{spelling} now resolves to {item.get('gene')}, not {row_gene}; "
                             f"{row_gene} was not updated"
                         ),
+                    ))
+                continue
+            if item_gene in owned:
+                # The row would become a gene a curator owns.
+                if outcomes is not None:
+                    spelling = _retry_spelling(item, keys, targets, destination)
+                    outcomes.append(RunRetryOutcome(
+                        input=spelling,
+                        row_gene=str(rows[index].get("gene")),
+                        resolved_gene=str(item.get("gene")),
+                        message=f"{item.get('gene')} has a curator's version; {spelling} was not updated",
                     ))
                 continue
             if _annotation_rank(item) < _annotation_rank(rows[index]):
@@ -2559,22 +2573,8 @@ async def _persist_retried_annotations(
     incoming = [item.model_dump() for item in pipeline_result(result).annotations]
     outcomes: List[RunRetryOutcome] = []
     store = http_request.app.state.run_store
-    curator_owned: set[str] = set()
-    if kind == "no_result":
-        # Checked again now: a curator may have saved since the retry was
-        # accepted, and a curator's version is never re-checked automatically.
-        stored_now = await store.get_run(run_id)
-        if stored_now is None:
-            raise RuntimeError("Run not found")
-        current = AnnotationResult(**stored_now)
-        await ensure_annotation_tumor_types(current, store, run_id)
-        curated, unknown = await recheck_blocked_genes(current, store)
-        if unknown & {row.get("gene") for row in stored_now.get("annotations") or []
-                      if _normalized_retry_token(row.get("gene")) in set(targets.values())}:
-            raise RuntimeError(_CURATION_UNCHECKED_DETAIL)
-        curator_owned = {_normalized_retry_token(gene) for gene in curated}
 
-    def merge(stored: Dict[str, Any]) -> Dict[str, Any]:
+    def merge(stored: Dict[str, Any], curator_owned: Collection[str]) -> Dict[str, Any]:
         outcomes.clear()
         # The tumor context is merged under the same row lock as the rows.
         return _merge_retried_annotations(
@@ -2582,12 +2582,63 @@ async def _persist_retried_annotations(
             tumor_types=result.annotation_tumor_types, curator_owned=curator_owned,
         )
 
-    merged = await store.merge_run_result(
-        run_id, merge, sync_genes_annotated=True,
-    )
+    if getattr(store, "get_curated_overrides", None) is None:
+        # A store without curation (e.g. the benchmark store): nothing is curated.
+        merged = await store.merge_run_result(
+            run_id, lambda stored: merge(stored, ()), sync_genes_annotated=True,
+        )
+    else:
+        merged = await _merge_retry_unless_curated(store, run_id, result, incoming, targets, merge)
     if merged is None:
         raise RuntimeError("Run not found")
     return outcomes
+
+
+async def _merge_retry_unless_curated(
+    store: Any,
+    run_id: str,
+    result: AnnotationResult,
+    incoming: List[Dict[str, Any]],
+    targets: Dict[str, str],
+    merge: Callable[[Dict[str, Any], Collection[str]], Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Write a retry's rows in the same transaction that checks, with a locking
+    read, which of them a curator owns NOW (RunStore.merge_run_result_unless_curated):
+    a curator's save is either seen and its gene left unchanged, or it waits for
+    this write. Both the tumor type a row is served with and the one the retry
+    would give it are checked. Fails (nothing written) when a target row's tumor
+    context is unknown, or when the store can't make the check part of the write."""
+    guarded = getattr(store, "merge_run_result_unless_curated", None)
+    if guarded is None:
+        raise RuntimeError("This run store can't write a retry without checking curator edits")
+    target_rows = set(targets.values())
+    # Rows saved before annotation_tumor_types existed: resolved before the lock.
+    saved = await store.get_run(run_id)
+    if saved is None:
+        return None
+    resolved = AnnotationResult(**saved)
+    await ensure_annotation_tumor_types(resolved, store, run_id)
+
+    def override_keys(stored: Dict[str, Any]) -> List[Tuple[str, str]]:
+        context = {**resolved.annotation_tumor_types, **(stored.get("annotation_tumor_types") or {})}
+        keys: List[Optional[Tuple[str, str]]] = []
+        for row in stored.get("annotations") or []:
+            gene = row.get("gene")
+            if _normalized_retry_token(gene) not in target_rows:
+                continue
+            if gene not in context:
+                raise RuntimeError(_CURATION_UNCHECKED_DETAIL)
+            keys.append(gene_override_key(gene, context[gene]))
+        for item in incoming:
+            gene = item.get("gene")
+            keys.append(gene_override_key(gene, result.annotation_tumor_types.get(gene)))
+            keys.append(gene_override_key(gene, context.get(gene)))
+        return [key for key in keys if key]
+
+    def mutate(stored: Dict[str, Any], curated: set) -> Dict[str, Any]:
+        return merge(stored, {_normalized_retry_token(key) for key, _ in curated})
+
+    return await guarded(run_id, mutate, override_keys, sync_genes_annotated=True)
 
 
 def _run_retry_request(
@@ -2818,12 +2869,10 @@ async def retry_run_annotations(
     stored = await store.get_run(run_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Run not found")
-    # A curator's version is never re-checked automatically (the page is told
-    # per gene by recheck_allowed); this is the server's own check.
-    curator_owned = (
-        await _recheck_blocked(store, run_id, stored, request.inputs)
-        if request.kind == "no_result" else set()
-    )
+    # A curator's version is never retried automatically, whatever the kind (the
+    # page is told per gene by recheck_allowed). Checked again, atomically, when
+    # the result is written (_merge_retry_unless_curated).
+    curator_owned = await _recheck_blocked(store, run_id, stored, request.inputs)
     retry_inputs, targets = await _retry_preflight(
         store, run_id, stored, request.inputs, request.kind, curator_owned=curator_owned,
     )
