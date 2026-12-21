@@ -21,6 +21,7 @@ function geneAnnotation(overrides = {}) {
     supporting_quotes: [],
     clinical_actionability: null,
     quality_flags: [],
+    curated: false, // the server always says (GeneAnnotation.curated)
     ...overrides,
   };
 }

@@ -23,6 +23,7 @@ function geneAnnotation(overrides = {}) {
     quality_flags: [],
     retrieved_pmids: [],
     retrieval_count: 0,
+    curated: false, // the server always says (GeneAnnotation.curated)
     ...overrides,
   };
 }

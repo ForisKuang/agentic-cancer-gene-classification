@@ -261,26 +261,42 @@ function curationKeys(subject) {
   return subject.type === "gene" ? CURATION_GENE_KEYS : CURATION_FUSION_KEYS;
 }
 
-// How `incoming`, an automatic answer about the record `shown`, may update it:
+// What a server record says about curation: true (a curator's version), false
+// (explicitly not curated), or null when it doesn't say: a partial answer with
+// no `curated` property is never taken to mean "uncurated".
+function curationMark(record) {
+  if (record?.curated === true) return true;
+  return record?.curated === false ? false : null;
+}
+
+// How `incoming`, an automatic answer about the record `shown`, may update it.
+// Decided on the raw server record, before any merge:
 // "current": it is at least as new as anything on screen and may replace it (a
 //   newer curator's version, or a record nobody curated);
-// "revert": an uncurated answer proving the curator's version was reverted;
+// "revert": an answer marked curated: false that proves the curator's version
+//   was reverted (made here, or `polled` shows the version on screen was already
+//   there when it was asked for);
 // "same": the curator's version on screen again: its sections stay as shown, so
 //   missing, null or empty values in a partial answer never clear them;
-// "behind": an older curator's version, an uncurated answer that doesn't prove a
-//   revert (computed before a save, or while overrides couldn't be looked up), or
-//   one older than a save or revert made here: every curation key stays as shown.
+// "behind": an older curator's version, an unmarked answer, an uncurated one that
+//   doesn't prove a revert (computed before a save, or while overrides couldn't be
+//   looked up), or one older than a save or revert made here: every curation key
+//   stays as shown.
+// While a curator's version is shown, only "current" (strictly newer) and
+// "revert" may change what the curator owns; otherwise an answer only adds fields.
 // `polled`: the version on screen when the answer was asked for (shownCuratedVersion).
 // Versions only grow, across reverts too (curation_history).
 function automatedUpdateKind(subject, shown, incoming, polled = null) {
   if (!shown || !incoming) return "current";
   const local = curationState.localVersions.get(curationSubjectId(subject));
-  if (shown.curated && !incoming.curated) {
+  const mark = curationMark(incoming);
+  if (shown.curated && mark !== true) {
+    if (mark === null) return "behind";
     // Reverted here: an uncurated answer is the pipeline version the card waits for.
     if (local?.revertedFrom && local.revertedFrom >= (shown.curation_version || 0)) return "revert";
     return curationRevertConfirmed(subject, shown, incoming, polled) ? "revert" : "behind";
   }
-  const version = incoming.curated ? incoming.curation_version || 0 : 0;
+  const version = mark === true ? incoming.curation_version || 0 : 0;
   if (local && (version < local.version || (local.revertedFrom && version > 0 && version <= local.revertedFrom))) {
     return "behind";
   }
@@ -291,20 +307,35 @@ function automatedUpdateKind(subject, shown, incoming, polled = null) {
 }
 
 // `merged` (what the path makes of `incoming`, by default `incoming` itself)
-// after the rule above: the record to keep for `shown`.
+// after the rule above: the record to keep for `shown`. `incoming` is the raw
+// server record; `merged` may carry fields of `shown`, which are never taken as
+// the server's word on curation.
 function reconcileAutomatedUpdate(subject, shown, incoming, merged = incoming, polled = null) {
   const kind = automatedUpdateKind(subject, shown, incoming, polled);
   const id = curationSubjectId(subject);
   const local = curationState.localVersions.get(id);
   if (kind === "behind") return withCuratedKeys(subject, shown, merged);
   if (kind === "same") return withCuratorOwnedFields(subject, shown, merged);
-  if (kind === "revert") return restoredPipelineRecord(subject, shown, merged);
+  if (kind === "revert") return restoredPipelineRecord(subject, shown, incoming, merged);
   if (local) {
     // Uncurated content after a local revert is the pipeline version we were waiting for;
     // any current content after a local save is the version we were waiting for.
-    if (!local.revertedFrom || !incoming.curated) curationState.pendingRefresh.delete(id);
+    if (!local.revertedFrom || curationMark(incoming) === false) curationState.pendingRefresh.delete(id);
   }
-  return merged;
+  return shown ? withServerCuration(shown, incoming, merged) : merged;
+}
+
+// `merged` with the curation metadata and server-owned flags (recheck_allowed)
+// of the server's record when it says whether it is curated, deleted where it
+// omits them; an unmarked partial answer leaves those of `shown`.
+function withServerCuration(shown, incoming, merged) {
+  const source = curationMark(incoming) === null ? shown : incoming;
+  const out = { ...merged };
+  CURATION_METADATA_KEYS.forEach((key) => {
+    if (key in source) out[key] = source[key];
+    else delete out[key];
+  });
+  return out;
 }
 
 // For callers with no other merge: a job poll, a fusion-evidence poll, a refresh.
@@ -372,7 +403,7 @@ function shownCuratedVersion(subject, record) {
 // saved original is unavailable the server returns the content as curated.
 function curationRevertConfirmed(subject, shown, incoming, polled) {
   const current = shownCuratedVersion(subject, shown);
-  if (!current || incoming.curated) return false;
+  if (!current || curationMark(incoming) !== false) return false;
   if ((incoming.quality_flags || []).some((flag) => flag.code === "curation_unavailable")) return false;
   // A gene's override is looked up under the tumor context the run gives it.
   if (subject.type === "gene" && !(subject.key in (state.currentResult?.annotation_tumor_types || {}))) return false;
@@ -383,16 +414,20 @@ function curationRevertConfirmed(subject, shown, incoming, polled) {
 }
 
 // The pipeline version after a confirmed revert, remembered like a revert made
-// here so that an older response can't bring the curated content back.
-function restoredPipelineRecord(subject, shown, incoming) {
+// here so that an older response can't bring the curated content back. Rebuilt
+// from the raw server record `incoming`: every curation key, curator-owned field
+// and server-owned flag is the server's, and one it omits is deleted, never
+// carried over from `shown` (or from `merged`, the path's merge of the two).
+function restoredPipelineRecord(subject, shown, incoming, merged = { ...shown, ...incoming }) {
   const { id, version, local } = shownCuratedVersion(subject, shown);
   curationState.localVersions.set(id, {
     version: 0, revertedFrom: Math.max(version, local?.version || 0, local?.revertedFrom || 0),
   });
   curationState.pendingRefresh.delete(id);
-  const restored = { ...shown, ...incoming };
-  curationKeys(subject).forEach((key) => {
-    if (!(key in incoming)) delete restored[key];
+  const restored = { ...merged };
+  new Set([...curationKeys(subject), ...curatorOwnedFields(subject, shown)]).forEach((key) => {
+    if (key in incoming) restored[key] = incoming[key];
+    else delete restored[key];
   });
   return restored;
 }

@@ -1720,12 +1720,15 @@ async function retryFailedAnnotations(kind) {
     const retried = await pollRetriedAnnotationsJob(job.status_url, token);
     // Another run is shown (or another retry started): drop it.
     if (retried === null) return;
-    // Apply only the fully completed retry, matching what the server saved.
+    // Apply only the fully completed retry, matching what the server saved: a
+    // row the server reports it didn't write (retry_outcomes: a curator's
+    // version, a gene the input no longer resolves to) is never merged, whatever
+    // the job returned for it.
     const mismatches = [];
     const merged = mergeRetriedAnnotations(
       state.currentResult.annotations || [],
       retried.annotations,
-      new Set(inputs.map((item) => normalizedRetryToken(item.fusion))),
+      retryTargetsWritten(inputs, retried.outcomes),
       kind,
       mismatches,
     );
@@ -1767,6 +1770,17 @@ async function retryFailedAnnotations(kind) {
     renderAnnotationResult(state.currentResult);
     setMessage(formatRunError(error.message), "error");
   }
+}
+
+// The retried inputs' row keys, less every row (and input) the server reports in
+// `outcomes` as not written.
+function retryTargetsWritten(inputs, outcomes) {
+  const targets = new Set((inputs || []).map((item) => normalizedRetryToken(item.fusion)));
+  (outcomes || []).forEach((outcome) => {
+    targets.delete(normalizedRetryToken(outcome?.row_gene));
+    targets.delete(normalizedRetryToken(outcome?.input));
+  });
+  return targets;
 }
 
 // Resolves to { annotations, outcomes } for the completed retry, or null once

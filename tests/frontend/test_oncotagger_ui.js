@@ -767,8 +767,10 @@ async function test_a_failed_submission_keeps_the_opened_run_rerunnable() {
 // the same curator version: the card and the CSV export keep the curator's lists as
 // they are on screen; only a newer version, a confirmed revert, or a retraction the
 // server reports changes them (reconcileAutomatedUpdate).
-async function curatedEdit(before, after, retracted_pmids) {
-  const { app } = await enrichWhile(curatedPlain(1, before), curatedPlain(1, after), () => {}, retracted_pmids);
+async function curatedEdit(before, after, retracted_pmids, afterVersion = 1) {
+  const { app } = await enrichWhile(
+    curatedPlain(1, before), curatedPlain(afterVersion, after), () => {}, retracted_pmids,
+  );
   const csv = app.annotationResultToCsv(app.shownResult());
   return { linked: linkedByCard(app).SYNPLAIN, csv };
 }
@@ -788,6 +790,20 @@ async function test_a_same_version_answer_listing_another_paper_does_not_add_it(
   const { linked, csv } = await curatedEdit(["90000072"], ["90000071", "90000072"]);
   assert.ok(!linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
   assert.ok(!csv.includes("90000071"), "the CSV export");
+}
+
+// A strictly newer curator version from the server replaces the lists: a paper it
+// removed leaves the card and the export, and one it added appears on both.
+async function test_a_newer_curator_version_removing_a_paper_removes_it() {
+  const { linked, csv } = await curatedEdit(["90000071", "90000072"], ["90000072"], undefined, 2);
+  assert.ok(!linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
+  assert.ok(!csv.includes("90000071") && csv.includes("90000072"), "the CSV export");
+}
+
+async function test_a_newer_curator_version_adding_a_paper_adds_it() {
+  const { linked, csv } = await curatedEdit(["90000072"], ["90000071", "90000072"], undefined, 2);
+  assert.ok(linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000071") && csv.includes("90000072"), "the CSV export");
 }
 
 // Reported retracted: left out on this run's card, but kept in the stored edit
@@ -1086,6 +1102,8 @@ runTests("OncoTagger UI", [
   test_a_failed_submission_keeps_the_opened_run_rerunnable,
   test_a_same_version_answer_missing_a_curated_paper_keeps_it,
   test_a_same_version_answer_listing_another_paper_does_not_add_it,
+  test_a_newer_curator_version_removing_a_paper_removes_it,
+  test_a_newer_curator_version_adding_a_paper_adds_it,
   test_a_paper_reported_retracted_leaves_the_card_but_not_the_stored_edit,
   test_a_confirmed_revert_shows_the_saved_original,
   test_a_confirmed_revert_of_an_edit_saved_here,
