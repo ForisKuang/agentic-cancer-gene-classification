@@ -28,7 +28,16 @@ function loadedSource() {
     "globalThis.curationState = curationState;\nglobalThis.CURATION_POLL = CURATION_POLL;\n";
 }
 
+// Compiled once per process; each app still runs it in a context of its own.
+let appScript = null;
+
+const parsedSelectors = new Map();
 function parseSelector(selector) {
+  if (!parsedSelectors.has(selector)) parsedSelectors.set(selector, parsedSelector(selector));
+  return parsedSelectors.get(selector);
+}
+
+function parsedSelector(selector) {
   const notAttrs = [];
   const sel = selector.trim().replace(/:not\(\[([\w-]+)\]\)/g, (_m, name) => {
     notAttrs.push(name);
@@ -302,7 +311,8 @@ function loadCurationApp({ routes = async () => undefined, auth = { can_curate: 
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
-  new vm.Script(loadedSource(), { filename: "curation+app.js" }).runInContext(sandbox);
+  appScript = appScript || new vm.Script(loadedSource(), { filename: "curation+app.js" });
+  appScript.runInContext(sandbox);
   sandbox.state.auth = { ...sandbox.state.auth, ...auth };
   sandbox.CURATION_POLL.initialDelayMs = 1;
   sandbox.CURATION_POLL.maxDelayMs = 2;

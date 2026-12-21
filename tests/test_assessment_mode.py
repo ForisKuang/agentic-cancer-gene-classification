@@ -1405,3 +1405,61 @@ async def test_failed_second_call_still_counts_both_calls_llm_time(efetch_calls,
     ext = _ext(annotation)
     assert (ext.rationale_status, ext.rationale_attempts) == ("rationale_failed", 2)
     assert annotation.timings_ms["assessment_rationale"] >= 55  # both ~30 ms calls, incl. the failed one
+
+
+# --- what the UI shows: the exact class and the papers ------------------------
+
+
+def _with_subtypes(assessment: GeneAssessment, *subtypes: str) -> GeneAssessment:
+    bucket = assessment.decisions.bucket.model_copy(update={"subtypes": list(subtypes)})
+    return assessment.model_copy(
+        update={"decisions": assessment.decisions.model_copy(update={"bucket": bucket})}
+    )
+
+
+async def _reused(assessment, llm, **kwargs) -> GeneAnnotation:
+    llm.response = {**_GOOD, "citations": ["90000001"]}
+    return await assessment_mode.annotate_gene_from_assessment(
+        gene="SYNTHGENE1", fusions=[], assessment=assessment, in_oncokb=False,
+        cancer_type_prevalence=None, gene_identity=None, **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ("subtypes", "expected"),
+    [(("Ib",), "Ib"), ((), None), (("Ib", "IIa"), None), (("prognostic_marker",), None)],
+)
+async def test_headline_class_is_the_exact_class_or_null(efetch_calls, llm, subtypes, expected):
+    annotation = await _reused(_with_subtypes(_assessment("SYNTHGENE1"), *subtypes), llm)
+    assert _ext(annotation).headline_class == expected  # never derived from the bucket
+
+
+async def test_papers_are_the_fetched_pmids_with_titles(efetch_calls, llm):
+    ext = _ext(await _reused(_assessment("SYNTHGENE1"), llm))
+    assert [p.pmid for p in ext.papers] == ext.fetched_pmids != []
+    assert ext.papers[0].title == f"Synthetic study {ext.papers[0].pmid} of SYNTHGENE tumors"
+
+
+@pytest.mark.parametrize("stored", ["missing", None, "IIa"])
+async def test_cached_row_without_the_class_is_filled_in(efetch_calls, llm, stored):
+    assessment = _with_subtypes(_assessment("SYNTHGENE1"), "Ib")
+    row = (await _reused(assessment, llm)).model_dump()
+    if stored == "missing":  # a row written before both fields existed
+        del row["external_assessment"]["headline_class"], row["external_assessment"]["papers"]
+    else:
+        row["external_assessment"]["headline_class"] = stored
+
+    class Store:
+        async def get_assessment_annotation(self, gene, **key):
+            return {"annotation": row, "updated_at": datetime.now(timezone.utc)}
+
+    async def no_retracted(_annotation):
+        return set()
+
+    annotation = await assessment_mode.reuse_cached_assessment_annotation(
+        gene="SYNTHGENE1", fusions=[], assessment=assessment, tumor_type=None,
+        now=datetime.now(timezone.utc), run_store=Store(), find_retracted=no_retracted,
+    )
+    assert annotation.cache_status == "reused"
+    assert _ext(annotation).headline_class == (stored if stored == "IIa" else "Ib")
+    assert row["external_assessment"].get("headline_class") == (None if stored == "missing" else stored)

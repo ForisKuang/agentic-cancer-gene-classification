@@ -51,6 +51,7 @@ from src.pipeline.selection import select_papers_for_synthesis
 from src.pipeline.synthesis import build_gene_annotation, synthesize_gene_annotation
 
 if TYPE_CHECKING:  # assessment mode is imported lazily, only when enabled
+    from src.models.external_assessment import ExternalEvidence
     from src.models.gene_assessment import GeneAssessment
     from src.pipeline.assessments import AssessmentIndex
 
@@ -527,7 +528,7 @@ async def _annotate_gene(
         if extra_records:
             retrieved = {record.pmid for record in records}
             extra_pmids_added = [r.pmid for r in extra_records if r.pmid not in retrieved]
-            records = _merge_extra_records(records, extra_records)
+            records = merge_extra_records(records, extra_records)
 
         # Composite pre-ranking: sort the deduplicated retrieval pool so the
         # citation selection pass sees the strongest candidates first, and so
@@ -636,7 +637,7 @@ async def _annotate_gene(
         return annotation
 
 
-def _merge_extra_records(
+def merge_extra_records(
     records: List[LiteratureRecord], extra: List[LiteratureRecord]
 ) -> List[LiteratureRecord]:
     """``records`` plus the ``extra`` papers it lacks; a paper in both keeps its
@@ -654,30 +655,37 @@ def _merge_extra_records(
 
 async def _oncotagger_evidence_records(
     assessment: "GeneAssessment",
-) -> Tuple[List[LiteratureRecord], Optional[str]]:
-    """(papers, error) for an EVIDENCE-tier record: its decision-supporting PMIDs
+) -> Tuple[List[LiteratureRecord], "ExternalEvidence"]:
+    """(papers, record) for an EVIDENCE-tier record: its decision-supporting PMIDs
     fetched like assessment mode does (fail_closed efetch; retracted / unknown / abstract-less PMIDs dropped),
-    up to ASSESSMENT_MODE_MAX_PAPERS. A fetch failure is reported, not raised:
-    the gene then gets the plain normal pipeline."""
+    up to ASSESSMENT_MODE_MAX_PAPERS. A fetch failure is reported in the record, not
+    raised: the gene then gets the plain normal pipeline. The record's
+    papers_in_pool is set by the caller, once the gene is annotated."""
+    from src.models.external_assessment import ExternalEvidence
     from src.pipeline import assessment_mode
     from src.pipeline.oncotagger_policy import EVIDENCE_QUERY_TIER
 
+    evidence = ExternalEvidence(producer=assessment.provenance.producer)
     pmids = assessment.supporting_pmids()
     if not pmids:
-        return [], None
+        return [], evidence
+    max_papers = settings.assessment_mode_max_papers
     try:
-        fetched, _tried, _dropped, _unused = await assessment_mode.fetch_assessment_records(
-            pmids, settings.assessment_mode_max_papers
+        fetched, evidence.tried_pmids, evidence.dropped_pmids, _unused = (
+            await assessment_mode.fetch_assessment_records(pmids, max_papers)
         )
     except Exception as exc:  # NCBI outage / malformed response
         logger.warning(
             "OncoTagger evidence for %s could not be fetched: %s", assessment.gene.symbol, exc
         )
-        return [], f"{type(exc).__name__}"
+        evidence.tried_pmids = pmids[: assessment_mode.fetch_window(max_papers)]
+        evidence.error = type(exc).__name__
+        return [], evidence
+    evidence.papers = assessment_mode.external_papers(fetched)
     return [
         record.model_copy(update={"matched_query_tiers": [EVIDENCE_QUERY_TIER]})
         for record in fetched
-    ], None
+    ], evidence
 
 
 def _oncotagger_evidence_flag(
@@ -934,9 +942,9 @@ async def run_pipeline(
                         oncokb_lookup=oncokb_lookup,
                     )
                 else:
-                    extra_records, evidence_error = None, None
+                    extra_records, evidence = None, None
                     if evidence_assessment is not None:
-                        extra_records, evidence_error = await _oncotagger_evidence_records(
+                        extra_records, evidence = await _oncotagger_evidence_records(
                             evidence_assessment
                         )
                     annotation = await _annotate_gene(
@@ -954,10 +962,12 @@ async def run_pipeline(
                         **({"extra_records": extra_records} if extra_records else {}),
                     )
                     if evidence_assessment is not None:
+                        evidence.papers_in_pool = annotation.extra_pmids_added is not None
+                        annotation.external_evidence = evidence.model_dump()
                         annotation.quality_flags = [
                             *annotation.quality_flags,
                             _oncotagger_evidence_flag(
-                                evidence_assessment, extra_records or [], evidence_error,
+                                evidence_assessment, extra_records or [], evidence.error,
                                 annotation.citations, annotation.extra_pmids_added,
                             ),
                         ]

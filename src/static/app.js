@@ -84,6 +84,13 @@ const state = {
     allowedDomains: [],
   },
   enrichmentByGene: new Map(),
+  // run id -> gene -> Set of PMIDs the server confirmed as retracted for that run
+  // (see knownRetractions). Kept for the session, so going back to a run keeps them.
+  retractionsByRun: new Map(),
+  // Bumped whenever a retraction is learned, so shownResult() derives again.
+  retractionsVersion: 0,
+  // job_id -> run_id: a job's progress renders and its completed result are one run.
+  runAliases: new Map(),
   // Breakpoint fields from the most recent submission, keyed by the exact
   // fusion string as submitted (matches GeneAnnotation.fusions entries) —
   // needed by the on-demand /v1/fusion-context lookup, since breakpoint
@@ -229,7 +236,7 @@ function uiTrack() {
 
 // Shared context for one annotation's card and everything inside it.
 function geneTrackContext(annotation, surface, displayPosition) {
-  const position = (state.currentResult?.annotations || []).indexOf(annotation);
+  const position = (shownResult()?.annotations || []).indexOf(annotation);
   return {
     surface, subject_kind: "gene", subject_id: annotation.gene, tab: state.resultsViewMode,
     position: position < 0 ? null : position, display_position: displayPosition,
@@ -521,6 +528,7 @@ function clearQueue() {
 
 function clearResults() {
   invalidateFusionEvidenceJobs();
+  invalidateEnrichments();
   invalidateAnnotationRetryJobs();
   resetFusionEvidenceSections();
   resetGeneIndexFilters();
@@ -982,7 +990,7 @@ function exportTarget(rawFormat) {
   // The format <select> always holds csv/json/pdf; anything else is read as
   // its default first option, JSON (as the lock treated it before).
   const format = ["csv", "json", "pdf"].includes(rawFormat) ? rawFormat : "json";
-  const result = state.currentResult;
+  const result = shownResult();
   if (!result) return null;
   const hasFusionRows = Boolean(result.fusion_evidence?.length);
   const hasGenes = Boolean(result.annotations?.length);
@@ -1053,11 +1061,11 @@ async function runAnnotation() {
   }
 
   invalidateFusionEvidenceJobs();
+  invalidateEnrichments();
   invalidateAnnotationRetryJobs();
   resetFusionEvidenceSections();
   resetGeneIndexFilters();
   state.currentRunInputs = annotationInputs.map((item) => ({ ...item }));
-  state.openedRunId = null;
 
   // Collapse the expanded batch sidebar so results have room
   document.body.classList.remove("batch-active");
@@ -1097,7 +1105,8 @@ async function runAnnotation() {
     }
 
     const job = await response.json();
-    await pollAnnotationJob(job.status_url);
+    // The opened saved run stays rerunnable until this run replaces it.
+    await pollAnnotationJob(job.status_url, { onFirstStatus: () => { state.openedRunId = null; } });
     // This page started the run, so the signed-in user owns it.
     state.canModifyRun = true;
     startFusionEvidenceJob(annotationInputs, state.currentResult?.run_id).catch((error) => {
@@ -1113,7 +1122,10 @@ async function runAnnotation() {
   }
 }
 
-async function pollAnnotationJob(statusUrl) {
+// `onFirstStatus` runs just before the job's first status replaces the run on
+// screen; until then that run stays as it is.
+async function pollAnnotationJob(statusUrl, { onFirstStatus = () => {} } = {}) {
+  let firstStatus = true;
   while (true) {
     const response = await fetch(statusUrl);
     if (!response.ok) {
@@ -1126,8 +1138,17 @@ async function pollAnnotationJob(statusUrl) {
     // Progress renders carry the job_id as run_id; the completed result has
     // the real run_id. Adopt it as the same OpenEvidence run before the
     // completed result is first rendered, so its timed-out/failed keys stay.
-    if (status.result?.run_id) adoptOpenEvidenceRunId(status.job_id, status.result.run_id);
+    if (status.result?.run_id) {
+      adoptOpenEvidenceRunId(status.job_id, status.result.run_id);
+      adoptRunId(status.job_id, status.result.run_id);
+    }
 
+    // Until now the previous run was still on screen and could be expanded.
+    if (firstStatus) {
+      invalidateEnrichments();
+      onFirstStatus();
+    }
+    firstStatus = false;
     const partial = reconcileAnnotationResult(state.currentResult, status.result || {
       run_id: status.job_id,
       timestamp: "",
@@ -1462,10 +1483,15 @@ function retryableErrorAnnotations(annotations) {
 // "No result" rows without an error are genes the pipeline could not ground.
 // Re-check them with force_refresh, since a cached low-evidence result would
 // just repeat itself.
+// `annotations`: as shown (shownResult), so a gene whose last citation a learned
+// retraction hid is included; the server strips it from the saved run too. Not
+// when that citation was a curator's: the list is the curator's to change, the
+// saved pipeline row still has a result, and the server would reject the re-check.
 function recheckNoResultAnnotations(annotations) {
-  return (annotations || []).filter(
-    (annotation) => annotation.insufficient_evidence && !annotation.error,
-  );
+  const stored = new Map((state.currentResult?.annotations || []).map((annotation) => [annotation.gene, annotation]));
+  return (annotations || []).filter((annotation) => isRetryEligible(annotation, "noresult") &&
+    (!annotation.curated_fields?.includes("citations") ||
+      (stored.get(annotation.gene) || annotation).insufficient_evidence));
 }
 
 // Same normalization as the server's _normalized_retry_token.
@@ -1541,8 +1567,10 @@ function rowHasGeneIdentity(row) {
 
 // `mismatches` collects { rowGene, message } for target rows left unchanged:
 // the retried input now resolves to a different gene, to none, or no usable
-// result came back for it.
-function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches = []) {
+// result came back for it. Rows are judged as shown in `run`, the server's as
+// stored without their retracted papers.
+function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches = [], run = currentRunKey()) {
+  const eligible = (row) => isRetryEligible(shownAnnotation(row, run), kind);
   const merged = [...(existing || [])];
   const updated = new Set();
   (incoming || []).forEach((annotation) => {
@@ -1552,7 +1580,7 @@ function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches =
     if (blank && !keys.size && targets.size === 1) keys = new Set(targets);
     const matches = [];
     merged.forEach((row, index) => {
-      if (keys.has(normalizedRetryToken(row.gene)) && isRetryEligible(row, kind)) matches.push(index);
+      if (keys.has(normalizedRetryToken(row.gene)) && eligible(row)) matches.push(index);
     });
     if (!matches.length) return;
     const [first, ...rest] = matches;
@@ -1575,14 +1603,14 @@ function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches =
       });
       return;
     }
-    if (annotationRank(annotation) < annotationRank(merged[first])) return;
+    if (annotationRank(annotation) < annotationRank(shownAnnotation(merged[first], run))) return;
     const resolvedInputs = mergedResolvedInputs(merged[first], annotation);
     merged[first] = resolvedInputs.length
       ? { ...annotation, resolved_inputs: resolvedInputs }
       : annotation;
     updated.add(normalizedRetryToken(rowGene));
     rest.reverse().forEach((index) => {
-      if (annotationRank(merged[index]) <= annotationRank(annotation)) merged.splice(index, 1);
+      if (annotationRank(shownAnnotation(merged[index], run)) <= annotationRank(annotation)) merged.splice(index, 1);
     });
   });
   // Every target row still waiting for a result says why it wasn't updated,
@@ -1590,7 +1618,7 @@ function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches =
   const reported = new Set(mismatches.map(({ rowGene }) => normalizedRetryToken(rowGene)));
   merged.forEach((row) => {
     const key = normalizedRetryToken(row.gene);
-    if (!targets.has(key) || updated.has(key) || reported.has(key) || !isRetryEligible(row, kind)) return;
+    if (!targets.has(key) || updated.has(key) || reported.has(key) || !eligible(row)) return;
     mismatches.push({
       rowGene: row.gene,
       message: `${row.gene}: no usable result was returned; not updated`,
@@ -1630,10 +1658,10 @@ function annotationRetryJobIsStale(token) {
 
 async function retryFailedAnnotations(kind) {
   if (!state.currentResult || !state.canModifyRun || state.annotationRetryStatus === "running") return;
-  const annotations = state.currentResult.annotations || [];
+  const shown = shownResult().annotations || [];
   const targets = kind === "noresult"
-    ? recheckNoResultAnnotations(annotations)
-    : retryableErrorAnnotations(annotations);
+    ? recheckNoResultAnnotations(shown)
+    : retryableErrorAnnotations(shown);
   const inputs = retryInputsForAnnotations(targets, state.currentRunInputs);
   const runId = state.currentResult.run_id;
   if (!inputs.length || !runId) return;
@@ -1690,6 +1718,11 @@ async function retryFailedAnnotations(kind) {
       }
     });
     state.annotationRetryNotes = notes;
+    // A retried gene's pending enrichment is about the row it just replaced.
+    const unchanged = new Set(merged);
+    (state.currentResult.annotations || []).forEach((annotation) => {
+      if (!unchanged.has(annotation)) state.enrichmentByGene.delete(annotation.gene);
+    });
     state.currentResult = {
       ...state.currentResult,
       annotations: merged,
@@ -1829,47 +1862,389 @@ async function pollFusionEvidenceJob(
   }
 }
 
-function mergeAnnotations(existing, enriched) {
+// Enrichment adds to genes already shown; it never adds a gene. `polled` is the
+// curated version on screen when the response was asked for (shownCuratedVersion).
+// Both inputs and the output are records as kept in state, never shownResult()'s.
+// `retracted`: the response's retracted_pmids ({ gene: [pmid] }).
+function mergeAnnotations(existing, enriched, polled = null, retracted = {}) {
   const byGene = new Map((existing || []).map((annotation) => [annotation.gene, annotation]));
   (enriched || []).forEach((annotation) => {
     const previous = byGene.get(annotation.gene);
-    const merged = { ...(previous || {}), ...annotation };
+    if (!previous) return;
+    const reported = new Set((retracted[annotation.gene] || []).map(String));
+    annotation = completeCuratedPaperFields(previous, annotation, reported);
+    if (previous.external_assessment) {
+      const subject = geneCurationSubject(annotation);
+      byGene.set(annotation.gene, curationRevertConfirmed(subject, previous, annotation, polled)
+        ? restoredPipelineRecord(subject, previous, annotation)
+        : fillReusedVerdict(previous, annotation, reported));
+      return;
+    }
+    const merged = keepReportedCuratedPapers(
+      previous, keepExternalEvidence(previous, { ...previous, ...annotation }, annotation),
+      reported);
     // A response computed before a curator save here must not undo it.
     byGene.set(annotation.gene, reconcileCuratedRecord(geneCurationSubject(annotation), previous, merged));
   });
   return Array.from(byGene.values()).sort((a, b) => a.gene.localeCompare(b.gene));
 }
 
+// A partial response must not erase a curated field. A null precedent is
+// authoritative only when the server reports every previous paper retracted.
+function completeCuratedPaperFields(previous, incoming, retracted) {
+  if (!previous.curated || !incoming.curated ||
+      (previous.curation_version || 0) !== (incoming.curation_version || 0)) return incoming;
+  const completed = { ...incoming };
+  (previous.curated_fields || []).forEach((section) => {
+    const field = CURATED_PAPER_FIELDS[section];
+    if (!field || incoming[field] != null) return;
+    const pmids = previous.clinical_actionability?.pmids || [];
+    const confirmedEmpty = field === "clinical_actionability" && incoming[field] === null &&
+      pmids.length > 0 && pmids.every((pmid) => retracted.has(String(pmid)));
+    if (!confirmedEmpty) completed[field] = previous[field];
+  });
+  return completed;
+}
+
+// A reused OncoTagger verdict only gains the lazy fields still missing here;
+// nothing shown is replaced. Retracted papers are left out by shownResult(), and a
+// confirmed curator revert is handled before this (see mergeAnnotations).
+function fillReusedVerdict(previous, incoming, retracted = new Set()) {
+  const filled = { ...previous };
+  const curated = new Set([...(previous.curated_fields || []), ...(incoming.curated_fields || [])]);
+  ["supporting_quotes", "evidence_cards", ...lazyAnnotationFields].forEach((field) => {
+    if (curated.has(field)) return;
+    const missing = Array.isArray(filled[field]) ? !filled[field].length : !hasFieldValue(filled, field);
+    if (missing && incoming[field] !== undefined) filled[field] = incoming[field];
+  });
+  if (previous.curated && incoming.curated &&
+      (previous.curation_version || 0) === (incoming.curation_version || 0)) {
+    (previous.curated_fields || []).forEach((section) => {
+      const field = CURATED_PAPER_FIELDS[section];
+      if (field && field in incoming) filled[field] = incoming[field];
+    });
+    return keepReportedCuratedPapers(previous, filled, retracted);
+  }
+  return filled;
+}
+
+// Run identity. A job's progress renders carry its job_id as run_id until its
+// completed result brings the real run_id: one run, whose retractions carry over.
+// A rerun or a new submission is a new job, so a different run. A result without
+// an id has no identity: nothing is remembered for it, and an enrichment response
+// is filtered only with its own retractions (see mergeAnnotations).
+function canonicalRunId(id) {
+  return id ? state.runAliases.get(id) || id : null;
+}
+
+function runKey(result) {
+  return canonicalRunId(result?.run_id);
+}
+
+function currentRunKey() {
+  return runKey(state.currentResult);
+}
+
+function adoptRunId(jobId, runId) {
+  if (!jobId || !runId || jobId === runId) return;
+  state.runAliases.set(jobId, runId);
+  const learned = state.retractionsByRun.get(jobId);
+  state.retractionsByRun.delete(jobId);
+  learned?.forEach((pmids, gene) => rememberRetractions(runId, { [gene]: [...pmids] }));
+}
+
+// Adds confirmed retractions ({ gene: [pmid] }) to those known for `run`, the run
+// they were learned for. They are never forgotten, and never apply to another run.
+// True when one of them is new.
+function rememberRetractions(run, byGene) {
+  const key = canonicalRunId(run);
+  if (!key || !byGene) return false;
+  if (!state.retractionsByRun.has(key)) state.retractionsByRun.set(key, new Map());
+  const genes = state.retractionsByRun.get(key);
+  let added = false;
+  Object.entries(byGene).forEach(([gene, pmids]) => {
+    const known = genes.get(gene) || new Set();
+    if ((pmids || []).every((pmid) => known.has(pmid))) return;
+    genes.set(gene, new Set([...known, ...pmids]));
+    added = true;
+  });
+  if (added) state.retractionsVersion += 1;
+  return added;
+}
+
+function knownRetractions(run, gene) {
+  return state.retractionsByRun.get(canonicalRunId(run))?.get(gene) || new Set();
+}
+
+// state.currentResult keeps each run's records as received and merged: nothing in
+// state is ever filtered, and merges and reconciliation only read those records.
+// What is shown, exported or prefilled in the curation editor is derived here
+// only: the records without the papers confirmed retracted for their own run.
+// A view is the record itself when it lists none, and is cached, so the same
+// record keeps the same view until a retraction is learned for its run.
+const shownAnnotationViews = new WeakMap();
+const shownResultViews = new WeakMap();
+
+function shownAnnotation(annotation, run) {
+  const retracted = knownRetractions(run, annotation?.gene);
+  if (!annotation || !retracted.size) return annotation;
+  const key = `${canonicalRunId(run)}|${[...retracted].sort().join(",")}`;
+  const cached = shownAnnotationViews.get(annotation);
+  if (cached?.key === key) return cached.view;
+  const view = withoutRetractedPapers(annotation, retracted);
+  shownAnnotationViews.set(annotation, { key, view });
+  return view;
+}
+
+function shownResult(result = state.currentResult) {
+  if (!result) return result;
+  const run = runKey(result);
+  const cached = shownResultViews.get(result);
+  if (cached && cached.run === run && cached.version === state.retractionsVersion) return cached.view;
+  const annotations = (result.annotations || []).map((annotation) => shownAnnotation(annotation, run));
+  const view = annotations.every((annotation, index) => annotation === result.annotations[index])
+    ? result : { ...result, annotations };
+  shownResultViews.set(result, { run, version: state.retractionsVersion, view });
+  return view;
+}
+
+// The browser's strip_retracted_pmids_from_annotation (src/pipeline/result_sanitizer.py),
+// plus what apply_override (src/pipeline/curation.py) does for curated content. A new
+// field that lists papers belongs in both; tests/test_frontend_oncotagger_ui.py compares
+// them. Returns `annotation` itself when it lists none of the `retracted` papers.
+function withoutRetractedPapers(annotation, retracted) {
+  if (!annotation || !retracted.size) return annotation;
+  const gone = (pmid) => retracted.has(String(pmid));
+  const next = { ...annotation };
+  let changed = false;
+  const keep = (target, field, isGone) => {
+    if (!Array.isArray(target[field])) return;
+    const left = target[field].filter((item) => !isGone(item));
+    if (left.length === target[field].length) return;
+    target[field] = left;
+    changed = true;
+  };
+  const byPmid = (item) => gone(item.pmid);
+  ["citations", "retrieved_pmids"].forEach((field) => keep(next, field, gone));
+  ["supporting_quotes", "evidence_cards", "retrieval_ranking"].forEach((field) => keep(next, field, byPmid));
+
+  if (annotation.clinical_actionability) {
+    const actionability = { ...annotation.clinical_actionability };
+    keep(actionability, "pmids", gone);
+    // A score component rests on all its papers, so it goes with any of them.
+    keep(actionability, "score_components", (component) => (component.pmids || []).some(gone));
+    keep(actionability, "evidence", byPmid);
+    // A curator's precedent is not shown once none of its papers is left.
+    next.clinical_actionability = actionability.curated && !actionability.pmids?.length ? null : actionability;
+  }
+
+  ["external_assessment", "external_evidence"].forEach((field) => {
+    if (!annotation[field]) return;
+    const record = { ...annotation[field] };
+    const obtained = uniqueValues([...(record.fetched_pmids || []), ...(record.papers || []).map((paper) => paper.pmid)]);
+    ["fetched_pmids", "unused_pmids"].forEach((list) => keep(record, list, gone));
+    keep(record, "papers", byPmid);
+    if (Array.isArray(record.levels)) {
+      record.levels = record.levels.map((item) => {
+        const level = { ...item };
+        keep(level, "supporting_ids", (source) => source.type === "pmid" && gone(source.id));
+        return level;
+      });
+    }
+    const dropped = obtained.filter(gone).map((pmid) => ({ pmid, reason: "retracted" }));
+    if (dropped.length) record.dropped_pmids = [...(record.dropped_pmids || []), ...dropped];
+    next[field] = record;
+  });
+
+  next.quality_flags = (annotation.quality_flags || [])
+    .map((flag) => newerEvidenceFlagWithoutPapers(flag, retracted)).filter(Boolean);
+  if (!changed && next.quality_flags.every((flag, index) => flag === annotation.quality_flags[index])
+    && next.quality_flags.length === (annotation.quality_flags || []).length) return annotation;
+  explainRetractions(annotation, next, gone);
+  return next;
+}
+
+// Adds the flags the server adds for papers missing from `next`.
+function explainRetractions(annotation, next, gone) {
+  const flag = (code, label, detail) => {
+    if (next.quality_flags.some((item) => item.code === code)) return;
+    next.quality_flags.push({ code, label, severity: "critical", detail });
+  };
+  const cited = (annotation.citations || []).filter(gone).sort();
+  if (cited.length) {
+    flag("retracted_citations_removed", "Retracted citations removed", `Removed retracted PMID(s): ${cited.join(", ")}.`);
+  }
+  if (cited.length && !next.citations.length) {
+    next.insufficient_evidence = true;
+    flag("no_verified_citations", "No verified citations",
+      "All previously cited PMIDs were removed by the retraction guard.");
+  }
+  // A curator made the call, so it is not undetermined.
+  if (curatedCall(annotation) !== null) next.insufficient_evidence = false;
+  const sections = new Set(annotation.curated_fields || []);
+  const curated = uniqueValues([
+    ...(sections.has("citations") ? annotation.citations || [] : []),
+    ...["evidence_cards", "supporting_quotes"]
+      .flatMap((field) => (sections.has(field) ? annotation[field] || [] : [])).map((item) => item.pmid),
+    ...(sections.has("therapeutic_precedent") ? annotation.clinical_actionability?.pmids || [] : []),
+  ]).filter(gone).sort();
+  if (curated.length) {
+    flag("curated_retracted_pmids_removed", "Retracted PMIDs removed from curated content",
+      `Removed retracted PMID(s) from the curator's version: ${curated.join(", ")}.`);
+  }
+}
+
+// This flag's text lists papers, which the card links. Only papers already known
+// to be retracted are taken out of it. Null when none is left.
+function newerEvidenceFlagWithoutPapers(flag, retracted) {
+  if (flag.code !== "newer_pipeline_evidence") return flag;
+  const pmids = curationNewerPmids(flag);
+  const kept = pmids.filter((pmid) => !retracted.has(pmid));
+  if (kept.length === pmids.length) return flag;
+  return kept.length ? { ...flag, detail: flag.detail.replace(pmids.join(", "), kept.join(", ")) } : null;
+}
+
+// The paper lists of a curator's edit, by the section that sets them.
+const CURATED_PAPER_FIELDS = {
+  citations: "citations", evidence_cards: "evidence_cards", supporting_quotes: "supporting_quotes",
+  therapeutic_precedent: "clinical_actionability",
+};
+
+// A curator's edit coming back (same version) is stored as the server sends it,
+// except that a paper the server removed and reported retracted in this response
+// is kept in the stored record: shownResult() leaves it out for this run only, and
+// the edit can still be carried into another run (reconcileCuratedRecord) with
+// every paper that run has not learned is retracted. Anything else the server
+// removed stays removed, and anything it supplies is kept.
+function keepReportedCuratedPapers(previous, merged, retracted) {
+  const sameEdit = previous.curated && merged.curated &&
+    (merged.curation_version || 0) === (previous.curation_version || 0);
+  if (!sameEdit || !retracted.size) return merged;
+  const kept = { ...merged };
+  (previous.curated_fields || []).forEach((section) => {
+    const field = CURATED_PAPER_FIELDS[section];
+    if (!field) return;
+    kept[field] = field === "clinical_actionability"
+      ? precedentWithReported(previous[field], merged[field], retracted)
+      : listWithReported(previous[field], merged[field], retracted, PAPERS_OF[field]);
+  });
+  return kept;
+}
+
+const pmidPapers = (pmid) => [String(pmid)];
+const itemPapers = (item) => [String(item?.pmid)];
+const componentPapers = (component) => (component?.pmids || []).map(String);
+const PAPERS_OF = { citations: pmidPapers, evidence_cards: itemPapers, supporting_quotes: itemPapers };
+
+// `server`'s list plus the items of `previous` it lacks whose papers are in
+// `retracted`, in `previous`'s order where the two agree.
+function listWithReported(previous, server, retracted, papersOf) {
+  if (!Array.isArray(previous)) return server;
+  const supplied = Array.isArray(server) ? server : [];
+  const key = (item) => JSON.stringify(papersOf(item));
+  const suppliedKeys = new Set(supplied.map(key));
+  const restored = previous.filter((item) => !suppliedKeys.has(key(item)) &&
+    papersOf(item).some((pmid) => retracted.has(pmid)));
+  if (!restored.length) return server;
+  const out = [];
+  const used = new Set();
+  previous.forEach((item) => {
+    if (restored.includes(item)) {
+      out.push(item);
+      return;
+    }
+    const match = supplied.find((candidate) => !used.has(candidate) && key(candidate) === key(item));
+    if (match) {
+      out.push(match);
+      used.add(match);
+    }
+  });
+  supplied.forEach((item) => { if (!used.has(item)) out.push(item); });
+  return out;
+}
+
+// The same rule for a curator's precedent, which the server drops once none of its
+// papers is left.
+function precedentWithReported(previous, server, retracted) {
+  if (!previous) return server;
+  const base = server || { ...previous, pmids: [], evidence: [], score_components: [] };
+  const next = {
+    ...base,
+    pmids: listWithReported(previous.pmids, base.pmids, retracted, pmidPapers),
+    evidence: listWithReported(previous.evidence, base.evidence, retracted, itemPapers),
+    score_components: listWithReported(previous.score_components, base.score_components, retracted, componentPapers),
+  };
+  if (!server && !next.pmids?.length) return server;
+  return ["pmids", "evidence", "score_components"].every((field) => next[field] === base[field]) ? server : next;
+}
+
+// An evidence-only gene's record and flag survive a response without them.
+function keepExternalEvidence(previous, merged, incoming) {
+  if (!previous.external_evidence || incoming.external_evidence) return merged;
+  const flags = (previous.quality_flags || []).filter((flag) => flag.code === EXTERNAL_EVIDENCE_FLAG);
+  return { ...merged, quality_flags: [...(merged.quality_flags || []), ...flags] };
+}
+
 function canEnrichAnnotation(annotation) {
   return annotation && !annotation.insufficient_evidence && annotation.gene;
 }
 
-async function enrichAnnotationOnDemand(annotation, label = "details") {
-  if (!canEnrichAnnotation(annotation)) return null;
-  if (state.enrichmentByGene.has(annotation.gene)) {
-    return state.enrichmentByGene.get(annotation.gene);
-  }
-
-  const promise = submitAnnotationEnrichment(annotation, label).finally(() => {
-    state.enrichmentByGene.delete(annotation.gene);
-  });
-  state.enrichmentByGene.set(annotation.gene, promise);
-  return promise;
+// Opening another run, or retrying this gene, forgets the pending request: its
+// response is about an annotation that is no longer shown, so it is dropped.
+function invalidateEnrichments() {
+  state.enrichmentByGene = new Map();
 }
 
-async function submitAnnotationEnrichment(annotation, label) {
+// A request belongs to the run on screen when it is made. Its response is stale
+// whenever another run is shown, even if that run's job took the screen back
+// without invalidating anything (a saved run opened while a job polls).
+async function enrichAnnotationOnDemand(annotation, label = "details") {
+  if (!canEnrichAnnotation(annotation)) return null;
+  const { gene } = annotation;
+  const run = currentRunKey();
+  const sameRun = () => canonicalRunId(run) === currentRunKey();
+  const pending = state.enrichmentByGene.get(gene);
+  if (pending && canonicalRunId(pending.run) === currentRunKey()) return pending.promise;
+
+  const request = { run };
+  const stale = () => state.enrichmentByGene.get(gene) !== request || !sameRun();
+  state.enrichmentByGene.set(gene, request);
+  request.promise = submitAnnotationEnrichment(annotation, label, stale, run)
+    .catch((error) => {
+      if (stale()) return null;
+      throw error;
+    })
+    .finally(() => {
+      if (!stale()) state.enrichmentByGene.delete(gene);
+    });
+  return request.promise;
+}
+
+// Redraws the run on screen, and an open curation editor, after a retraction was
+// learned for that run.
+function showLearnedRetractions() {
+  renderAnnotationResult(state.currentResult);
+  const session = openCuratedSession();
+  if (session) renderCurationStatus(session, curationById("curation-status"));
+}
+
+// Resolves to null, changing nothing, once `stale()`.
+async function submitAnnotationEnrichment(annotation, label, stale = () => false, run = currentRunKey()) {
   const localBackend = elements.annotateLocalBackend.value || undefined;
   const body = { annotations: [annotation] };
   if (localBackend) body.local_backend = localBackend;
   // Lets the server apply this gene's tumor-scoped curator override to the result.
   const tumorTypes = state.currentResult?.annotation_tumor_types || {};
   if (tumorTypes[annotation.gene]) body.tumor_types = { [annotation.gene]: tumorTypes[annotation.gene] };
+  // Lets the server find a curated OncoTagger verdict's pipeline version.
+  if (annotation.external_assessment && state.currentResult?.run_id) body.run_id = state.currentResult.run_id;
 
   const response = await fetch("/v1/annotate/enrichment/jobs", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  if (stale()) return null;
   if (!response.ok) {
     let detail = response.statusText;
     const text = await response.text();
@@ -1883,19 +2258,35 @@ async function submitAnnotationEnrichment(annotation, label) {
   }
 
   const job = await response.json();
-  const enriched = await pollAnnotationEnrichmentJob(job.status_url, annotation.gene);
+  const enriched = await pollAnnotationEnrichmentJob(job.status_url, annotation.gene, stale, run);
+  if (stale()) return null;
   setMessage(`${annotation.gene} ${label} enriched.`, "info");
   return enriched;
 }
 
-async function pollAnnotationEnrichmentJob(statusUrl, gene) {
+// `run`: the run the request was made for, which its retractions are learned for
+// even when another run is on screen by the time they arrive.
+async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false, run = currentRunKey()) {
   while (true) {
+    if (stale()) return null;
+    const subject = geneCurationSubject({ gene });
+    const polled = shownCuratedVersion(subject, findCurationRecord(subject));
     const response = await fetch(statusUrl);
     if (!response.ok) {
+      if (stale()) return null;
       throw new Error(response.statusText || "Unable to load enrichment job status");
     }
     const status = await response.json();
+    // A confirmed retraction counts for the run it was asked for, stale or not;
+    // staleness only decides whether the annotations are merged.
+    const learned = rememberRetractions(run, status.retracted_pmids);
+    const shownRunLearned = learned && canonicalRunId(run) === currentRunKey();
+    if (stale()) {
+      if (shownRunLearned) showLearnedRetractions();
+      return null;
+    }
     if (status.status === "failed") {
+      if (shownRunLearned) showLearnedRetractions();
       throw new Error(status.error || "Enrichment job failed");
     }
 
@@ -1903,12 +2294,13 @@ async function pollAnnotationEnrichmentJob(statusUrl, gene) {
     if (annotations.length) {
       state.currentResult = {
         ...state.currentResult,
-        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations),
+        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations, polled, status.retracted_pmids || {}),
       };
     }
 
+    if (shownRunLearned) showLearnedRetractions();
+    else if (status.status === "complete") renderAnnotationResult(state.currentResult);
     if (status.status === "complete") {
-      renderAnnotationResult(state.currentResult);
       return annotations.find((annotation) => annotation.gene === gene) || annotations[0] || null;
     }
 
@@ -1994,12 +2386,14 @@ async function loadSharedRun() {
       state.fusionEvidenceStatus = "complete";
     }
     invalidateFusionEvidenceJobs();
+    invalidateEnrichments();
     invalidateAnnotationRetryJobs();
     resetFusionEvidenceSections();
     resetGeneIndexFilters();
+    // A run opened again keeps the retractions learned for it before (shownResult).
     state.currentResult = result;
     state.openedRunId = result.run_id || sharedRunId;
-    renderAnnotationResult(result);
+    renderAnnotationResult(state.currentResult);
     syncRerunControls();
     setMessage("Shared run restored.", "info");
   } catch (error) {
@@ -2049,7 +2443,7 @@ async function rerunSavedRun(runId, forceRefresh = false) {
   clearMessage();
   setMessage(forceRefresh ? "Rerunning this run with refreshed results..." : "Rerunning this run...", "info");
 
-  let started = false;
+  let replaced = false;
   try {
     const response = await fetch(`/v1/runs/${encodeURIComponent(runId)}/rerun`, {
       method: "POST",
@@ -2068,19 +2462,23 @@ async function rerunSavedRun(runId, forceRefresh = false) {
     }
 
     const job = await response.json();
-    started = true;
-    invalidateFusionEvidenceJobs();
-    invalidateAnnotationRetryJobs();
-    resetFusionEvidenceSections();
-    resetGeneIndexFilters();
     const inputs = job.fusions || [];
-    inputs.forEach((item) => {
-      if (item.fusion) state.lastInputsByFusion[item.fusion] = item;
+    // The opened run stays as it is until the rerun's first status replaces it.
+    const result = await pollAnnotationJob(job.status_url, {
+      onFirstStatus: () => {
+        replaced = true;
+        invalidateFusionEvidenceJobs();
+        invalidateAnnotationRetryJobs();
+        resetFusionEvidenceSections();
+        resetGeneIndexFilters();
+        inputs.forEach((item) => {
+          if (item.fusion) state.lastInputsByFusion[item.fusion] = item;
+        });
+        state.currentRunInputs = inputs.map((item) => ({ ...item }));
+        state.fusionEvidenceStatus = null;
+        state.currentResult = null;
+      },
     });
-    state.currentRunInputs = inputs.map((item) => ({ ...item }));
-    state.fusionEvidenceStatus = null;
-    state.currentResult = null;
-    const result = await pollAnnotationJob(job.status_url);
     state.openedRunId = result?.run_id || null;
     // The new run belongs to the caller, so (like a fresh submission) they
     // may retry its failed lookups without a GET /v1/runs/{id}/access check.
@@ -2101,8 +2499,8 @@ async function rerunSavedRun(runId, forceRefresh = false) {
     }
     setMessage("Rerun complete. Review fields before exporting.", "info");
   } catch (error) {
-    if (!started) {
-      // Rejected before a job started: the opened run is still shown intact.
+    if (!replaced) {
+      // Failed before the rerun's first status: the opened run is still shown intact.
       updateExportState();
       elements.shareRun.disabled = !state.currentResult?.run_id;
     }
@@ -2545,13 +2943,16 @@ function switchResultsView(mode) {
   elements.tabFusionEvidenceView.classList.toggle("active", mode === "fusion");
   elements.tabNoResultView.classList.toggle("active", mode === "noresult");
 
-  const allAnnotations = state.currentResult.annotations || [];
+  const shown = shownResult();
+  const allAnnotations = shown.annotations || [];
   const visibleAnnotations = allAnnotations.filter((a) => !a.insufficient_evidence);
   const hiddenAnnotations = allAnnotations.filter((a) => a.insufficient_evidence);
-  applyResultsViewMode(visibleAnnotations, hiddenAnnotations, state.currentResult.fusion_evidence || []);
+  applyResultsViewMode(visibleAnnotations, hiddenAnnotations, shown.fusion_evidence || []);
 }
 
-function renderAnnotationResult(result) {
+// `result` is a run's records as kept in state; what is drawn is shownResult(result).
+function renderAnnotationResult(raw) {
+  const result = shownResult(raw);
   syncOpenEvidenceRun(result.run_id);
   uiTrack().setRunScope(result.run_id);
   const allAnnotations = result.annotations || [];
@@ -2652,7 +3053,9 @@ function applyResultsViewMode(visibleAnnotations, hiddenAnnotations, fusionEvide
     if (submittedNote) card.querySelector(".annotation-heading").appendChild(submittedNote);
     const cacheBadge = renderCacheBadge(annotation);
     if (cacheBadge) card.querySelector(".cache-badge-slot").appendChild(cacheBadge);
-    card.querySelector(".status-line-slot").appendChild(renderStatusLine(annotation));
+    const external = renderExternalVerdict(annotation);
+    card.querySelector(".status-line-slot").appendChild(renderStatusLine(annotation, external));
+    external?.notes.forEach((note) => card.querySelector(".status-line-slot").appendChild(note));
     const curationPanel = renderCurationPanel(geneCurationSubject(annotation), annotation);
     if (curationPanel) card.querySelector(".status-line-slot").appendChild(curationPanel);
 
@@ -2772,11 +3175,26 @@ function renderNoResultView(hiddenAnnotations) {
           </span>
         </div>
       </header>
-      <div class="field-row field-row-highlight">
-        <span class="field-row-label">Reason</span>
-        <div class="field-row-value">${escapeHtml(reason)}</div>
-      </div>
     `;
+    // An OncoTagger verdict stands even when ACGC has no result of its own.
+    const external = renderExternalVerdict(annotation);
+    if (external) {
+      const status = document.createElement("div");
+      status.className = "status-line";
+      if (annotation.external_assessment) {
+        status.appendChild(renderStatusValue(annotation, "cancer_associated", "Cancer associated"));
+      }
+      external.tags.forEach((tag) => status.appendChild(tag));
+      if (status.children.length) card.appendChild(status);
+      external.notes.forEach((note) => card.appendChild(note));
+    }
+    const reasonRow = document.createElement("div");
+    reasonRow.className = "field-row field-row-highlight";
+    reasonRow.innerHTML = `
+      <span class="field-row-label">Reason</span>
+      <div class="field-row-value">${escapeHtml(reason)}</div>
+    `;
+    card.appendChild(reasonRow);
     const retryNote = state.annotationRetryNotes.get(normalizedRetryToken(annotation.gene));
     if (retryNote) {
       const noteRow = document.createElement("div");
@@ -3416,6 +3834,181 @@ function aliasMatchNoticeHtml(evidenceCard) {
   `;
 }
 
+// ---------------------------------------------------------------------------
+// OncoTagger (assessment mode): whose verdict this is, and its papers
+// ---------------------------------------------------------------------------
+// annotation.external_assessment: OncoTagger's verdict was reused; ACGC only
+//   read its papers and wrote the summary.
+// annotation.external_evidence: OncoTagger only contributed papers; the verdict
+//   is ACGC's, so OncoTagger's class is neither sent nor shown.
+// Both are absent for every other gene and for older saved runs, which then
+// render exactly as before.
+
+const EXTERNAL_EVIDENCE_FLAG = "oncotagger_evidence_context";
+// Generic badges that say less clearly what renderExternalVerdict shows.
+const EXTERNAL_VERDICT_FLAGS = new Set([
+  "external_assessment_used",
+  "assessment_disagreement",
+  "assessment_rationale_incomplete",
+  EXTERNAL_EVIDENCE_FLAG,
+]);
+const ACGC_READING_REASONS = {
+  acgc_reading_finds_no_cancer_association: "ACGC read the same papers and found no link to cancer.",
+  acgc_reading_finds_evidence_insufficient:
+    "ACGC read the same papers and found the evidence for a cancer link too weak or too sparse.",
+  acgc_reading_finds_cancer_association: "ACGC read the same papers and found a link to cancer.",
+};
+
+function externalProducerName(record) {
+  const producer = String(record.producer || "").trim();
+  return producer.toLowerCase() === "oncotagger" ? "OncoTagger" : producer || "External assessment";
+}
+
+// [{ pmid, title }]. Records saved before `papers` existed only list PMIDs;
+// their titles come from the evidence cards when those are loaded.
+function externalPaperList(annotation, record) {
+  if (Array.isArray(record.papers)) return record.papers.filter((paper) => paper?.pmid);
+  const titles = new Map((annotation.evidence_cards || []).map((card) => [card.pmid, card.title]));
+  return (record.fetched_pmids || []).map((pmid) => ({ pmid, title: titles.get(pmid) || "" }));
+}
+
+// Why ACGC has not checked a reused verdict, or null when it has.
+function externalNotCheckedReason(annotation, record) {
+  const name = externalProducerName(record);
+  if (record.rationale_status === "pmid_fetch_failed") {
+    return `${name}'s papers could not be fetched from PubMed, so ACGC has not checked this verdict.`;
+  }
+  if (!externalPaperList(annotation, record).length) {
+    return `None of ${name}'s papers could be used, so ACGC has not checked this verdict.`;
+  }
+  if (record.rationale_status && record.rationale_status !== "complete") {
+    return "ACGC could not finish reading the papers, so it has not checked this verdict.";
+  }
+  return null;
+}
+
+function externalTag(text, kind) {
+  const tag = document.createElement("span");
+  tag.className = `review-badge ${kind}`;
+  tag.textContent = text;
+  return tag;
+}
+
+function externalNote(text) {
+  const note = document.createElement("p");
+  note.className = "external-verdict-note";
+  note.textContent = text;
+  return note;
+}
+
+// { tags, notes } for an OncoTagger gene, or null. Shared by the Results and
+// No result cards: tags go beside the cancer-associated verdict, notes below.
+function renderExternalVerdict(annotation) {
+  const curatorCall = curatedCall(annotation) !== null;
+  const record = annotation.external_assessment;
+  if (!record) {
+    if (!annotation.external_evidence) return null;
+    // After an error there is no verdict; after a curator's call it isn't ACGC's.
+    const acgcVerdict = !annotation.error && !curatorCall;
+    return { tags: acgcVerdict ? [externalTag("Verdict by ACGC", "context")] : [], notes: [] };
+  }
+
+  const name = externalProducerName(record);
+  const exactClass = String(record.headline_class || "").trim();
+  const notChecked = externalNotCheckedReason(annotation, record);
+  const tags = [];
+  const notes = [];
+  if (curatorCall) {
+    const verdict = formatFieldValue(record.cancer_relevant, "boolean");
+    tags.push(externalTag(
+      `${name} verdict was ${verdict}${exactClass ? ` (${exactClass})` : ""}`, "external-verdict past",
+    ));
+  } else {
+    tags.push(externalTag(exactClass ? `${name} ${exactClass}` : name, "external-verdict"));
+  }
+  const credits = [curatorCall ? "" : `Verdict by ${name}`, notChecked ? "" : "Summary by ACGC"].filter(Boolean);
+  if (credits.length) notes.push(externalNote(credits.join(" · ")));
+
+  if (notChecked) {
+    tags.push(externalTag("Not checked by ACGC", "quality-warning"));
+    notes.push(externalNote(notChecked));
+    return { tags, notes };
+  }
+  // `disagreement` is also true when no paper or citation could be verified;
+  // only ACGC's own reading of the papers is a disagreement.
+  const reasons = (record.disagreement_reasons || []).filter((reason) =>
+    String(reason).startsWith("acgc_reading_")
+  );
+  if (reasons.length) {
+    const warning = document.createElement("div");
+    warning.className = "external-disagreement";
+    warning.setAttribute("role", "note");
+    const title = document.createElement("strong");
+    title.textContent = "ACGC's reading disagrees";
+    warning.appendChild(title);
+    const texts = reasons.map((reason) => ACGC_READING_REASONS[reason] || "ACGC read the same papers differently.");
+    if (!curatorCall) texts.push(`The verdict shown is still ${name}'s.`);
+    const detail = document.createElement("p");
+    detail.textContent = [...new Set(texts)].join(" ");
+    warning.appendChild(detail);
+    notes.push(warning);
+  }
+  return { tags, notes };
+}
+
+// "Papers from OncoTagger (n)", at the top of Supporting Evidence, or null.
+function renderExternalPapers(annotation) {
+  const evidenceOnly = !annotation.external_assessment;
+  const record = annotation.external_assessment || annotation.external_evidence;
+  if (!record) return null;
+  const name = externalProducerName(record);
+  const papers = externalPaperList(annotation, record);
+
+  const block = document.createElement("div");
+  block.className = "external-papers";
+  const label = document.createElement("span");
+  label.className = "field-label";
+  label.textContent = `Papers from ${name} (${papers.length})`;
+  block.appendChild(label);
+
+  if (!papers.length) {
+    const tried = evidenceOnly ? record.tried_pmids : record.supplied_pmids;
+    block.appendChild(externalNote(
+      record.error || record.rationale_status === "pmid_fetch_failed"
+        ? `Fetching ${name}'s papers from PubMed failed. They may exist; they were not read.`
+        : tried?.length
+          ? `None of ${name}'s papers could be used (not found in PubMed, retracted or without an abstract).`
+          : `${name} lists no supporting paper for this gene.`
+    ));
+    return block;
+  }
+  if (evidenceOnly && record.papers_in_pool === false) {
+    block.appendChild(externalNote("Fetched, but not used for this result: ACGC finished the gene without them."));
+  }
+  const list = document.createElement("ul");
+  list.className = "external-paper-list";
+  const cited = new Set(annotation.citations || []);
+  papers.forEach((paper) => {
+    const item = document.createElement("li");
+    item.appendChild(makePubMedLink(String(paper.pmid)));
+    const title = document.createElement("span");
+    title.className = "external-paper-title";
+    title.textContent = paper.title || "Title not available";
+    item.appendChild(title);
+    if (evidenceOnly && cited.has(paper.pmid)) item.appendChild(externalTag("Cited", "high"));
+    list.appendChild(item);
+  });
+  block.appendChild(list);
+  return block;
+}
+
+// The stored text of an unchecked verdict quotes the assessor's internal rule.
+// `text` may come from elsewhere, e.g. an override that has no rationale.
+function rationaleForDisplay(annotation, text) {
+  const rule = annotation?.external_assessment?.bucket_rule;
+  return rule && typeof text === "string" ? text.replaceAll(` (${rule})`, "") : text;
+}
+
 function renderSupportingEvidence(annotation) {
   const quotes = annotation.supporting_quotes || [];
   const citations = annotation.citations || [];
@@ -3425,7 +4018,9 @@ function renderSupportingEvidence(annotation) {
 
   // Curators get the section (and its Edit evidence control) even when empty.
   const editEvidence = curationEditButton(geneCurationSubject(annotation), "evidence", "Edit evidence");
-  if (!quotes.length && !citations.length && !evidenceCards.length && !count && !editEvidence) return null;
+  const externalPapers = renderExternalPapers(annotation);
+  const hasOwnEvidence = quotes.length || citations.length || evidenceCards.length || count;
+  if (!hasOwnEvidence && !editEvidence && !externalPapers) return null;
 
   const section = document.createElement("div");
   section.className = "supporting-evidence";
@@ -3438,6 +4033,8 @@ function renderSupportingEvidence(annotation) {
   headingRow.appendChild(heading);
   if (editEvidence) headingRow.appendChild(editEvidence);
   section.appendChild(headingRow);
+  if (externalPapers) section.appendChild(externalPapers);
+  if (!hasOwnEvidence && !editEvidence) return section;
 
   // Total retrieved PMIDs — collapsible
   if (count > 0) {
@@ -4730,7 +5327,10 @@ function populateFieldDisplay(display, annotation, field, type) {
       return;
     }
   }
-  display.textContent = formatFieldValue(annotation[field], type);
+  const value = field === "cancer_association_rationale"
+    ? rationaleForDisplay(annotation, annotation[field])
+    : annotation[field];
+  display.textContent = formatFieldValue(value, type);
 }
 
 function hasFieldValue(annotation, field) {
@@ -4924,22 +5524,29 @@ function renderClinicalActionabilityBreakdown(actionability, abstractByPmid) {
 
 // Compact Yes/No status for the two booleans curators check first —
 // plain colored text next to the header, not a form field.
-function renderStatusLine(annotation) {
+function renderStatusValue(annotation, field, label) {
+  const value = annotation[field];
+  const text = value === null || value === undefined ? "—" : value ? "Yes" : "No";
+  const item = document.createElement("span");
+  item.className =
+    "status-value " +
+    (value === true ? "status-yes" : value === false ? "status-no" : "status-unknown");
+  item.textContent = `${label}: ${text}`;
+  return item;
+}
+
+// `external`: renderExternalVerdict's result, whose tags sit beside the verdict.
+function renderStatusLine(annotation, external = null) {
   const wrapper = document.createElement("div");
   wrapper.className = "status-line";
 
   for (const [field, label] of statusFields) {
-    const value = annotation[field];
-    const text = value === null || value === undefined ? "—" : value ? "Yes" : "No";
-    const item = document.createElement("span");
-    item.className =
-      "status-value " +
-      (value === true ? "status-yes" : value === false ? "status-no" : "status-unknown");
-    item.textContent = `${label}: ${text}`;
+    const item = renderStatusValue(annotation, field, label);
     const curatorSet = field === "cancer_associated" ? renderCuratorSetTag(annotation) : null;
     if (curatorSet) item.appendChild(curatorSet);
     wrapper.appendChild(item);
     if (field === "cancer_associated") {
+      external?.tags.forEach((tag) => wrapper.appendChild(tag));
       const editCall = curationCallEditButton(geneCurationSubject(annotation), annotation);
       if (editCall) wrapper.appendChild(editCall);
     }
@@ -4948,6 +5555,7 @@ function renderStatusLine(annotation) {
   (annotation.quality_flags || []).forEach((flag) => {
     // Curation flags show in the curation panel; the call's flag as its tag.
     if (CURATION_FLAG_CODES.has(flag.code) || flag.code === CURATOR_CALL_FLAG) return;
+    if (external && EXTERNAL_VERDICT_FLAGS.has(flag.code)) return;
     const badge = document.createElement("span");
     const severity = ["info", "warning", "critical"].includes(flag.severity)
       ? flag.severity
@@ -5010,14 +5618,14 @@ async function exportCsv(target = exportTarget("csv")) {
     return;
   }
   if (target !== "gene-csv") return;
-  const blob = new Blob([annotationResultToCsv(state.currentResult)], {
+  const blob = new Blob([annotationResultToCsv(shownResult())], {
     type: "text/csv;charset=utf-8",
   });
   downloadBlob(blob, "annotation_results.csv");
 }
 
 function exportJson() {
-  const payload = state.currentView === "benchmark" ? state.currentBenchmark : state.currentResult;
+  const payload = state.currentView === "benchmark" ? state.currentBenchmark : shownResult();
   if (!payload) return;
   const filename = state.currentView === "benchmark" ? "benchmark_report.json" : "results.json";
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -5027,7 +5635,7 @@ function exportJson() {
 }
 
 function exportPdf() {
-  const payload = state.currentView === "benchmark" ? state.currentBenchmark : state.currentResult;
+  const payload = state.currentView === "benchmark" ? state.currentBenchmark : shownResult();
   if (!payload) return;
   const filename = state.currentView === "benchmark" ? "benchmark_report.pdf" : "annotation_results.pdf";
   downloadBlob(buildPdfBlob(buildPdfLines(payload)), filename);

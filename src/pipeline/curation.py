@@ -56,7 +56,7 @@ from src.pipeline.normalization import (
     split_fusion,
     split_input_tumor_types,
 )
-from src.pipeline.result_sanitizer import strip_retracted_pmids_from_annotation
+from src.pipeline.result_sanitizer import annotation_reference_pmids, strip_retracted_pmids_from_annotation
 
 logger = logging.getLogger(__name__)
 
@@ -295,6 +295,8 @@ def apply_override(
 
     curated_pmids = set(payload_pmids(payload))
     removed = sorted(curated_pmids & retracted)
+    # Every listed paper the check confirmed, curated or not, is removed and reported.
+    stripped = set(annotation_reference_pmids(curated)) & retracted
     if retracted:
         strip_retracted_pmids_from_annotation(curated, retracted)
     actionability = curated.clinical_actionability
@@ -302,6 +304,8 @@ def apply_override(
         # Every curator-verified precedent was retracted: drop the 1.0-confidence
         # card rather than show it unsupported (the critical flag explains why).
         curated.clinical_actionability = None
+    curated.retracted_pmids = pipeline.retracted_pmids | stripped
+    curated.curated_retracted_pmids = stripped
     if removed:
         _add_flag(curated.quality_flags, _curated_retracted_flag(removed))
     if payload.cancer_associated is not None:
@@ -475,6 +479,12 @@ def _gene_key(annotation: GeneAnnotation, tumor_type: Optional[str]) -> Optional
         return normalize_subject_key(GENE, annotation.gene), normalize_tumor_type(tumor_type)
     except ValueError:
         return None
+
+
+def flag_curation_unavailable(annotation: GeneAnnotation) -> GeneAnnotation:
+    """`annotation`, a pipeline original, shown without its override because that
+    could not be looked up."""
+    return _flag_gene_unavailable(annotation)
 
 
 def _flag_gene_unavailable(annotation: GeneAnnotation) -> GeneAnnotation:

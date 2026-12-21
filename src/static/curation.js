@@ -201,6 +201,8 @@ function curationUrl(subject, suffix = "", params = {}) {
 
 // The record in `result` with exactly this subject identity, or null (e.g.
 // the same gene shown under another tumor context).
+// The record as kept in state: for merges, reconciliation and saves. What the
+// editor shows comes from shownCurationRecord.
 function findCurationRecord(subject, result = state.currentResult) {
   if (subject.type === "fusion_partner") {
     return curationState.partnerViews.get(curationSubjectId(subject))?.record || null;
@@ -210,6 +212,11 @@ function findCurationRecord(subject, result = state.currentResult) {
   return (result[curationRecordList(subject.type)] || []).find(
     (item) => curationSubjectId(curationRecordSubject(subject.type, item, result)) === id
   ) || null;
+}
+
+// The record as shown on the card (shownResult): what the editor starts from.
+function shownCurationRecord(subject) {
+  return findCurationRecord(subject, shownResult());
 }
 
 // Replaces the displayed record for exactly this subject. Returns false (and
@@ -255,6 +262,46 @@ function reconcileCuratedRecord(subject, existing, incoming) {
     else delete merged[key];
   });
   return merged;
+}
+
+// The curated version of `record` on screen, with any save or revert made here;
+// null when it isn't curated.
+function shownCuratedVersion(subject, record) {
+  if (!record?.curated) return null;
+  const id = curationSubjectId(subject);
+  return { id, version: record.curation_version || 0, local: curationState.localVersions.get(id) };
+}
+
+// Whether `incoming`, an uncurated enrichment response for the curated `shown`
+// record, proves that the override was reverted. The server looks overrides up
+// when it answers, so it does if the version on screen was already there when the
+// poll was sent (`polled`) and is still the same. Anything else (a save made here
+// since, a failed override lookup, an unknown tumor context) may only be stale.
+// When the saved original is unavailable the server returns the content as curated.
+function curationRevertConfirmed(subject, shown, incoming, polled) {
+  const current = shownCuratedVersion(subject, shown);
+  if (!current || incoming.curated) return false;
+  if ((incoming.quality_flags || []).some((flag) => flag.code === "curation_unavailable")) return false;
+  if (!(subject.key in (state.currentResult?.annotation_tumor_types || {}))) return false;
+  // Reverted here: this is the pipeline version the card is waiting for.
+  if (current.local?.revertedFrom && current.local.revertedFrom >= current.version) return true;
+  return Boolean(polled) && polled.id === current.id && polled.version === current.version &&
+    polled.local === current.local;
+}
+
+// The pipeline version after a confirmed revert, remembered like a revert made
+// here so that an older response can't bring the curated content back.
+function restoredPipelineRecord(subject, shown, incoming) {
+  const { id, version, local } = shownCuratedVersion(subject, shown);
+  curationState.localVersions.set(id, {
+    version: 0, revertedFrom: Math.max(version, local?.version || 0, local?.revertedFrom || 0),
+  });
+  curationState.pendingRefresh.delete(id);
+  const restored = { ...shown, ...incoming };
+  CURATION_GENE_KEYS.forEach((key) => {
+    if (!(key in incoming)) delete restored[key];
+  });
+  return restored;
 }
 
 // Guards a whole incoming annotation result (e.g. an annotation job poll)
@@ -495,7 +542,7 @@ function getCurationSession(subject, focus) {
   const id = curationSubjectId(subject);
   let session = curationState.sessions.get(id);
   if (!session) {
-    session = createCurationSession(subject, findCurationRecord(subject), focus);
+    session = createCurationSession(subject, shownCurationRecord(subject), focus);
     curationState.sessions.set(id, session);
   } else if (!session.job && !session.draft) {
     // Reopening an untouched session from the other control widens it; once a
@@ -820,6 +867,14 @@ function curationOrderCards(cards, pmids) {
   return pmids.map((pmid) => byPmid.get(pmid) || curationDraftCard({ pmid }));
 }
 
+// The editor shows the rationale as the card does, without OncoTagger's internal
+// rule. Left untouched, the stored text is what gets saved.
+function curationRationaleDraft(session, stored) {
+  const text = stored || "";
+  const shown = rationaleForDisplay(shownCurationRecord(session.subject), text);
+  return { rationale: shown, rationaleShown: shown, rationaleStored: text };
+}
+
 function curationDraftFromJob(session, snapshot, draft) {
   const isGene = session.subject.type === "gene";
   const cards = curationOrderCards((draft.evidence_cards || []).map(curationDraftCard), snapshot.lists.evidence);
@@ -832,11 +887,13 @@ function curationDraftFromJob(session, snapshot, draft) {
   precedent.items.forEach((item) => session.info.set(item.pmid, { title: item.title, abstract: item.abstract }));
   const suggestedCall = typeof draft.cancer_associated === "boolean" ? draft.cancer_associated : null;
   return {
-    rationale: isGene ? draft.cancer_association_rationale || "" : draft.interpretation || "",
+    ...(isGene
+      ? curationRationaleDraft(session, draft.cancer_association_rationale)
+      : { rationale: draft.interpretation || "" }),
     wellSupported: curationDraftSupported(session.subject, draft),
     // Starts at the current call and is saved only if the curator changes it;
     // the re-evaluation's suggested call is offered one click away.
-    ...curationCallDraft(findCurationRecord(session.subject)),
+    ...curationCallDraft(shownCurationRecord(session.subject)),
     suggestedCall,
     cards,
     quotes: (draft.supporting_quotes || []).map((quote) => ({ pmid: quote.pmid, quote: quote.quote || "" })),
@@ -845,10 +902,12 @@ function curationDraftFromJob(session, snapshot, draft) {
 }
 
 function curationDraftFromRecord(session) {
-  const record = findCurationRecord(session.subject) || {};
+  const record = shownCurationRecord(session.subject) || {};
   const isGene = session.subject.type === "gene";
   return {
-    rationale: isGene ? record.cancer_association_rationale || "" : record.interpretation || "",
+    ...(isGene
+      ? curationRationaleDraft(session, record.cancer_association_rationale)
+      : { rationale: record.interpretation || "" }),
     wellSupported: curationDraftSupported(session.subject, record),
     ...curationCallDraft(record),
     suggestedCall: null,
@@ -911,7 +970,8 @@ function curationEditedSections(session) {
   }
   const payload = {};
   if (include.evidence) {
-    payload.cancer_association_rationale = draft.rationale.trim();
+    payload.cancer_association_rationale =
+      draft.rationale === draft.rationaleShown ? draft.rationaleStored : draft.rationale.trim();
     payload.citations = pmids;
     payload.evidence_cards = cards;
     payload.supporting_quotes = draft.quotes
@@ -1328,7 +1388,7 @@ function curationCallEditButton(subject, record) {
 
 function openCurationCallEditor(subject) {
   if (!curationWriteAllowed()) return;
-  const record = findCurationRecord(subject);
+  const record = shownCurationRecord(subject);
   if (!record || curationTumorContextUnresolved(subject, record)) return;
   const initial = curatedCall(record);
   const id = curationSubjectId(subject);
@@ -1944,8 +2004,38 @@ function renderCurationDialog({ focusFirst = false } = {}) {
   }
 }
 
+// PMIDs the gene editor still lists (in its PMID lists, submitted lists or draft)
+// that are confirmed retracted for the run on screen. The draft is the curator's:
+// it is never changed for them, the editor names them instead.
+function retractedInCurationSession(session) {
+  if (session.subject.type !== "gene") return [];
+  const retracted = knownRetractions(currentRunKey(), session.subject.key);
+  if (!retracted.size) return [];
+  const found = new Set();
+  const walk = (value, key) => {
+    if (Array.isArray(value)) value.forEach((item) => walk(item, key));
+    else if (value && typeof value === "object") Object.entries(value).forEach(([name, item]) => walk(item, name));
+    else if (CURATION_PMID_KEYS.has(key) && retracted.has(String(value))) found.add(String(value));
+  };
+  walk({ lists: session.lists, submitted: session.submitted, draft: session.draft });
+  return [...found].sort();
+}
+const CURATION_PMID_KEYS = new Set(["evidence", "precedent", "pmid", "pmids", "citations"]);
+
 function renderCurationStatus(session, node) {
+  const active = document.activeElement;
+  const focusKey = active && node.contains(active) ? curationFocusKey(active) : null;
   const parts = [];
+  const retracted = retractedInCurationSession(session);
+  if (retracted.length) {
+    const several = retracted.length > 1;
+    parts.push(curationEl("p", {
+      className: "curation-error",
+      dataset: { curation: "retracted-in-draft" },
+      text: `PMID${several ? "s" : ""} ${retracted.join(", ")} ${several ? "have" : "has"} been confirmed as retracted ` +
+        `and ${several ? "are" : "is"} still in this draft. Remove ${several ? "them" : "it"} before saving.`,
+    }));
+  }
   const job = session.job;
   if (job && curationJobRunning(session)) {
     parts.push(curationEl("p", { className: "curation-progress", text: CURATION_SUBMITTED_MESSAGE }));
@@ -1967,7 +2057,7 @@ function renderCurationStatus(session, node) {
     }
     if (session.message.preview) {
       const { version, override } = session.message.preview;
-      parts.push(renderCurationOverridePreview(override, version));
+      parts.push(renderCurationOverridePreview(override, version, shownCurationRecord(session.subject), session.subject));
       parts.push(curationButton(`I've reviewed v${version} — keep my draft`, () => {
         session.baseVersion = version;
         session.message = {
@@ -1985,11 +2075,39 @@ function renderCurationStatus(session, node) {
   }
   node.replaceChildren(...parts);
   curationShow(node, parts.length > 0);
+  if (focusKey && !curationFocusByKey(node, focusKey)) curationById("curation-title")?.focus();
 }
 
-// Text-only rendering of another curator's override payload (no HTML).
-function renderCurationOverridePreview(override, version) {
-  const payload = override.payload || {};
+// `payload` without the papers in `retracted`, and the PMIDs that left out.
+function curationPayloadWithout(payload, retracted) {
+  if (!retracted.size) return { payload, removed: [] };
+  const removed = new Set();
+  const kept = (pmid) => {
+    if (!retracted.has(String(pmid))) return true;
+    removed.add(String(pmid));
+    return false;
+  };
+  const next = { ...payload };
+  ["citations", "pmids"].forEach((field) => {
+    if (Array.isArray(payload[field])) next[field] = payload[field].filter(kept);
+  });
+  ["evidence_cards", "supporting_quotes"].forEach((field) => {
+    if (Array.isArray(payload[field])) next[field] = payload[field].filter((item) => kept(item.pmid));
+  });
+  if (payload.therapeutic_precedent) {
+    next.therapeutic_precedent = {
+      ...payload.therapeutic_precedent,
+      precedents: (payload.therapeutic_precedent.precedents || []).filter((item) => kept(item.pmid)),
+    };
+  }
+  return { payload: next, removed: [...removed].sort() };
+}
+
+// Text-only rendering of another curator's override payload (no HTML), without
+// the papers confirmed retracted for the run on screen, as its cards show it.
+function renderCurationOverridePreview(override, version, record, subject = null) {
+  const retracted = subject?.type === "gene" ? knownRetractions(currentRunKey(), subject.key) : new Set();
+  const { payload, removed } = curationPayloadWithout(override.payload || {}, retracted);
   const list = curationEl("dl", { className: "curation-override-preview" });
   const add = (label, value) => {
     if (value === undefined || value === null || value === "") return;
@@ -1999,7 +2117,7 @@ function renderCurationOverridePreview(override, version) {
   const cardLine = (card) =>
     [`PMID ${card.pmid}`, card.evidence_type, card.selected_reason, card.quote ? `“${card.quote}”` : ""]
       .filter(Boolean).join(" — ");
-  add("Rationale", payload.cancer_association_rationale);
+  add("Rationale", rationaleForDisplay(record, payload.cancer_association_rationale));
   add("Interpretation", payload.interpretation);
   if (payload.well_supported !== undefined) add("Well supported", payload.well_supported ? "Yes" : "No");
   if (payload.citations) add("Cited PMIDs", payload.citations.join(", ") || "none");
@@ -2009,11 +2127,13 @@ function renderCurationOverridePreview(override, version) {
   const precedent = payload.therapeutic_precedent;
   if (precedent) {
     add("Precedent summary", precedent.summary || "(none)");
-    if (!(precedent.precedents || []).length) add("Precedent", "Cleared (no therapeutic precedent)");
+    const cleared = !(override.payload.therapeutic_precedent.precedents || []).length;
+    if (cleared) add("Precedent", "Cleared (no therapeutic precedent)");
     (precedent.precedents || []).forEach((item) => add("Precedent", [
       `PMID ${item.pmid}`, (item.therapies || []).join(", "), item.quote ? `“${item.quote}”` : "",
     ].filter(Boolean).join(" — ")));
   }
+  if (removed.length) add("Not shown", `Retracted: PMID ${removed.join(", PMID ")}`);
   return curationEl("section", {
     className: "curation-override-preview-section",
     attrs: { "aria-label": `Content of v${version}` },

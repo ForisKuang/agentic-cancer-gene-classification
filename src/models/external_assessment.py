@@ -1,8 +1,10 @@
-"""Output shape of GeneAnnotation.external_assessment (assessment mode only).
+"""Output shapes of GeneAnnotation.external_assessment and .external_evidence
+(assessment mode only).
 
 Imported only by assessment-mode code, never on the normal (flag-off) path.
-GeneAnnotation stores it as a plain dict excluded from OpenAPI; its schema is
-published in docs/schemas/external-assessment.schema.json.
+GeneAnnotation stores both as plain dicts excluded from OpenAPI; their schemas
+are published in docs/schemas/external-assessment.schema.json and
+docs/schemas/external-evidence.schema.json.
 """
 
 from __future__ import annotations
@@ -40,6 +42,13 @@ class ExternalAssessmentDroppedPMID(BaseModel):
     reason: Literal["not_found_or_no_abstract", "retracted"]
 
 
+class ExternalPaper(BaseModel):
+    """One paper of the producer's that ACGC fetched from PubMed."""
+
+    pmid: str
+    title: str = ""
+
+
 class ExternalAssessment(BaseModel):
     """Provenance-tagged verdict from an external rule-based assessor.
 
@@ -61,6 +70,13 @@ class ExternalAssessment(BaseModel):
     literature_cutoff_date: str
     bucket: str
     bucket_rule: str
+    headline_class: Optional[str] = Field(
+        default=None,
+        description=(
+            "Exact OncoTagger class (e.g. Ib), from decisions.bucket.subtypes. null when the record "
+            "does not carry exactly one; never derived from the bucket."
+        ),
+    )
     cancer_relevant: bool
     actionable: Optional[bool] = None
     actionable_rule: str = ""
@@ -72,6 +88,9 @@ class ExternalAssessment(BaseModel):
     fetched_pmids: List[str] = Field(
         default_factory=list,
         description="Supplied PMIDs fetched from PubMed: the citation checker's retrieved set.",
+    )
+    papers: List[ExternalPaper] = Field(
+        default_factory=list, description="The papers of fetched_pmids, with their PubMed titles."
     )
     dropped_pmids: List[ExternalAssessmentDroppedPMID] = Field(default_factory=list)
     unused_pmids: List[str] = Field(
@@ -124,7 +143,43 @@ class ExternalAssessment(BaseModel):
     disagreement_reasons: List[str] = Field(default_factory=list)
 
 
-def external_assessment_json_schema() -> dict:
-    schema = ExternalAssessment.model_json_schema()
+class ExternalEvidence(BaseModel):
+    """Papers an external producer contributed to a gene whose verdict is ACGC's own.
+
+    Separate from ExternalAssessment, whose presence means the verdict was
+    reused. Deliberately carries no class: ACGC did not adopt it.
+    """
+
+    producer: str
+    tried_pmids: List[str] = Field(
+        default_factory=list,
+        description="The producer's supporting PMIDs ACGC requested from PubMed, in decision order.",
+    )
+    papers: List[ExternalPaper] = Field(
+        default_factory=list, description="The papers obtained from PubMed."
+    )
+    dropped_pmids: List[ExternalAssessmentDroppedPMID] = Field(default_factory=list)
+    error: Optional[str] = Field(
+        default=None, description="Why the PubMed fetch failed (exception type), or null."
+    )
+    papers_in_pool: bool = Field(
+        default=False,
+        description=(
+            "True when the papers joined ACGC's candidate papers for this annotation. False when "
+            "none was obtained, or ACGC finished the gene before that step (e.g. the OncoKB shortcut)."
+        ),
+    )
+
+
+def _json_schema(model: type[BaseModel]) -> dict:
+    schema = model.model_json_schema()
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
     return schema
+
+
+def external_assessment_json_schema() -> dict:
+    return _json_schema(ExternalAssessment)
+
+
+def external_evidence_json_schema() -> dict:
+    return _json_schema(ExternalEvidence)

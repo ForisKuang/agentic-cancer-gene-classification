@@ -313,9 +313,30 @@ For a gene that has a usable record, in either annotation mode:
 
    Rows never collide with normal-mode cache rows.
 
-`external_assessment` appears only on assessment-mode results. To keep the API contract identical
-whether assessment mode is on or off, it is left out of the OpenAPI schema. Its shape is published in
-[`docs/schemas/external-assessment.schema.json`](schemas/external-assessment.schema.json).
+`external_assessment` also carries `headline_class` (the exact OncoTagger class, or `null`; never
+derived from the bucket) and `papers` (the fetched PMIDs with their titles). Its presence means the
+verdict was reused. A gene that only got papers (the evidence tier) has `external_evidence` instead:
+`producer`, `tried_pmids`, `papers`, `dropped_pmids`, `error` and `papers_in_pool`, which is `false`
+when ACGC finished the gene without them (for example the OncoKB shortcut). It carries no class.
+
+A paper found retracted later is removed from `papers` and `fetched_pmids` and listed in
+`dropped_pmids` as `retracted`; `supplied_pmids` / `tried_pmids` still list what was requested.
+
+Both fields appear only on assessment-mode results. To keep the API contract identical whether
+assessment mode is on or off, they are left out of the OpenAPI schema. Their shapes are published in
+[`docs/schemas/external-assessment.schema.json`](schemas/external-assessment.schema.json) and
+[`docs/schemas/external-evidence.schema.json`](schemas/external-evidence.schema.json).
+
+Lazy enrichment (`POST /v1/annotate/enrichment/jobs`) only fills the missing fields of a reused
+verdict, from the same papers; nothing already there is replaced. For both kinds of gene it fetches
+OncoTagger's papers again: one that is now retracted is removed as above, and if any other is missing
+the job fails, the annotation stays as it was and it can be retried. The job status also carries
+`retracted_pmids` (`{gene: [pmid]}`): every paper confirmed as retracted for that gene, whether it was
+OncoTagger's, ACGC's own or a curator's. It is left out when there is none. A failed lookup confirms
+nothing, so it removes nothing. A client that keeps an annotation across responses should remove these
+papers from everything it shows. If the annotation sent carries
+curated content, send the optional `run_id` of its saved run too, so the job can go back to the
+original. Without it the curated sections stay as sent, still marked as curated.
 
 Genes without a usable record go through the normal pipeline unchanged.
 

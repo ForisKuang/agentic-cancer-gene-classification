@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Iterable, List, Set
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 from src.config import settings
 from src.models.schema import (
@@ -41,7 +41,47 @@ def annotation_reference_pmids(annotation: GeneAnnotation) -> List[str]:
         for component in annotation.clinical_actionability.score_components:
             pmids.extend(component.pmids)
         pmids.extend(evidence.pmid for evidence in annotation.clinical_actionability.evidence)
+    for record in (annotation.external_assessment, annotation.external_evidence):
+        if record:
+            pmids.extend(record.get("fetched_pmids") or [])
+            pmids.extend(paper["pmid"] for paper in record.get("papers") or [])
     return _dedupe(pmids)
+
+
+def _without_retracted(record: Optional[Dict[str, Any]], retracted: Set[str]) -> Optional[Dict[str, Any]]:
+    """An external_assessment / external_evidence record without its retracted papers.
+
+    A paper ACGC had obtained moves to dropped_pmids as "retracted", as if it had
+    been retracted when fetched. supplied_pmids / tried_pmids stay: they list what
+    was requested, not evidence.
+    """
+    if not record:
+        return record
+    result = dict(record)
+    obtained = _dedupe([
+        *(record.get("fetched_pmids") or []),
+        *(paper["pmid"] for paper in record.get("papers") or []),
+    ])
+    for key in ("fetched_pmids", "unused_pmids"):
+        if key in record:
+            result[key] = [pmid for pmid in record[key] if pmid not in retracted]
+    if "papers" in record:
+        result["papers"] = [paper for paper in record["papers"] if paper["pmid"] not in retracted]
+    if "levels" in record:
+        result["levels"] = [
+            {
+                **level,
+                "supporting_ids": [
+                    item for item in level.get("supporting_ids") or []
+                    if item["type"] != "pmid" or item["id"] not in retracted
+                ],
+            }
+            for level in record["levels"]
+        ]
+    moved = [{"pmid": pmid, "reason": "retracted"} for pmid in obtained if pmid in retracted]
+    if moved:
+        result["dropped_pmids"] = [*(record.get("dropped_pmids") or []), *moved]
+    return result
 
 
 async def find_retracted_annotation_pmids(annotation: GeneAnnotation) -> Set[str]:
@@ -69,6 +109,8 @@ def strip_retracted_pmids_from_annotation(
     annotation.retrieval_ranking = [
         score for score in annotation.retrieval_ranking if score.pmid not in retracted_pmids
     ]
+    annotation.external_assessment = _without_retracted(annotation.external_assessment, retracted_pmids)
+    annotation.external_evidence = _without_retracted(annotation.external_evidence, retracted_pmids)
 
     if annotation.clinical_actionability:
         actionability = annotation.clinical_actionability

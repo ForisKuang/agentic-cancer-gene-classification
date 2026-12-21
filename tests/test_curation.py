@@ -4,6 +4,7 @@ results are served (cache reuse, fresh runs, shared run links, fusion jobs)."""
 from __future__ import annotations
 
 import copy
+import json
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -1463,3 +1464,215 @@ def test_fusion_rerun_with_another_tumor_type_uses_that_items_override(client, s
     served = {item["tumor_type"]: item for item in client.get("/v1/annotate/run-fe-tt").json()["fusion_evidence"]}
     assert served["NSCLC"]["interpretation"] == "NSCLC curated."
     assert served["LUAD"]["interpretation"] == "LUAD curated."
+
+
+# ---------------------------------------------------------------------------
+# Assessment mode records (SYNTHETIC): served as stored, through every API path
+# ---------------------------------------------------------------------------
+
+_REUSED = {
+    "producer": "oncotagger", "headline_class": "Ib", "cancer_relevant": True,
+    "rationale_status": "complete", "fetched_pmids": ["111"], "acgc_insufficient_evidence": False,
+    "papers": [{"pmid": "111", "title": "Synthetic <b>paper</b>"}],
+    "disagreement": True, "disagreement_reasons": ["acgc_reading_finds_no_cancer_association"],
+}
+_EVIDENCE = {
+    "producer": "oncotagger", "tried_pmids": ["111", "112"],
+    "papers": [{"pmid": "111", "title": "Synthetic paper"}],
+    "dropped_pmids": [{"pmid": "112", "reason": "retracted"}], "error": None, "papers_in_pool": True,
+}
+
+
+def test_external_records_round_trip_through_the_api_and_saved_runs(client, store, monkeypatch):
+    async def fake_run_pipeline(fusions, **_kwargs):
+        return AnnotationResult(
+            run_id="run-ext", timestamp=NOW, fusions_processed=3, genes_annotated=3,
+            annotations=[
+                _pipeline_annotation(external_assessment=_REUSED),
+                _pipeline_annotation(gene="SYNTHGENE2", external_evidence=_EVIDENCE),
+                _pipeline_annotation(gene="SYNTHGENE3"),
+            ],
+        )
+
+    monkeypatch.setattr(main, "run_pipeline", fake_run_pipeline)
+    live = client.post("/v1/annotate", json={"fusions": ["ALK", "SYNTHGENE2", "SYNTHGENE3"]}).json()
+    saved = client.get("/v1/annotate/run-ext").json()
+    for body in (live, saved, store.runs["run-ext"]):
+        reused, evidence, plain = body["annotations"]
+        assert reused["external_assessment"] == _REUSED and "external_evidence" not in reused
+        assert evidence["external_evidence"] == _EVIDENCE and "external_assessment" not in evidence
+        assert "external_evidence" not in plain and "external_assessment" not in plain
+
+    # A curator's call replaces the verdict; the record still says what OncoTagger's was.
+    client.put("/v1/curation/gene/ALK", json={"payload": {"cancer_associated": False}})
+    curated = client.get("/v1/annotate/run-ext").json()["annotations"][0]
+    assert curated["cancer_associated"] is False and curated["curated_fields"] == ["cancer_associated"]
+    assert curated["external_assessment"] == _REUSED
+
+
+@pytest.mark.parametrize("run_id", ["run-ext", "unknown-run", None])
+def test_enrichment_job_keeps_a_reused_verdict_through_curate_and_revert(client, store, monkeypatch, run_id):
+    """A revert while enrichment runs: the job shows the run's original text, or
+    without the run the curated text still marked as curated; never new text."""
+    from src.models.schema import LiteratureRecord
+    from src.pipeline import enrichment
+
+    async def efetch(pmids, _client, **_kwargs):
+        return [LiteratureRecord(pmid=pmid, title="T", abstract="A.") for pmid in pmids]
+
+    async def synthesize(**_kwargs):
+        return {"cancer_associated": False, "gene_class": "Kinase", "citations": [],
+                "cancer_association_rationale": "Regenerated."}
+
+    monkeypatch.setattr(enrichment.literature, "_efetch", efetch)
+    monkeypatch.setattr(enrichment.literature, "_get_ncbi_client", lambda: None)
+    monkeypatch.setattr(enrichment, "synthesize_gene_annotation", synthesize)
+    monkeypatch.setattr(enrichment, "get_msk_genie_prevalence", lambda gene: None)
+
+    original = _pipeline_annotation(gene_class=None, external_assessment=_REUSED)
+    store.runs["run-ext"] = {"run_id": "run-ext", "annotations": [original.model_dump()]}
+    payload = {"cancer_associated": False, "cancer_association_rationale": "Curator's."}
+    client.put("/v1/curation/gene/ALK", json={"payload": payload})
+    on_screen = apply_override(original, _override(payload, tumor_type="")).model_dump()
+    body = {"annotations": [on_screen], **({"run_id": run_id} if run_id else {})}
+    url = client.post("/v1/annotate/enrichment/jobs", json=body).json()["status_url"]
+    enriched = _poll(client, url)["annotations"][0]
+    assert enriched["cancer_associated"] is False and enriched["curated"] is True  # the live override
+    assert enriched["gene_class"] == "Kinase" and enriched["external_assessment"] == _REUSED
+
+    client.delete("/v1/curation/gene/ALK")
+    reverted = client.get(url).json()["annotations"][0]
+    shown = (reverted["cancer_associated"], reverted["cancer_association_rationale"], reverted["curated"])
+    assert shown == ((True, "Pipeline rationale.", False) if run_id == "run-ext" else (False, "Curator's.", True))
+
+
+@pytest.fixture
+def reused_enrichment(monkeypatch):
+    """Enrichment of an OncoTagger verdict whose only paper, 111, is not retracted."""
+    from src.pipeline import enrichment
+
+    async def efetch(pmids, _client, **_kwargs):
+        return [_record(pmid) for pmid in pmids]
+
+    async def synthesize(**_kwargs):
+        return {}
+
+    monkeypatch.setattr(enrichment.literature, "_efetch", efetch)
+    monkeypatch.setattr(enrichment.literature, "_get_ncbi_client", lambda: None)
+    monkeypatch.setattr(enrichment.literature, "find_retracted_pmids", _no_retractions)
+    monkeypatch.setattr(enrichment, "synthesize_gene_annotation", synthesize)
+    monkeypatch.setattr(enrichment, "get_msk_genie_prevalence", lambda gene: None)
+
+
+def test_enrichment_job_reports_a_retraction_only_the_curator_content_has(
+    client, store, monkeypatch, reused_enrichment
+):
+    """222 is a curator's precedent and in no external record, so only the job's
+    retracted_pmids can tell the browser to remove it."""
+    retracted: set = set()
+
+    async def find_retracted(pmids):
+        if retracted == {"down"}:
+            raise ConnectionError("PubMed is down")
+        return retracted & set(pmids)
+
+    monkeypatch.setattr(curation, "find_retracted_pmids", find_retracted)
+    store.overrides[("gene", "ALK", "luad")] = _override(
+        {"therapeutic_precedent": {"precedents": [{"pmid": "222"}]}})
+    original = _pipeline_annotation(external_assessment=_REUSED, retrieved_pmids=["111"])
+    url = client.post("/v1/annotate/enrichment/jobs", json={
+        "annotations": [original.model_dump()], "tumor_types": {"ALK": "LUAD"}}).json()["status_url"]
+
+    for state in (set(), {"down"}):  # nothing to report, or the lookup failed
+        retracted.clear()
+        retracted.update(state)
+        job = _poll(client, url)
+        assert "retracted_pmids" not in job
+        assert job["annotations"][0]["clinical_actionability"]["pmids"] == ["222"]
+
+    retracted.clear()
+    retracted.update({"222", "333"})
+    job = client.get(url).json()
+    (annotation,) = job["annotations"]
+    assert job["retracted_pmids"] == {"ALK": ["222"]}
+    assert annotation["clinical_actionability"] is None and "retracted_pmids" not in annotation
+    assert CURATED_RETRACTED_FLAG in [flag["code"] for flag in annotation["quality_flags"]]
+    assert not annotation["external_assessment"].get("dropped_pmids")
+    schema = client.get("/openapi.json").json()["components"]["schemas"]["EnrichmentJobStatusResponse"]
+    assert not {"retracted_pmids", "tumor_types"} & set(schema["properties"])
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_retraction_removed_from_a_curated_plain_gene_is_reported_in_either_mode(
+    client, store, monkeypatch, fake_enrichment, enabled
+):
+    """The browser keeps a curator's paper lists as stored unless the response says
+    why one is missing, so whatever the override's retraction check removes is
+    reported, assessment mode or not. A gene without an override is reported only
+    in assessment mode, and a failed check removes and reports nothing."""
+    lookup = {"down": False}
+
+    async def find_retracted(pmids):
+        if lookup["down"]:
+            raise ConnectionError("PubMed is down")
+        return {"222"} & set(pmids)
+
+    monkeypatch.setattr(main.settings, "assessment_mode_enabled", enabled)
+    monkeypatch.setattr(curation, "find_retracted_pmids", find_retracted)
+    store.overrides[("gene", "ALK", "")] = _override({"citations": ["222", "444"]}, tumor_type="")
+    url = client.post("/v1/annotate/enrichment/jobs", json={"annotations": [
+        GeneAnnotation(gene="ALK", in_oncokb=True).model_dump(),
+        GeneAnnotation(gene="BRAF", in_oncokb=True).model_dump(),
+    ]}).json()["status_url"]
+    job = _poll(client, url)
+    alk, braf = job["annotations"]
+    assert alk["citations"] == ["444"] and braf["curated"] is False
+    assert job["retracted_pmids"] == {"ALK": ["222"]}
+
+    lookup["down"] = True
+    job = client.get(url).json()
+    assert job["annotations"][0]["citations"] == ["222", "444"]
+    assert "retracted_pmids" not in job
+
+
+def test_an_enrichment_job_read_from_another_pod_keeps_tumor_types_and_retractions(client, store):
+    """Without the tumor type the override would not be found, and the browser would
+    take the uncurated answer for a revert."""
+    store.overrides[("gene", "ALK", "luad")] = _override({"citations": ["333"]})
+    job = main.EnrichmentJobStatusResponse(
+        job_id="j", status="complete", annotations=[_pipeline_annotation(external_assessment=_REUSED)],
+        tumor_types={"ALK": "LUAD"}, retracted_pmids={"ALK": ["222"]},
+    )
+    loaded = main._enrichment_jobs._load(main._enrichment_jobs._dump(job))
+    main._enrichment_jobs.local["j"] = (loaded, float("inf"))
+    served = client.get("/v1/annotate/enrichment/jobs/j").json()
+    assert served["annotations"][0]["curated"] is True and served["annotations"][0]["citations"] == ["333"]
+    assert served["retracted_pmids"] == {"ALK": ["222"]} and "tumor_types" not in served
+
+
+def test_an_enrichment_job_stored_without_its_tumor_context_never_shows_a_revert(client, store):
+    """A job stored before the job kept its tumor types: the poll can't tell which
+    override the gene has, so a reused verdict is marked as such, not as reverted.
+    Genes without an external record are looked up as before."""
+    store.overrides[("gene", "ALK", "luad")] = _override({"citations": ["222"]})
+    store.overrides[("gene", "BRAF", "")] = _override({"citations": ["333"]}, key="BRAF", tumor_type="")
+    job = main.EnrichmentJobStatusResponse(
+        job_id="legacy", status="complete", tumor_types={},
+        annotations=[_pipeline_annotation(external_assessment=_REUSED), _pipeline_annotation(gene="BRAF")],
+    )
+    snapshot = json.loads(main._enrichment_jobs._dump(job))
+    del snapshot["tumor_types"]
+    legacy = main._enrichment_jobs._load(json.dumps(snapshot))
+    assert legacy.tumor_types is None
+    main._enrichment_jobs.local["legacy"] = (legacy, float("inf"))
+    alk, braf = client.get("/v1/annotate/enrichment/jobs/legacy").json()["annotations"]
+    assert alk["curated"] is False and alk["citations"] == ["111"]
+    assert CURATION_UNAVAILABLE_FLAG in [flag["code"] for flag in alk["quality_flags"]]
+    assert braf["curated"] is True and braf["citations"] == ["333"]
+    assert CURATION_UNAVAILABLE_FLAG not in [flag["code"] for flag in braf["quality_flags"]]
+
+    # Known to have no tumor type: the untyped lookup is the right one, and a revert is real.
+    main._enrichment_jobs.local["legacy"] = (job, float("inf"))
+    alk, braf = client.get("/v1/annotate/enrichment/jobs/legacy").json()["annotations"]
+    assert alk["curated"] is False and not alk["quality_flags"]
+    assert braf["curated"] is True

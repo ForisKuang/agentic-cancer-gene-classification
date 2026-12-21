@@ -801,6 +801,71 @@ textarea {
   color: #8a3b22;
 }
 
+.review-badge.external-verdict {
+  border-color: #b9c6e4;
+  background: #eaf0fb;
+  color: #274690;
+}
+
+/* A verdict a curator has since replaced. */
+.review-badge.external-verdict.past {
+  border-style: dashed;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.external-verdict-note {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.external-disagreement {
+  margin: 0 0 12px;
+  border-left: 3px solid var(--warning);
+  border-radius: 0 6px 6px 0;
+  background: #fff6e0;
+  padding: 8px 12px;
+  font-size: 14px;
+}
+
+.external-disagreement p {
+  margin: 2px 0 0;
+}
+
+.external-papers {
+  margin-bottom: 12px;
+}
+
+.external-papers .external-verdict-note {
+  margin: 4px 0 0;
+}
+
+.external-paper-list {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.external-paper-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.external-paper-list .citation-link,
+.external-paper-list .review-badge {
+  flex-shrink: 0;
+}
+
+.external-paper-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .status-pill {
   display: inline-flex;
   align-items: center;

@@ -866,6 +866,96 @@ async function test_failed_conflict_reload_keeps_expected_version() {
   assert.strictEqual(app.state.currentResult.annotations[0].cancer_association_rationale, "Other.");
 }
 
+// The run on screen learned that PMID 9 is retracted. Another curator's version,
+// reached through the editor's own save, is previewed as that run's cards show it.
+async function test_a_conflict_preview_leaves_out_papers_retracted_for_the_run() {
+  let current = { version: 0, override: null };
+  const app = loadCurationApp({
+    routes: jobRoutes({
+      current: () => current,
+      extra: async (method, url) => (method === "GET" && url === "/v1/annotate/run-1" ? [500, { detail: "down" }] : undefined),
+    }),
+  });
+  render(app, geneResult());
+  await toDraft(app);
+  current = {
+    version: 4,
+    override: {
+      curator_email: "other@x", updated_at: "2026-10-11T00:00:00Z",
+      payload: {
+        citations: ["9", "10"],
+        evidence_cards: [{ pmid: "9", evidence_type: "clinical", selected_reason: "Gone.", quote: "Gone." },
+          { pmid: "10", evidence_type: "review", selected_reason: "Kept.", quote: "Kept." }],
+        supporting_quotes: [{ pmid: "9", quote: "Gone." }],
+        therapeutic_precedent: { summary: "S.", precedents: [{ pmid: "9", therapies: ["x"] }, { pmid: "789", therapies: ["y"] }] },
+      },
+    },
+  };
+  footerButton(app, "save").click();
+  await waitFor(() => byData(app.root("curation-status"), "curation", "reload-conflict").length, "conflict");
+  oneByData(app.root("curation-status"), "curation", "reload-conflict").click();
+  await waitFor(() => byData(app.root("curation-status"), "curation", "conflict-preview").length, "preview");
+  for (const action of ["accept-conflict", "reload-conflict"]) {
+    oneByData(app.root("curation-status"), "curation", action).focus();
+    app.rememberRetractions("run-1", { ALK: [action === "accept-conflict" ? "9" : "11"] });
+    app.showLearnedRetractions();
+    assert.strictEqual(app.document.activeElement, oneByData(app.root("curation-status"), "curation", action));
+  }
+  const shown = oneByData(app.root("curation-status"), "curation", "conflict-preview").querySelectorAll("dd")
+    .map((dd) => dd.textContent);
+  assert.deepStrictEqual(shown.filter((text) => /\b9\b/.test(text)), ["Retracted: PMID 9"], `preview: ${shown.join(" | ")}`);
+  for (const text of ["10", "PMID 10 — review — Kept. — “Kept.”", "PMID 789 — y"]) {
+    assert.ok(shown.includes(text), `preview shows ${text}`);
+  }
+}
+
+// A retraction arrives while the editor is open. The curator's draft is theirs:
+// it keeps the PMID, and the editor says it is retracted, also when reopened.
+async function test_an_open_editor_names_a_retracted_pmid_still_in_its_draft() {
+  const app = loadCurationApp({
+    routes: async (method, url) => {
+      if (method === "GET" && /^\/v1\/curation\/gene\//.test(url)) return [200, { version: 0, override: null }];
+      if (method === "POST" && url === "/v1/annotate/enrichment/jobs") return [200, { job_id: "e", status_url: "/enrich/0" }];
+      if (url === "/enrich/0") {
+        return [200, {
+          status: "complete", retracted_pmids: { ALK: ["111"] },
+          annotations: [geneAnnotation({ citations: ["222"], evidence_cards: [], supporting_quotes: [], gene_class: "Kinase" })],
+        }];
+      }
+      return undefined;
+    },
+  });
+  render(app, geneResult());
+  app.openCurationDialog(geneSubject(app), { focus: "evidence" });
+  const session = app.curationState.sessions.get("gene|ALK|luad");
+  assert.deepStrictEqual([...session.lists.evidence], ["111", "222"]);
+  assert.strictEqual(byData(app.root("curation-status"), "curation", "retracted-in-draft").length, 0);
+
+  const input = byData(app.root("curation-body"), "curation", "evidence-input")[0];
+  input.value = "987654";
+  const precedentInput = byData(app.root("curation-body"), "curation", "precedent-input")[0];
+  precedentInput.value = "123456";
+  input.focus();
+  input.selectionStart = 2;
+  input.selectionEnd = 5;
+  await app.enrichAnnotationOnDemand(app.state.currentResult.annotations[0]);
+  assert.strictEqual(byData(app.root("curation-body"), "curation", "evidence-input")[0], input);
+  assert.strictEqual(input.value, "987654");
+  assert.strictEqual(precedentInput.value, "123456");
+  assert.strictEqual(app.document.activeElement, input);
+  assert.strictEqual(input.selectionStart, 2);
+  assert.strictEqual(input.selectionEnd, 5);
+  const notice = () => byData(app.root("curation-status"), "curation", "retracted-in-draft")[0]?.textContent || "";
+  await waitFor(() => notice(), "notice");
+  assert.match(notice(), /PMID 111 has been confirmed as retracted and is still in this draft/);
+  assert.deepStrictEqual([...session.lists.evidence], ["111", "222"], "the draft is not changed");
+
+  app.closeCurationDialog();
+  app.openCurationDialog(geneSubject(app), { focus: "evidence" });
+  assert.strictEqual(app.curationState.sessions.get("gene|ALK|luad"), session, "the same session");
+  assert.match(notice(), /PMID 111/, "still named when reopened");
+}
+
 async function test_conflict_reload_with_failed_run_refresh_requires_reviewing_preview() {
   const puts = [];
   let current = { version: 0, override: null };
@@ -1557,6 +1647,8 @@ runTests("curation UI", [
   test_revert_with_failed_reload_shows_pending_refresh,
   test_conflict_reload_with_failed_run_refresh_requires_reviewing_preview,
   test_conflict_with_revert_and_failed_refresh_keeps_version,
+  test_a_conflict_preview_leaves_out_papers_retracted_for_the_run,
+  test_an_open_editor_names_a_retracted_pmid_still_in_its_draft,
   test_save_restores_focus_to_rerendered_opener,
   test_focus_recovery_uses_control_id_for_quote_rows,
   test_retry_refresh_wording_matches_fresh_record,

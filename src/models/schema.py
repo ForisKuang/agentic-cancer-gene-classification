@@ -542,6 +542,12 @@ class GeneAnnotation(BaseModel):
     # identical to the pre-assessment-mode code. Its shape is published in
     # docs/schemas/external-assessment.schema.json.
     external_assessment: SkipJsonSchema[Optional[Dict[str, Any]]] = None
+    # Assessment mode only: a dumped ExternalEvidence (same module), for a gene
+    # an external producer gave papers to while ACGC decided the verdict. Never
+    # set together with external_assessment, whose presence means "verdict
+    # reused". Hidden and omitted the same way; shape published in
+    # docs/schemas/external-evidence.schema.json.
+    external_evidence: SkipJsonSchema[Optional[Dict[str, Any]]] = None
     # In-process only (not in any schema, never serialized or persisted): the
     # tumor type the pipeline actually annotated this gene with, and whether
     # symbol resolution failed because the lookup service was unavailable.
@@ -550,15 +556,23 @@ class GeneAnnotation(BaseModel):
     # The extra papers (OncoTagger EVIDENCE tier) that were new to the retrieved
     # papers; None when no extra paper reached that merge.
     _extra_pmids_added: Optional[List[str]] = PrivateAttr(default=None)
+    # Papers PubMed confirmed as retracted while this annotation was enriched or
+    # its curator override applied. Sent by the enrichment job, not from here.
+    _retracted_pmids: Set[str] = PrivateAttr(default_factory=set)
+    # Those of them the curator override's retraction check confirmed and removed
+    # from this record (curated content or not). Sent by the enrichment job.
+    _curated_retracted_pmids: Set[str] = PrivateAttr(default_factory=set)
     # The pre-override pipeline annotation when a curator override was applied,
     # so runs are persisted pipeline-pure (see curation.result_payload_for_storage).
     _pipeline_annotation: Optional["GeneAnnotation"] = PrivateAttr(default=None)
 
     @model_serializer(mode="wrap")
-    def _omit_unset_external_assessment(self, handler):
+    def _omit_unset_external_records(self, handler):
         data = handler(self)
-        if isinstance(data, dict) and data.get("external_assessment", ...) is None:
-            del data["external_assessment"]
+        if isinstance(data, dict):
+            for key in ("external_assessment", "external_evidence"):
+                if data.get(key, ...) is None:
+                    del data[key]
         return data
 
     @property
@@ -578,6 +592,24 @@ class GeneAnnotation(BaseModel):
     @symbol_lookup_failed.setter
     def symbol_lookup_failed(self, value: bool) -> None:
         self._symbol_lookup_failed = value
+
+    @property
+    def retracted_pmids(self) -> Set[str]:
+        """Papers confirmed as retracted while producing this annotation."""
+        return self._retracted_pmids
+
+    @retracted_pmids.setter
+    def retracted_pmids(self, value: Set[str]) -> None:
+        self._retracted_pmids = set(value)
+
+    @property
+    def curated_retracted_pmids(self) -> Set[str]:
+        """Papers applying the curator override removed as confirmed retracted."""
+        return self._curated_retracted_pmids
+
+    @curated_retracted_pmids.setter
+    def curated_retracted_pmids(self, value: Set[str]) -> None:
+        self._curated_retracted_pmids = set(value)
 
     @property
     def extra_pmids_added(self) -> Optional[List[str]]:

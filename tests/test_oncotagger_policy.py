@@ -95,6 +95,8 @@ def test_exemption_is_empty_by_default():
 
 # --- class policy ----------------------------------------------------------------
 
+import json  # noqa: E402
+
 from src.config import ONCOTAGGER_CLASS_ORDER, Settings  # noqa: E402
 from src.models.schema import LiteratureRecord, ResolvedGene  # noqa: E402
 from src.pipeline import assessment_store, literature, orchestrator, synthesis  # noqa: E402
@@ -676,7 +678,17 @@ async def test_evidence_tier_adds_papers_but_acgc_decides(mysql_mode, pipeline, 
     assert policy.evidence_outcome(flag.detail) == (policy.PAPERS_ADDED, len(expected), 0, 0)
     assert "not adopted" in flag.detail
     assert "IIIa" not in flag.detail
-    assert annotation.external_assessment is None
+    assert annotation.external_assessment is None  # its presence would mean "verdict reused"
+    evidence = annotation.external_evidence
+    assert evidence == {
+        "producer": "oncotagger",
+        "tried_pmids": expected,
+        "papers": [{"pmid": pmid, "title": f"SYNTHETIC study {pmid}"} for pmid in expected],
+        "dropped_pmids": [],
+        "error": None,
+        "papers_in_pool": True,
+    }
+    assert "IIIa" not in json.dumps(annotation.model_dump())  # the class is not exposed
     # The normal gene cache is neither read nor written for an EVIDENCE gene.
     assert store.normal_reads == [] and store.normal_saved == [] and store.assessment_saved == []
     assert annotation.cache_status == "bypassed"
@@ -698,9 +710,9 @@ async def test_evidence_fetches_only_supporting_pmids_and_respects_cap(
     )
     record = record.model_copy(update={"provenance": provenance})
     monkeypatch.setattr(mysql_mode, "assessment_mode_max_papers", 1)
-    papers, error = await orchestrator._oncotagger_evidence_records(record)
-    assert error is None
-    assert len(papers) <= 1
+    papers, evidence = await orchestrator._oncotagger_evidence_records(record)
+    assert evidence.error is None
+    assert len(papers) <= 1 and [p.pmid for p in papers] == [p.pmid for p in evidence.papers]
     assert pipeline["efetched"][0] == supporting[:2]
     assert "91999999" not in pipeline["efetched"][0]
 
@@ -731,6 +743,16 @@ async def test_evidence_fetch_failure_falls_back_to_the_plain_pipeline(
     annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"]))
     (flag,) = [f for f in annotation.quality_flags if f.code == "oncotagger_evidence_context"]
     assert "could not be fetched" in flag.detail and annotation.error is None
+    evidence = annotation.external_evidence
+    assert evidence["error"] == "ConnectError" and evidence["papers"] == []
+    assert evidence["tried_pmids"] == assessment_mode_candidates(FakeDBStore.records[1])
+    assert evidence["papers_in_pool"] is False
+
+
+@pytest.mark.parametrize("gene", ["SYNTHOT3", "SYNTHOT4"])
+async def test_weak_classes_get_no_record(mysql_mode, pipeline, gene):
+    dumped = _one(await orchestrator.run_pipeline([gene])).model_dump()
+    assert "external_evidence" not in dumped and "external_assessment" not in dumped
 
 
 @pytest.mark.parametrize("retrieved", [0, 1])
@@ -747,6 +769,12 @@ async def test_evidence_gene_without_a_usable_paper_says_so(mysql_mode, pipeline
     (flag,) = [f for f in annotation.quality_flags if f.code == policy.EVIDENCE_FLAG_CODE]
     assert "none of its supporting papers could be used" in flag.detail
     assert policy.evidence_outcome(flag.detail) == (policy.NO_USABLE_PAPERS, 0, 0, 0)
+    evidence = annotation.external_evidence
+    assert evidence["papers"] == [] and evidence["papers_in_pool"] is False and evidence["error"] is None
+    assert [d["pmid"] for d in evidence["dropped_pmids"]] == evidence["tried_pmids"]
+    assert evidence["dropped_pmids"][0]["reason"] == (
+        "retracted" if retrieved else "not_found_or_no_abstract"
+    )
 
 
 def _evidence_outcome(annotation):
@@ -783,6 +811,8 @@ async def test_papers_acgc_had_already_retrieved_are_not_counted_as_added(
         (policy.PAPERS_ALREADY_RETRIEVED, 0, len(papers), 0) if all_found
         else (policy.PAPERS_ADDED, len(papers) - 1, 1, 1)
     )
+    record = annotation.external_evidence  # all of them are OncoTagger's, new or not
+    assert [paper["pmid"] for paper in record["papers"]] == papers and record["papers_in_pool"] is True
 
 
 async def test_oncokb_shortcut_says_the_papers_never_entered_the_pool(mysql_mode, pipeline, monkeypatch):
@@ -793,6 +823,8 @@ async def test_oncokb_shortcut_says_the_papers_never_entered_the_pool(mysql_mode
     annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"], skip_literature_for_oncokb=True))
     assert pipeline["efetched"] and pipeline["prompts"] == [] and annotation.error is None
     assert _evidence_outcome(annotation) == (policy.PAPERS_NOT_USED, 0, 0, 0)
+    record = annotation.external_evidence
+    assert record["papers"] and record["error"] is None and record["papers_in_pool"] is False
 
 
 async def test_failed_retrieval_says_the_papers_never_entered_the_pool(mysql_mode, pipeline, monkeypatch):
@@ -802,6 +834,7 @@ async def test_failed_retrieval_says_the_papers_never_entered_the_pool(mysql_mod
     monkeypatch.setattr(orchestrator, "retrieve_literature", retrieve)
     annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"]))
     assert annotation.error and _evidence_outcome(annotation) == (policy.PAPERS_NOT_USED, 0, 0, 0)
+    assert annotation.external_evidence["papers_in_pool"] is False
 
 
 async def test_failed_synthesis_still_counts_the_papers_that_joined_the_pool(
@@ -814,6 +847,7 @@ async def test_failed_synthesis_still_counts_the_papers_that_joined_the_pool(
     annotation = _one(await orchestrator.run_pipeline(["SYNTHOT2"]))
     added = len(assessment_mode_candidates(classed[1]))
     assert annotation.error and _evidence_outcome(annotation) == (policy.PAPERS_ADDED, added, 0, 0)
+    assert annotation.external_evidence["papers_in_pool"] is True
 
 
 @pytest.mark.parametrize(

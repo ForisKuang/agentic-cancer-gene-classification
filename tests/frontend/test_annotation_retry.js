@@ -544,8 +544,42 @@ async function testCountsAndSidebarFilterUpdate() {
   assert.deepStrictEqual(shown(), ["BRAF", "TP53"], "the Results tab has its own filter");
 }
 
+// ALK is a no-result only because of a retraction the browser learned for this
+// run. Re-check is offered for it, sends it, and writes what comes back.
+async function testAGeneHiddenByARetractionCanBeRechecked() {
+  const posts = [];
+  const sandbox = app(async (url, options = {}) => {
+    if (url === "/v1/runs/run-1/retry" && options.method === "POST") {
+      posts.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ job_id: "job-2", status_url: "/v1/annotate/jobs/job-2" }), text: async () => "" };
+    }
+    if (url === "/v1/annotate/jobs/job-2") {
+      const annotations = [{ gene: "ALK", cancer_associated: true, insufficient_evidence: true, citations: [], gene_summary: "Re-checked" }];
+      return { ok: true, status: 200, json: async () => ({ status: "complete", result: { annotations } }), text: async () => "" };
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const hidden = { gene: "ALK", cancer_associated: true, insufficient_evidence: false, citations: ["90000001"] };
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+  sandbox.rememberRetractions("run-1", { ALK: ["90000001"] });
+
+  renderNoResult(sandbox, [hidden, noResult]);
+  sandbox.state.currentRunInputs = [];
+  recheckButton(sandbox).click();
+  await tick();
+  assert.deepStrictEqual(posts.map((post) => post.inputs), [[{ fusion: "ALK" }, { fusion: "BRAF" }]]);
+  assert.strictEqual(sandbox.state.currentResult.annotations[0].gene_summary, "Re-checked");
+
+  // Hidden because a curator's own list was retracted: a re-check can't change it.
+  const curated = { ...hidden, curated: true, curation_version: 1, curated_fields: ["citations"] };
+  renderNoResult(sandbox, [curated]);
+  assert.strictEqual(sandbox.state.resultsViewMode, "noresult");
+  assert.strictEqual(recheckButton(sandbox), undefined);
+}
+
 const tests = [
   testButtonsGateOnPermissionAndKind,
+  testAGeneHiddenByARetractionCanBeRechecked,
   testRetryErrorsPostsGenesAndMergesInPlace,
   testRecheckNoResultForcesRefreshAndFallsBackToGeneInput,
   testFusionWithPermanentlyRejectedPartnerSendsOnlyTheGene,

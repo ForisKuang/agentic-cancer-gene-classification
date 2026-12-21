@@ -28,7 +28,8 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_serializer, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from benchmarks.run_benchmark import DEFAULT_HOLDOUT, run_benchmark
 from src.api.curation_reevaluate_routes import router as curation_reevaluate_router
@@ -117,6 +118,7 @@ from src.pipeline.cache import cached_call
 from src.pipeline.curation import (
     apply_current_fusion_overrides,
     apply_current_gene_overrides,
+    flag_curation_unavailable,
     apply_current_partner_override,
     carry_tumor_context,
     ensure_annotation_tumor_types,
@@ -126,7 +128,7 @@ from src.pipeline.curation import (
     pipeline_result,
     result_payload_for_storage,
 )
-from src.pipeline.enrichment import enrich_gene_annotations
+from src.pipeline.enrichment import enrich_gene_annotations, restore_pipeline_version
 from src.pipeline.feedback_citations import build_citation_check_section
 from src.pipeline.fusion_context import annotate_fusion_position_contexts, parsed_input_from_fields
 from src.pipeline.fusion_oncogenicity_evidence import classify_fusion_oncogenicity, unscored as unscored_oncogenicity
@@ -454,6 +456,9 @@ class EnrichmentRequest(BaseModel):
             "used to apply that gene's tumor-scoped curator override to the enriched result."
         ),
     )
+    # Saved run the annotations are from, sent only for a reused external verdict
+    # (assessment mode), so hidden from OpenAPI like GeneAnnotation.external_assessment.
+    run_id: SkipJsonSchema[Optional[str]] = None
 
 
 class EnrichmentJobStatusResponse(BaseModel):
@@ -465,7 +470,24 @@ class EnrichmentJobStatusResponse(BaseModel):
     error: Optional[str] = None
     timings_ms: Dict[str, float] = Field(default_factory=dict)
     curation_unavailable: bool = False
+    # Per gene, every paper PubMed confirmed as retracted while producing its
+    # annotation, whatever the source: the external assessor's, ACGC's own or a
+    # curator's. On the job and not on GeneAnnotation, whose fields are the same with
+    # assessment mode off. Hidden from OpenAPI, omitted when empty (see
+    # _job_retractions for when it is sent).
+    retracted_pmids: SkipJsonSchema[Dict[str, List[str]]] = Field(default_factory=dict)
+    # The request's tumor_types, kept here because GeneAnnotation's own tumor context
+    # is lost when another pod reads the job from Redis. None: a job stored before
+    # this field existed, whose tumor context is unknown (not known to be untyped).
+    tumor_types: Optional[Dict[str, Optional[str]]] = Field(default=None, exclude=True)
     owner: Optional[str] = Field(default=None, exclude=True)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_retractions(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("retracted_pmids", True):
+            del data["retracted_pmids"]
+        return data
 
 
 class FusionEvidenceJobRequest(AnnotateRequest):
@@ -1297,6 +1319,16 @@ def _annotation_match_keys(annotation: Dict[str, Any]) -> set[str]:
         keys.add(_normalized_retry_token(resolution.get("input")))
     keys.discard("")
     return keys
+
+
+def _names_a_cited_row(stored_result: Dict[str, Any], inputs: List[FusionInput]) -> bool:
+    """Whether an input names a row that cites papers, so is not a no-result as saved."""
+    tokens = {_normalized_retry_token(item.fusion) for item in inputs}
+    return any(
+        row.get("citations") and not row.get("error") and not row.get("insufficient_evidence")
+        and tokens & _annotation_match_keys(row)
+        for row in stored_result.get("annotations") or []
+    )
 
 
 def _validate_retry_inputs(
@@ -2535,6 +2567,58 @@ def _run_retry_request(
     return request
 
 
+async def _retry_preflight(
+    store: Any, run_id: str, stored: Dict[str, Any], inputs: List[FusionInput],
+    kind: RunRetryKind, *, persist: bool = False,
+) -> Tuple[List[FusionInput], Dict[str, str]]:
+    """Validate against requested genes only; optionally persist after acceptance.
+
+    A revision conflict reloads and revalidates the entire request. No fusion
+    evidence or unrelated gene is included in the PubMed lookup or write changes.
+    """
+    get_revision = getattr(store, "get_run_with_revision", None)
+    for _ in range(_SANITIZE_WRITE_ATTEMPTS):
+        revision = None
+        if persist and get_revision is not None:
+            loaded = await get_revision(run_id)
+            if loaded is None:
+                raise HTTPException(status_code=404, detail="Run not found")
+            stored, revision = loaded
+        if kind != "no_result" or not _names_a_cited_row(stored, inputs):
+            return _validate_retry_inputs(stored, inputs, kind)
+        tokens = {_normalized_retry_token(item.fusion) for item in inputs}
+        rows = stored.get("annotations") or []
+        indexes = [index for index, row in enumerate(rows) if tokens & _annotation_match_keys(row)]
+        subset = AnnotationResult(**{**stored, "annotations": [rows[index] for index in indexes],
+                                     "fusion_evidence": []})
+        try:
+            subset, changed = await sanitize_annotation_result(subset)
+        except Exception:
+            logger.exception("Failed to check retry citations for run %s", run_id)
+            uncited_inputs = [item for item in inputs if not _names_a_cited_row(stored, [item])]
+            if uncited_inputs:
+                _validate_retry_inputs(stored, uncited_inputs, kind)
+            raise HTTPException(
+                status_code=503, detail="PubMed retraction check unavailable; please retry later."
+            ) from None
+        candidate = dict(stored)
+        if changed:
+            candidate["annotations"] = list(rows)
+            # sanitize_annotation_result mutates each annotation in place and
+            # never adds, removes, or reorders annotations.
+            for index, annotation in zip(indexes, subset.annotations, strict=True):
+                candidate["annotations"][index] = annotation.model_dump(mode="json")
+        validated = _validate_retry_inputs(candidate, inputs, kind)
+        if not persist or not changed:
+            return validated
+        if get_revision is None:
+            await store.update_run_result(run_id, candidate)
+            return validated
+        if await store.update_run_result_if_unchanged(run_id, candidate, revision):
+            return validated
+    raise HTTPException(status_code=409, detail="Run changed during retry; please retry.")
+
+
 async def _launch_run_retry_job(
     run_id: str,
     request: AnnotateRequest,
@@ -2542,10 +2626,11 @@ async def _launch_run_retry_job(
     targets: Dict[str, str],
     http_request: Request,
     current_user: Optional[AuthenticatedUser],
+    *, sanitize_preflight: bool = False,
 ) -> str:
     """Re-annotate only `request.fusions` in the background, then merge the
-    completed annotations into the existing run under its row lock. Nothing is
-    written to the run unless the whole job succeeds."""
+    completed annotations into the existing run under its row lock only on success.
+    Targeted retraction cleanup may persist even if the job later fails."""
     job_id = str(uuid.uuid4())
     job = AnnotationJobStatusResponse(
         job_id=job_id,
@@ -2575,6 +2660,17 @@ async def _launch_run_retry_job(
         current.phase = "annotation"
         await _store_annotation_job(current)
         try:
+            # The request has already been accepted. Recheck under revision
+            # protection before persisting the preflight's targeted changes.
+            current_targets = targets
+            if sanitize_preflight:
+                store = http_request.app.state.run_store
+                stored = await store.get_run(run_id)
+                if stored is None:
+                    raise RuntimeError("Run not found")
+                _, current_targets = await _retry_preflight(
+                    store, run_id, stored, request.fusions, kind, persist=True,
+                )
             result = await run_pipeline(
                 request.fusions,
                 local_backend=request.local_backend,
@@ -2587,7 +2683,7 @@ async def _launch_run_retry_job(
             )
             result.run_id = run_id
             outcomes = await _persist_retried_annotations(
-                http_request, run_id, result, targets, kind,
+                http_request, run_id, result, current_targets, kind,
             )
             # Jobs hold pipeline output only; polls overlay the current overrides.
             stored = pipeline_result(result)
@@ -2658,7 +2754,9 @@ async def retry_run_annotations(
     stored = await store.get_run(run_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Run not found")
-    retry_inputs, targets = _validate_retry_inputs(stored, request.inputs, request.kind)
+    retry_inputs, targets = await _retry_preflight(
+        store, run_id, stored, request.inputs, request.kind,
+    )
     force_refresh = (
         request.force_refresh if request.force_refresh is not None
         else request.kind == "no_result"
@@ -2668,6 +2766,7 @@ async def retry_run_annotations(
     _record_annotation_request_metrics(annotate_request, http_request, current_user)
     job_id = await _launch_run_retry_job(
         run_id, annotate_request, request.kind, targets, http_request, current_user,
+        sanitize_preflight=request.kind == "no_result" and _names_a_cited_row(stored, request.inputs),
     )
     return AnnotationJobCreateResponse(
         job_id=job_id,
@@ -2675,9 +2774,31 @@ async def retry_run_annotations(
     )
 
 
+async def _saved_reused_verdicts(
+    request: EnrichmentRequest, http_request: Request
+) -> Dict[str, GeneAnnotation]:
+    """Pipeline versions, from the request's saved run, of the reused external
+    verdicts the browser sent with curated content. Empty when there are none or
+    the run can't be read."""
+    genes = {item.gene for item in request.annotations if item.external_assessment and item.curated_fields}
+    if not genes or not request.run_id:
+        return {}
+    try:
+        stored = await http_request.app.state.run_store.get_run(request.run_id) or {}
+        return {
+            item["gene"]: GeneAnnotation(**item)
+            for item in stored.get("annotations") or []
+            if item.get("gene") in genes
+        }
+    except Exception:
+        logger.exception("Could not read run %s for enrichment", request.run_id)
+        return {}
+
+
 @app.post("/v1/annotate/enrichment/jobs", response_model=EnrichmentJobCreateResponse)
 async def create_enrichment_job(
     request: EnrichmentRequest,
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(require_auth),
 ) -> EnrichmentJobCreateResponse:
     """Lazily enrich already-returned core annotations in the background."""
@@ -2686,13 +2807,15 @@ async def create_enrichment_job(
         job_id=job_id,
         status="queued",
         annotations_total=len(request.annotations),
+        tumor_types=request.tumor_types,
         owner=job_owner(current_user),
     )
     await _store_enrichment_job(job)
 
-    # Enrichment rebuilds each annotation from scratch, so nothing the client
-    # sent about curation survives; the job keeps that pipeline output (with the
-    # gene's tumor context) and polls overlay the live override server-side.
+    # Enrichment rebuilds each annotation from scratch, so nothing the client sent
+    # about curation survives; the job keeps that pipeline output (with the gene's
+    # tumor context) and polls overlay the live override server-side. A reused
+    # external verdict is not rebuilt: its pipeline version comes from the saved run.
     def with_tumor_context(annotation: GeneAnnotation) -> GeneAnnotation:
         annotation.analysis_tumor_type = request.tumor_types.get(annotation.gene)
         return annotation
@@ -2700,6 +2823,7 @@ async def create_enrichment_job(
     async def on_annotation(annotation: GeneAnnotation) -> None:
         annotation = with_tumor_context(annotation)
         current = await _get_enrichment_job(job_id)
+        current.retracted_pmids[annotation.gene] = sorted(annotation.retracted_pmids)
         current.annotations.append(annotation)
         current.annotations.sort(key=lambda item: item.gene)
         current.annotations_completed = len(current.annotations)
@@ -2710,8 +2834,9 @@ async def create_enrichment_job(
         current.status = "running"
         await _store_enrichment_job(current)
         try:
+            originals = await _saved_reused_verdicts(request, http_request)
             enriched = await enrich_gene_annotations(
-                request.annotations,
+                [restore_pipeline_version(item, originals.get(item.gene)) for item in request.annotations],
                 local_backend=request.local_backend,
                 on_annotation=on_annotation,
             )
@@ -2748,10 +2873,46 @@ async def get_enrichment_job(
     current_user: AuthenticatedUser = Depends(require_auth),
 ) -> EnrichmentJobStatusResponse:
     job = await _get_enrichment_job(job_id, viewer=current_user)
-    annotations = await apply_current_gene_overrides(job.annotations, http_request.app.state.run_store)
-    return job.model_copy(
-        update={"annotations": annotations, "curation_unavailable": has_curation_unavailable(annotations)}
+    known = job.tumor_types is not None
+    tumor_types = [
+        job.tumor_types.get(a.gene) if known else pipeline_original(a).analysis_tumor_type
+        for a in job.annotations
+    ]
+    annotations = await apply_current_gene_overrides(
+        job.annotations, http_request.app.state.run_store, tumor_types
     )
+    if not known:
+        # Its override may be saved under a tumor type this job no longer knows, so
+        # an uncurated reused verdict here proves no revert: the browser keeps the
+        # curator's version (see curationRevertConfirmed in curation.js).
+        annotations = [
+            flag_curation_unavailable(pipeline_original(a)) if a.external_assessment else a
+            for a in annotations
+        ]
+    return job.model_copy(
+        update={
+            "annotations": annotations,
+            "curation_unavailable": has_curation_unavailable(annotations),
+            "retracted_pmids": _job_retractions(job, annotations),
+        }
+    )
+
+
+def _job_retractions(
+    job: EnrichmentJobStatusResponse, annotations: List[GeneAnnotation]
+) -> Dict[str, List[str]]:
+    """Confirmed retractions per gene: those enrichment found and those found now in
+    the live override. With assessment mode off, a gene without an external record
+    reports only what its curator override removed as retracted, so the browser
+    knows why that record lost a paper; otherwise such a response is unchanged."""
+
+    def reported(annotation: GeneAnnotation) -> set:
+        if settings.assessment_mode_enabled or annotation.external_assessment or annotation.external_evidence:
+            return {*job.retracted_pmids.get(annotation.gene, ()), *annotation.retracted_pmids}
+        return set(annotation.curated_retracted_pmids)
+
+    found = {annotation.gene: sorted(reported(annotation)) for annotation in annotations}
+    return {gene: pmids for gene, pmids in found.items() if pmids}
 
 
 @app.post("/v1/fusion-evidence/jobs", response_model=FusionEvidenceJobCreateResponse)
@@ -2931,6 +3092,21 @@ async def _sanitize_stored_run(run_store: Any, run_id: str, result: AnnotationRe
     return result
 
 
+async def _load_sanitized_run(run_store: Any, run_id: str, stored: Dict[str, Any]) -> AnnotationResult:
+    """A stored run's pipeline result with its tumor context resolved and its
+    retracted papers stripped, both persisted."""
+    result = AnnotationResult(**stored)
+    confirmed = await ensure_annotation_tumor_types(result, run_store, run_id)
+    if confirmed and hasattr(run_store, "set_run_annotation_tumor_types"):
+        # Only the confirmed map entries, atomically, so a slow reconstruction
+        # never overwrites concurrent sanitizer or fusion-evidence writes.
+        try:
+            await run_store.set_run_annotation_tumor_types(run_id, confirmed)
+        except Exception:
+            logger.exception("Failed to persist tumor context for run %s", run_id)
+    return await _sanitize_stored_run(run_store, run_id, result)
+
+
 @app.get("/v1/annotate/{run_id}", response_model=AnnotationResult)
 async def get_annotation_run(
     run_id: str,
@@ -2942,16 +3118,7 @@ async def get_annotation_run(
     if stored is None:
         raise HTTPException(status_code=404, detail="Run not found")
     run_store = http_request.app.state.run_store
-    result = AnnotationResult(**stored)
-    confirmed = await ensure_annotation_tumor_types(result, run_store, run_id)
-    if confirmed and hasattr(run_store, "set_run_annotation_tumor_types"):
-        # Only the confirmed map entries, atomically, so a slow reconstruction
-        # never overwrites concurrent sanitizer or fusion-evidence writes.
-        try:
-            await run_store.set_run_annotation_tumor_types(run_id, confirmed)
-        except Exception:
-            logger.exception("Failed to persist tumor context for run %s", run_id)
-    result = await _sanitize_stored_run(run_store, run_id, result)
+    result = await _load_sanitized_run(run_store, run_id, stored)
     # Runs are stored pipeline-pure; overlay the CURRENT curator overrides so
     # old shared links follow later curator edits and reverts.
     return await overlay_annotation_result(result, run_store)
