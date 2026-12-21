@@ -330,10 +330,26 @@ function automatedUpdateKind(subject, shown, incoming, polled = null) {
 //     not a failure, so no fallback may follow;
 //   "ignored": not shown for any other reason (an unproven revert, an unmarked
 //     answer, one older than a save or revert made here that isn't on screen).
+// Subject identity is checked here too: `subject` is the incoming record's
+// subject; `currentSubject` the displayed record's (by default the same; callers
+// whose two records come from different results say so). A fusion record carries
+// its own identity (fusion and tumor type). When the two differ (an accession
+// that now resolves to a canonical fusion, a gene under another tumor type),
+// their versions aren't comparable: nothing of the displayed record's curation is
+// carried over, and the incoming record is taken as the server sent it for its
+// own subject. A path whose answers never change a row's subject (enrichment:
+// `changesSubject: false`) has such an answer ignored as stale instead.
 function showCurationRecord(subject, current, incoming, {
-  source = "automatic", shownVersionAtFetch = null, merged = incoming,
+  source = "automatic", shownVersionAtFetch = null, merged = incoming, currentSubject = null,
+  changesSubject = true,
 } = {}) {
   if (!current || !incoming) return { record: merged, outcome: "shown", source };
+  const ownSubject = subject.type === "fusion" ? fusionCurationSubject(incoming) : subject;
+  const shownSubject = subject.type === "fusion" ? fusionCurationSubject(current) : currentSubject || subject;
+  if (curationSubjectId(shownSubject) !== curationSubjectId(ownSubject)) {
+    if (!changesSubject) return { record: current, outcome: "ignored", source };
+    return { record: adoptedServerVersion(ownSubject, current, incoming, merged), outcome: "shown", source };
+  }
   const id = curationSubjectId(subject);
   const local = curationState.localVersions.get(id);
   let kind = automatedUpdateKind(subject, current, incoming, shownVersionAtFetch);
@@ -408,19 +424,45 @@ function withCuratedKeys(subject, existing, incoming) {
   return merged;
 }
 
-// The record fields each curated section sets (curated_fields names sections).
+// THE list of curator-ownable sections, per subject type: every section an
+// override payload can set (the server's GeneCurationPayload,
+// FusionCurationPayload and FusionPartnerCurationPayload; tests/
+// test_curator_edit_protection.py checks they match), with the record fields
+// each sets (curated_fields names sections). What a curator owns on screen
+// (curatorOwnedFields), what a draft may write (curationEditedSections) and what
+// a conflict preview must show (CURATION_SECTION_PREVIEW) all come from it.
 const CURATED_SECTION_FIELDS = {
   gene: {
+    cancer_associated: ["cancer_associated", "insufficient_evidence"],
     cancer_association_rationale: ["cancer_association_rationale"],
     citations: ["citations", "insufficient_evidence"],
     evidence_cards: ["evidence_cards"],
     supporting_quotes: ["supporting_quotes"],
     therapeutic_precedent: ["clinical_actionability"],
-    cancer_associated: ["cancer_associated", "insufficient_evidence"],
   },
-  fusion: { pmids: ["pmids", "retrieved_count"] },
-  fusion_partner: { pmids: ["pmids", "has_precedent"] },
+  fusion: {
+    interpretation: ["interpretation"],
+    well_supported: ["well_supported"],
+    pmids: ["pmids", "retrieved_count"],
+    evidence_cards: ["evidence_cards"],
+  },
+  fusion_partner: {
+    interpretation: ["interpretation"],
+    has_precedent: ["has_precedent"],
+    pmids: ["pmids", "has_precedent"],
+    evidence_cards: ["evidence_cards"],
+  },
 };
+
+function curatedSections(type) {
+  return Object.keys(CURATED_SECTION_FIELDS[type] || {});
+}
+
+// The section list and the preview's renderers, for checks that every section
+// is covered (tests/frontend/test_curation_ui.js).
+function curationSectionTables() {
+  return { fields: CURATED_SECTION_FIELDS, preview: CURATION_SECTION_PREVIEW };
+}
 
 function curatorOwnedFields(subject, record) {
   const bySection = CURATED_SECTION_FIELDS[subject.type] || {};
@@ -496,8 +538,12 @@ function reconcileAnnotationResult(previous, next) {
   return {
     ...next,
     annotations: (next.annotations || []).map((annotation) => {
-      const subject = geneCurationSubject(annotation, next);
-      return showCurationRecord(subject, findCurationRecord(subject, previous), annotation, { source: "job_poll" }).record;
+      // The same gene's row on screen, under the tumor context it is shown
+      // with: if `next` gives it another, showCurationRecord carries nothing over.
+      const current = (previous?.annotations || []).find((item) => item.gene === annotation.gene);
+      return showCurationRecord(geneCurationSubject(annotation, next), current, annotation, {
+        source: "job_poll", currentSubject: current ? geneCurationSubject(current, previous) : null,
+      }).record;
     }),
     fusion_evidence: reconcileFusionEvidence(previous?.fusion_evidence, next.fusion_evidence),
   };
@@ -2306,7 +2352,18 @@ function renderCurationStatus(session, node) {
     if (session.message.preview) {
       const { version, override } = session.message.preview;
       parts.push(renderCurationOverridePreview(override, version, shownCurationRecord(session.subject), session.subject));
-      parts.push(curationButton(`I've reviewed v${version} — keep my draft`, () => {
+      // Only a preview that shows every section the save would replace can be
+      // confirmed; otherwise the save keeps targeting the old version.
+      const uncovered = curationPreviewUncovered(session, override);
+      if (uncovered.length) {
+        parts.push(curationEl("p", {
+          className: "curation-error",
+          text: `v${version} sets ${uncovered.join(", ")}, which this preview can't show. ` +
+            `Reload the results to review it; your save still targets v${session.baseVersion || 0}.`,
+          dataset: { curation: "preview-incomplete" },
+        }));
+      } else parts.push(curationButton(`I've reviewed v${version} — keep my draft`, () => {
+        if (curationPreviewUncovered(session, override).length) return;
         session.baseVersion = version;
         session.message = {
           type: "info",
@@ -2351,37 +2408,98 @@ function curationPayloadWithout(payload, retracted) {
   return { payload: next, removed: [...removed].sort() };
 }
 
+// How a conflict preview shows each section of CURATED_SECTION_FIELDS: one
+// renderer per section, given the section's value in the payload (undefined when
+// the version doesn't set it). Every section is shown, set or not, so a preview
+// can't leave out one a draft could replace; a section with no renderer here is
+// reported (curationPreviewUncovered) and blocks confirming the preview.
+const curationCardLine = (card) =>
+  [`PMID ${card.pmid}`, card.evidence_type, card.selected_reason, card.quote ? `“${card.quote}”` : ""]
+    .filter(Boolean).join(" — ");
+const curationYesNo = (value) => (value ? "Yes" : "No");
+const NOT_CURATOR_SET = "Not curator-set (the pipeline's)";
+
+const CURATION_SECTION_PREVIEW = {
+  cancer_associated: (value, payload) => {
+    if (typeof value !== "boolean") return [["Cancer-associated call", "No curator-set call (the pipeline's)"]];
+    return [["Cancer-associated call", curationYesNo(value)], ["Insufficient evidence", "No (curator-set call)"]];
+  },
+  cancer_association_rationale: (value, payload, record) => [
+    ["Rationale", value === undefined ? NOT_CURATOR_SET : rationaleForDisplay(record, value) || "(empty)"],
+  ],
+  citations: (value, payload) => {
+    if (!Array.isArray(value)) return [["Cited PMIDs", NOT_CURATOR_SET]];
+    const lines = [["Cited PMIDs", value.join(", ") || "none"]];
+    if (typeof payload.cancer_associated !== "boolean") {
+      lines.push(["Insufficient evidence", value.length ? "No" : "Yes (no cited PMIDs)"]);
+    }
+    return lines;
+  },
+  evidence_cards: (value) => (Array.isArray(value)
+    ? (value.length ? value.map((card) => ["Evidence card", curationCardLine(card)]) : [["Evidence cards", "none"]])
+    : [["Evidence cards", NOT_CURATOR_SET]]),
+  supporting_quotes: (value) => (Array.isArray(value)
+    ? (value.length ? value.map((quote) => ["Supporting quote", `PMID ${quote.pmid}: “${quote.quote}”`]) : [["Supporting quotes", "none"]])
+    : [["Supporting quotes", NOT_CURATOR_SET]]),
+  therapeutic_precedent: (value) => {
+    if (!value) return [["Therapeutic precedent", NOT_CURATOR_SET]];
+    const items = value.precedents || [];
+    return [
+      ["Precedent summary", value.summary || "(none)"],
+      ...(items.length
+        ? items.map((item) => ["Precedent", [
+          `PMID ${item.pmid}`, (item.therapies || []).join(", "), item.quote ? `“${item.quote}”` : "",
+        ].filter(Boolean).join(" — ")])
+        : [["Precedent", "Cleared (no therapeutic precedent)"]]),
+    ];
+  },
+  interpretation: (value) => [["Interpretation", value === undefined ? NOT_CURATOR_SET : value || "(empty)"]],
+  well_supported: (value) => [["Well supported", typeof value === "boolean" ? curationYesNo(value) : NOT_CURATOR_SET]],
+  has_precedent: (value) => [["Has precedent", typeof value === "boolean" ? curationYesNo(value) : NOT_CURATOR_SET]],
+  pmids: (value) => [["PMIDs", Array.isArray(value) ? value.join(", ") || "none" : NOT_CURATOR_SET]],
+};
+
+// [section, [[label, text], ...]] for every section of `subject`'s type, in
+// list order, plus any section the payload sets that the list doesn't know.
+function curationPreviewSections(subject, payload, record) {
+  const sections = [...new Set([...curatedSections(subject.type), ...Object.keys(payload)])];
+  return sections.map((section) => {
+    const render = CURATION_SECTION_PREVIEW[section];
+    const lines = render && curatedSections(subject.type).includes(section)
+      ? render(payload[section], payload, record).filter(([, text]) => text !== undefined && text !== null && text !== "")
+      : [];
+    return [section, lines];
+  });
+}
+
+// Sections a save confirmed from this preview would replace (everything the
+// current version or the draft's payload sets: a PUT replaces the override)
+// that the preview doesn't show. Confirming is allowed only when this is empty.
+function curationPreviewUncovered(session, override) {
+  const current = override?.payload || {};
+  // A session with no submitted draft yet would write the current payload back.
+  const drafted = session.draft && session.submitted ? buildCurationPayload(session, current) : current;
+  const replaced = new Set([...Object.keys(current), ...Object.keys(drafted)]);
+  const shown = new Set(curationPreviewSections(session.subject, current, shownCurationRecord(session.subject))
+    .filter(([, lines]) => lines.length).map(([section]) => section));
+  return [...replaced].filter((section) => !shown.has(section));
+}
+
 // Text-only rendering of another curator's override payload (no HTML), without
-// the papers confirmed retracted for the run on screen, as its cards show it.
+// the papers confirmed retracted for the run on screen, as its cards show it:
+// every curator-ownable section, from CURATED_SECTION_FIELDS.
 function renderCurationOverridePreview(override, version, record, subject = null) {
   const retracted = subject?.type === "gene" ? knownRetractions(currentRunKey(), subject.key) : new Set();
   const { payload, removed } = curationPayloadWithout(override.payload || {}, retracted);
   const list = curationEl("dl", { className: "curation-override-preview" });
-  const add = (label, value) => {
-    if (value === undefined || value === null || value === "") return;
+  const add = (label, value, section) => {
     list.appendChild(curationEl("dt", { text: label }));
-    list.appendChild(curationEl("dd", { text: String(value) }));
+    list.appendChild(curationEl("dd", { text: String(value), dataset: { section } }));
   };
-  const cardLine = (card) =>
-    [`PMID ${card.pmid}`, card.evidence_type, card.selected_reason, card.quote ? `“${card.quote}”` : ""]
-      .filter(Boolean).join(" — ");
-  add("Rationale", rationaleForDisplay(record, payload.cancer_association_rationale));
-  add("Interpretation", payload.interpretation);
-  if (payload.well_supported !== undefined) add("Well supported", payload.well_supported ? "Yes" : "No");
-  if (payload.citations) add("Cited PMIDs", payload.citations.join(", ") || "none");
-  if (payload.pmids) add("PMIDs", payload.pmids.join(", ") || "none");
-  (payload.evidence_cards || []).forEach((card) => add("Evidence card", cardLine(card)));
-  (payload.supporting_quotes || []).forEach((quote) => add("Supporting quote", `PMID ${quote.pmid}: “${quote.quote}”`));
-  const precedent = payload.therapeutic_precedent;
-  if (precedent) {
-    add("Precedent summary", precedent.summary || "(none)");
-    const cleared = !(override.payload.therapeutic_precedent.precedents || []).length;
-    if (cleared) add("Precedent", "Cleared (no therapeutic precedent)");
-    (precedent.precedents || []).forEach((item) => add("Precedent", [
-      `PMID ${item.pmid}`, (item.therapies || []).join(", "), item.quote ? `“${item.quote}”` : "",
-    ].filter(Boolean).join(" — ")));
-  }
-  if (removed.length) add("Not shown", `Retracted: PMID ${removed.join(", PMID ")}`);
+  curationPreviewSections(subject || { type: "gene" }, payload, record).forEach(([section, lines]) => {
+    lines.forEach(([label, text]) => add(label, text, section));
+  });
+  if (removed.length) add("Not shown", `Retracted: PMID ${removed.join(", PMID ")}`, "retracted");
   return curationEl("section", {
     className: "curation-override-preview-section",
     attrs: { "aria-label": `Content of v${version}` },

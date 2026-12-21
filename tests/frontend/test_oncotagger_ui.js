@@ -1165,15 +1165,21 @@ async function test_editor_hides_the_internal_rule_and_saves_untouched_text_as_s
   }
 }
 
+// A preview shows every curator-ownable section (CURATED_SECTION_FIELDS), so a
+// call-only override lists its Rationale too, as not curator-set: the reused
+// verdict's own rationale is never presented as the curator's.
 function test_conflict_preview_shows_a_rationale_only_if_the_override_has_one() {
   const app = loadCurationApp({ auth: { can_curate: true } });
-  const labels = (payload) => app.renderCurationOverridePreview(
-    { curator_email: "c@example.org", payload }, 2, STATES.reuse).querySelectorAll("dt").map((el) => el.textContent);
+  const rationale = (payload) => {
+    const preview = app.renderCurationOverridePreview({ curator_email: "c@example.org", payload }, 2, STATES.reuse);
+    const terms = preview.querySelectorAll("dt").map((el) => el.textContent);
+    return preview.querySelectorAll("dd").map((el) => el.textContent)[terms.indexOf("Rationale")];
+  };
   const verdictOnly = app.renderCurationOverridePreview(
     { curator_email: "c@example.org", payload: { cancer_associated: false } }, 2, STATES.reuse);
   assert.ok(!verdictOnly.allText.includes("Synthetic rationale."));
-  assert.ok(!labels({ cancer_associated: false }).includes("Rationale"));
-  assert.ok(labels({ cancer_association_rationale: "Curator's." }).includes("Rationale"));
+  assert.strictEqual(rationale({ cancer_associated: false }), "Not curator-set (the pipeline's)");
+  assert.strictEqual(rationale({ cancer_association_rationale: "Curator's." }), "Curator's.");
 }
 
 function test_enrichment_merge_keeps_the_evidence_only_record_and_flag() {

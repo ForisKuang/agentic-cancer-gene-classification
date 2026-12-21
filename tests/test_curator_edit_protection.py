@@ -306,3 +306,37 @@ def test_enrichment_never_takes_recheck_allowed_from_the_page(client, store, fak
     del store.overrides[("gene", "ALK", "luad")]
     enriched = _enrich(client, _stale_view())
     assert enriched["curated"] is False and "recheck_allowed" not in enriched
+
+
+# ---------------------------------------------------------------------------
+# The page's one list of curator-ownable sections is the server's
+# ---------------------------------------------------------------------------
+
+
+def _page_section_lists() -> dict:
+    """CURATED_SECTION_FIELDS in src/static/curation.js: {type: [section, ...]}."""
+    import re
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "src" / "static" / "curation.js").read_text()
+    block = source[source.index("const CURATED_SECTION_FIELDS = {"):]
+    block = block[: block.index("\n};") + 3]
+    lists = {}
+    for match in re.finditer(r"\n  (\w+): \{(.*?)\n?  \},", block, re.S):
+        lists[match.group(1)] = re.findall(r"(\w+): \[", match.group(2))
+    return lists
+
+
+def test_the_pages_curator_ownable_sections_are_the_servers_payload_sections():
+    """A section the server accepts but the page doesn't list would be left out of
+    what the page protects, adopts and previews (see CURATED_SECTION_FIELDS)."""
+    from src.models.schema import FusionCurationPayload, FusionPartnerCurationPayload, GeneCurationPayload
+
+    lists = _page_section_lists()
+    assert set(lists) == {"gene", "fusion", "fusion_partner"}
+    for subject_type, model in (
+        ("gene", GeneCurationPayload),
+        ("fusion", FusionCurationPayload),
+        ("fusion_partner", FusionPartnerCurationPayload),
+    ):
+        assert sorted(lists[subject_type]) == sorted(model.model_fields), subject_type

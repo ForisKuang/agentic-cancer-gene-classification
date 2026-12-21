@@ -1594,7 +1594,11 @@ function rowHasGeneIdentity(row) {
 // the retried input now resolves to a different gene, to none, or no usable
 // result came back for it. Rows are judged as shown in `run`, the server's as
 // stored without their retracted papers.
-function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches = [], run = currentRunKey()) {
+// `tumorTypes`: the retry's annotation_tumor_types: a replaced row is served
+// under the tumor type it was retried with (as the server stores it).
+function mergeRetriedAnnotations(
+  existing, incoming, targets, kind, mismatches = [], run = currentRunKey(), tumorTypes = {},
+) {
   const eligible = (row) => isRetryEligible(shownAnnotation(row, run), kind);
   const merged = [...(existing || [])];
   const updated = new Set();
@@ -1631,9 +1635,11 @@ function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches =
     if (annotationRank(annotation) < annotationRank(shownAnnotation(merged[first], run))) return;
     const resolvedInputs = mergedResolvedInputs(merged[first], annotation);
     const written = resolvedInputs.length ? { ...annotation, resolved_inputs: resolvedInputs } : annotation;
-    // A retried row is put on screen like any other record (showCurationRecord).
-    merged[first] = showCurationRecord(geneCurationSubject(written), merged[first], written, {
-      source: "retry",
+    // A retried row is put on screen like any other record (showCurationRecord),
+    // as the subject it now is: its gene under the tumor type it was retried with.
+    const context = { annotation_tumor_types: { ...(state.currentResult?.annotation_tumor_types || {}), ...tumorTypes } };
+    merged[first] = showCurationRecord(geneCurationSubject(written, context), merged[first], written, {
+      source: "retry", currentSubject: geneCurationSubject(merged[first]),
     }).record;
     updated.add(normalizedRetryToken(rowGene));
     rest.reverse().forEach((index) => {
@@ -1737,6 +1743,8 @@ async function retryFailedAnnotations(kind) {
       retryTargetsWritten(inputs, retried.outcomes),
       kind,
       mismatches,
+      currentRunKey(),
+      retried.tumorTypes,
     );
     // The server's per-input outcome wins; a mismatch only the page saw
     // still explains why its row didn't change.
@@ -1753,10 +1761,19 @@ async function retryFailedAnnotations(kind) {
     (state.currentResult.annotations || []).forEach((annotation) => {
       if (!unchanged.has(annotation)) state.enrichmentByGene.delete(annotation.gene);
     });
+    // A replaced row takes the tumor type it was retried with; the others keep theirs.
+    const tumorTypes = { ...(state.currentResult.annotation_tumor_types || {}) };
+    const before = new Set(state.currentResult.annotations || []);
+    merged.forEach((annotation) => {
+      if (!before.has(annotation) && annotation.gene in retried.tumorTypes) {
+        tumorTypes[annotation.gene] = retried.tumorTypes[annotation.gene];
+      }
+    });
     state.currentResult = {
       ...state.currentResult,
       annotations: merged,
       genes_annotated: merged.length,
+      annotation_tumor_types: tumorTypes,
     };
     state.annotationRetryStatus = null;
     state.annotationRetryKind = null;
@@ -1809,6 +1826,7 @@ async function pollRetriedAnnotationsJob(statusUrl, token) {
       return {
         annotations: status.result?.annotations || status.annotations || [],
         outcomes: status.retry_outcomes || [],
+        tumorTypes: status.result?.annotation_tumor_types || status.annotation_tumor_types || {},
       };
     }
 
@@ -1910,12 +1928,19 @@ async function pollFusionEvidenceJob(
 // (curation.js), the same as for every other automatic update. Papers the response
 // reports retracted are learned by the caller (rememberRetractions) and left out
 // of what is shown, not out of the stored record.
-function mergeAnnotations(existing, enriched, polled = null) {
+// `requestedTumorTypes`: the tumor context the request carried ({ gene: type });
+// an answer about a subject the row no longer is (its tumor type changed while
+// the request was in flight) is stale: an enrichment never changes a row's
+// subject (showCurationRecord's changesSubject: false).
+function mergeAnnotations(existing, enriched, polled = null, requestedTumorTypes = null) {
   const byGene = new Map((existing || []).map((annotation) => [annotation.gene, annotation]));
+  const shownContext = state.currentResult?.annotation_tumor_types || {};
+  const askedContext = { annotation_tumor_types: { ...shownContext, ...(requestedTumorTypes || {}) } };
   (enriched || []).forEach((annotation) => {
     const previous = byGene.get(annotation.gene);
     if (!previous) return;
-    const subject = geneCurationSubject(annotation);
+    const subject = geneCurationSubject(annotation, askedContext);
+    const identity = { currentSubject: geneCurationSubject(previous), changesSubject: false };
     if (previous.external_assessment) {
       // A reused OncoTagger verdict keeps its external_assessment (label, papers
       // block) and otherwise gains only its missing lazy fields; what the curator
@@ -1926,13 +1951,13 @@ function mergeAnnotations(existing, enriched, polled = null) {
         ? { ...previous, ...annotation }
         : fillReusedVerdict(previous, annotation);
       byGene.set(annotation.gene, showCurationRecord(subject, previous, annotation, {
-        source: "enrichment", shownVersionAtFetch: polled, merged,
+        source: "enrichment", shownVersionAtFetch: polled, merged, ...identity,
       }).record);
       return;
     }
     const merged = keepExternalEvidence(previous, { ...previous, ...annotation }, annotation);
     byGene.set(annotation.gene, showCurationRecord(subject, previous, annotation, {
-      source: "enrichment", shownVersionAtFetch: polled, merged,
+      source: "enrichment", shownVersionAtFetch: polled, merged, ...identity,
     }).record);
   });
   return Array.from(byGene.values()).sort((a, b) => a.gene.localeCompare(b.gene));
@@ -2208,7 +2233,9 @@ async function submitAnnotationEnrichment(annotation, label, stale = () => false
   }
 
   const job = await response.json();
-  const enriched = await pollAnnotationEnrichmentJob(job.status_url, annotation.gene, stale, run);
+  // The subject asked about: this gene under the tumor type the request carried.
+  const requested = { [annotation.gene]: tumorTypes[annotation.gene] || null };
+  const enriched = await pollAnnotationEnrichmentJob(job.status_url, annotation.gene, stale, run, requested);
   if (stale()) return null;
   setMessage(`${annotation.gene} ${label} enriched.`, "info");
   return enriched;
@@ -2216,7 +2243,9 @@ async function submitAnnotationEnrichment(annotation, label, stale = () => false
 
 // `run`: the run the request was made for, which its retractions are learned for
 // even when another run is on screen by the time they arrive.
-async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false, run = currentRunKey()) {
+async function pollAnnotationEnrichmentJob(
+  statusUrl, gene, stale = () => false, run = currentRunKey(), requestedTumorTypes = null,
+) {
   while (true) {
     if (stale()) return null;
     const subject = geneCurationSubject({ gene });
@@ -2244,7 +2273,7 @@ async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false,
     if (annotations.length) {
       state.currentResult = {
         ...state.currentResult,
-        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations, polled),
+        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations, polled, requestedTumorTypes),
       };
     }
 
