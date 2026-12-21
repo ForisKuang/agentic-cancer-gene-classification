@@ -817,7 +817,7 @@ async function reusedEdit(before, after) {
     .find((node) => node.allText.includes("SYNCUR"));
   const text = `${card.allText} ${card.querySelectorAll("a").map((a) => a.href || "").join(" ")}`;
   const linked = new Set([...text.matchAll(/pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)/g)].map((m) => m[1]));
-  return { linked, csv: app.annotationResultToCsv(app.shownResult()), shown };
+  return { app, linked, csv: app.annotationResultToCsv(app.shownResult()), shown };
 }
 
 function assertKeepsTheVerdict(shown) {
@@ -874,6 +874,49 @@ async function test_an_older_curator_version_of_a_reused_verdict_changes_nothing
   assert.ok(linked.has("90000077") && !linked.has("90000078"), `the card links ${[...linked]}`);
   assert.ok(!csv.includes("90000078"), "the CSV export");
   assertKeepsTheVerdict(shown);
+}
+
+// A newer curator version that RELEASES a section of a reused verdict: v2
+// overrides the call (No) and curates the rationale and citations; v3 drops the
+// call override. The server then sends the verdict's own call (Yes) with
+// cancer_associated no longer in curated_fields: the card and the CSV show it.
+function csvCell(csv, column) {
+  const [header, row] = csv.split("\n");
+  const cells = row.match(/"(?:[^"]|"")*"|[^,]+|(?<=,)(?=,|$)/g);
+  return cells[header.split(",").indexOf(column)].replace(/^"|"$/g, "");
+}
+
+async function test_a_newer_curator_version_releasing_the_call_of_a_reused_verdict_restores_it() {
+  const v2 = curatedVersion(2, { citations: ["90000077"] });
+  const v3 = curatedVersion(3, {
+    cancer_associated: true, citations: ["90000077"],
+    curated_fields: ["cancer_association_rationale", "citations"],
+    quality_flags: ORIGINAL.quality_flags,
+  });
+  const { app, csv, shown } = await reusedEdit(v2, v3);
+  assert.strictEqual(shown.cancer_associated, true);
+  assert.deepStrictEqual(plain(shown.curated_fields), ["cancer_association_rationale", "citations"]);
+  const card = app.root("results-window").querySelectorAll(".annotation-card").find((n) => n.allText.includes("SYNCUR"));
+  assert.match(card.allText, /Cancer associated: Yes/);
+  assert.ok(!card.allText.includes("Curator-set"), "the curator-set call flag is gone");
+  assert.strictEqual(csvCell(csv, "cancer_associated"), "TRUE");
+  assert.ok(!csvCell(csv, "quality_flags").includes("curator_set_cancer_association"));
+  assert.strictEqual(shown.cancer_association_rationale, "Curator's v3.", "what v3 still owns is v3's");
+  assertKeepsTheVerdict(shown);
+}
+
+async function test_a_newer_curator_version_releasing_the_citations_of_a_reused_verdict_restores_them() {
+  const v2 = curatedVersion(2, { citations: ["90000077"] });
+  const v3 = curatedVersion(3, {
+    citations: [...ORIGINAL.citations], curated_fields: ["cancer_associated", "cancer_association_rationale"],
+  });
+  const { linked, csv, shown } = await reusedEdit(v2, v3);
+  assert.deepStrictEqual(plain(shown.citations), plain(ORIGINAL.citations));
+  assert.ok(!linked.has("90000077"), `the card links ${[...linked]}`);
+  assert.ok(ORIGINAL.citations.length, "the verdict has papers of its own");
+  ORIGINAL.citations.forEach((pmid) => assert.ok(csvCell(csv, "citations").includes(pmid), `the CSV lists ${pmid}`));
+  assert.ok(!csv.includes("90000077"), "the CSV export");
+  assert.strictEqual(shown.cancer_associated, false, "the call v3 still owns stays");
 }
 
 // Reported retracted: left out on this run's card, but kept in the stored edit
@@ -1179,6 +1222,8 @@ runTests("OncoTagger UI", [
   test_a_newer_curator_version_of_a_reused_verdict_removes_a_paper,
   test_the_same_curator_version_of_a_reused_verdict_changes_nothing_it_owns,
   test_an_older_curator_version_of_a_reused_verdict_changes_nothing_it_owns,
+  test_a_newer_curator_version_releasing_the_call_of_a_reused_verdict_restores_it,
+  test_a_newer_curator_version_releasing_the_citations_of_a_reused_verdict_restores_them,
   test_a_paper_reported_retracted_leaves_the_card_but_not_the_stored_edit,
   test_a_confirmed_revert_shows_the_saved_original,
   test_a_confirmed_revert_of_an_edit_saved_here,

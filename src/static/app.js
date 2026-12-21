@@ -1251,7 +1251,11 @@ function mergeFusionEvidence(existing, incoming) {
     const key = fusionEvidenceKey(item);
     if (replacements.has(key)) {
       const next = replacements.get(key);
-      merged.push(fusionEvidenceSucceeded(item) && !fusionEvidenceSucceeded(next) ? item : next);
+      // A re-run card replaces this one only through showCurationRecord, so a
+      // curator's version of the fusion on screen is never replaced by it.
+      merged.push(fusionEvidenceSucceeded(item) && !fusionEvidenceSucceeded(next)
+        ? item
+        : showCurationRecord(fusionCurationSubject(next), item, next, { source: "fusion_evidence_rerun" }).record);
       replaced.add(key);
     } else {
       merged.push(item);
@@ -1627,8 +1631,10 @@ function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches =
     if (annotationRank(annotation) < annotationRank(shownAnnotation(merged[first], run))) return;
     const resolvedInputs = mergedResolvedInputs(merged[first], annotation);
     const written = resolvedInputs.length ? { ...annotation, resolved_inputs: resolvedInputs } : annotation;
-    // A retried row is an automatic update like any other (reconcileAutomatedUpdate).
-    merged[first] = reconcileAutomatedUpdate(geneCurationSubject(written), merged[first], written);
+    // A retried row is put on screen like any other record (showCurationRecord).
+    merged[first] = showCurationRecord(geneCurationSubject(written), merged[first], written, {
+      source: "retry",
+    }).record;
     updated.add(normalizedRetryToken(rowGene));
     rest.reverse().forEach((index) => {
       if (annotationRank(shownAnnotation(merged[index], run)) <= annotationRank(annotation)) merged.splice(index, 1);
@@ -1900,7 +1906,7 @@ async function pollFusionEvidenceJob(
 // Enrichment adds to genes already shown; it never adds a gene. `polled` is the
 // curated version on screen when the response was asked for (shownCuratedVersion).
 // Both inputs and the output are records as kept in state, never shownResult()'s.
-// How a curator's version on screen is kept is decided by reconcileAutomatedUpdate
+// How a curator's version on screen is kept is decided by showCurationRecord
 // (curation.js), the same as for every other automatic update. Papers the response
 // reports retracted are learned by the caller (rememberRetractions) and left out
 // of what is shown, not out of the stored record.
@@ -1912,21 +1918,22 @@ function mergeAnnotations(existing, enriched, polled = null) {
     const subject = geneCurationSubject(annotation);
     if (previous.external_assessment) {
       // A reused OncoTagger verdict keeps its external_assessment (label, papers
-      // block) and gains only its missing lazy fields, under the same rule as any
-      // other gene: a strictly newer curator's version adopts that version's
-      // curator-owned fields, and a confirmed revert restores the server's record.
-      const kind = automatedUpdateKind(subject, previous, annotation, polled);
-      const filled = fillReusedVerdict(previous, annotation);
-      let merged = filled;
-      if (kind === "revert") merged = { ...previous, ...annotation };
-      else if (kind === "current" && curationMark(annotation) === true) {
-        merged = withCuratorOwnedFields(subject, annotation, filled);
-      }
-      byGene.set(annotation.gene, reconcileAutomatedUpdate(subject, previous, annotation, merged, polled));
+      // block) and otherwise gains only its missing lazy fields; what the curator
+      // owns is decided by the same rule as any other gene (showCurationRecord):
+      // a strictly newer curator's version brings the server's record for every
+      // section either version owns, released ones included.
+      const merged = automatedUpdateKind(subject, previous, annotation, polled) === "revert"
+        ? { ...previous, ...annotation }
+        : fillReusedVerdict(previous, annotation);
+      byGene.set(annotation.gene, showCurationRecord(subject, previous, annotation, {
+        source: "enrichment", shownVersionAtFetch: polled, merged,
+      }).record);
       return;
     }
     const merged = keepExternalEvidence(previous, { ...previous, ...annotation }, annotation);
-    byGene.set(annotation.gene, reconcileAutomatedUpdate(subject, previous, annotation, merged, polled));
+    byGene.set(annotation.gene, showCurationRecord(subject, previous, annotation, {
+      source: "enrichment", shownVersionAtFetch: polled, merged,
+    }).record);
   });
   return Array.from(byGene.values()).sort((a, b) => a.gene.localeCompare(b.gene));
 }

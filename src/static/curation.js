@@ -247,7 +247,7 @@ function replaceCurationRecord(subject, next) {
 // ---------------------------------------------------------------------------
 // Every automatic update of a gene or fusion record on screen (an enrichment
 // response, an annotation or fusion-evidence job poll, a retried row, the refresh
-// after a save or revert) goes through reconcileAutomatedUpdate, so the rule for a
+// after a save or revert) goes through showCurationRecord, so the rule for a
 // curator's version can't differ between paths. The server is the authority (it
 // overlays the CURRENT override on every answer); this only keeps an answer that
 // is behind the version on screen from replacing it.
@@ -306,23 +306,82 @@ function automatedUpdateKind(subject, shown, incoming, polled = null) {
   return version === shownVersion ? "same" : "behind";
 }
 
-// `merged` (what the path makes of `incoming`, by default `incoming` itself)
-// after the rule above: the record to keep for `shown`. `incoming` is the raw
-// server record; `merged` may carry fields of `shown`, which are never taken as
-// the server's word on curation.
-function reconcileAutomatedUpdate(subject, shown, incoming, merged = incoming, polled = null) {
-  const kind = automatedUpdateKind(subject, shown, incoming, polled);
+// THE choke point: every record put on screen in place of a displayed gene or
+// fusion record goes through showCurationRecord. The callers are listed in the
+// PR: enrichment (ordinary genes and reused OncoTagger verdicts), annotation and
+// fusion-evidence job polls, retried rows, the in-page refresh after a save, a
+// cancer-call save, a revert or a conflict, and the saved-override fallback when
+// that refresh fails. (Opening a run replaces the whole result: nothing on
+// screen is compared there.)
+//
+// `current`: the record on screen. `incoming`: the candidate as the server sent
+// it (or, for a save fallback, as the saved override makes it), never merged.
+// `merged`: what the path makes of the two (a reused verdict's filled copy, an
+// enrichment merge); by default `incoming`. `shownVersionAtFetch`: the version on
+// screen when the candidate was asked for (shownCuratedVersion), or null.
+//
+// Invariant, enforced here whatever the rule above decided: the curator version
+// on screen never goes down, except on a confirmed revert.
+//
+// Returns { record, outcome }: the record to show and
+//   "shown": the candidate's version is what is now on screen;
+//   "newer_shown": ignored, a newer curator version than the candidate's is on
+//     screen (and it is at least the version a save made here is waiting for):
+//     not a failure, so no fallback may follow;
+//   "ignored": not shown for any other reason (an unproven revert, an unmarked
+//     answer, one older than a save or revert made here that isn't on screen).
+function showCurationRecord(subject, current, incoming, {
+  source = "automatic", shownVersionAtFetch = null, merged = incoming,
+} = {}) {
+  if (!current || !incoming) return { record: merged, outcome: "shown", source };
   const id = curationSubjectId(subject);
   const local = curationState.localVersions.get(id);
-  if (kind === "behind") return withCuratedKeys(subject, shown, merged);
-  if (kind === "same") return withCuratorOwnedFields(subject, shown, merged);
-  if (kind === "revert") return restoredPipelineRecord(subject, shown, incoming, merged);
-  if (local) {
-    // Uncurated content after a local revert is the pipeline version we were waiting for;
-    // any current content after a local save is the version we were waiting for.
-    if (!local.revertedFrom || curationMark(incoming) === false) curationState.pendingRefresh.delete(id);
+  let kind = automatedUpdateKind(subject, current, incoming, shownVersionAtFetch);
+  let record;
+  if (kind === "behind") record = withCuratedKeys(subject, current, merged);
+  else if (kind === "same") record = withCuratorOwnedFields(subject, current, merged);
+  else if (kind === "revert") record = restoredPipelineRecord(subject, current, incoming, merged);
+  else {
+    if (local) {
+      // Uncurated content after a local revert is the pipeline version we were waiting for;
+      // any current content after a local save is the version we were waiting for.
+      if (!local.revertedFrom || curationMark(incoming) === false) curationState.pendingRefresh.delete(id);
+    }
+    record = curationMark(incoming) === true
+      ? adoptedServerVersion(subject, current, incoming, merged)
+      : withServerCuration(current, incoming, merged);
   }
-  return shown ? withServerCuration(shown, incoming, merged) : merged;
+  if (kind !== "revert" && displayedCuratorVersion(record) < displayedCuratorVersion(current)) {
+    // The invariant: nothing but a confirmed revert lowers the version on screen.
+    record = withCuratedKeys(subject, current, merged);
+    kind = "behind";
+  }
+  if (kind !== "behind") return { record, outcome: "shown", source };
+  const shownVersion = displayedCuratorVersion(current);
+  const newer = curationMark(incoming) === true && shownVersion > (incoming.curation_version || 0) &&
+    shownVersion >= (local?.version || 0);
+  return { record, outcome: newer ? "newer_shown" : "ignored", source };
+}
+
+// The curator version a record shows: 0 when it isn't a curator's.
+function displayedCuratorVersion(record) {
+  return record?.curated === true ? record.curation_version || 0 : 0;
+}
+
+// A strictly newer curator version adopted: for every curation key and every
+// section either version owns (the union of their curated_fields), the server's
+// overlaid record wins, so a section the new version released gets the server's
+// pipeline value with its dependent fields and flags. A curator-owned field the
+// server omits is deleted, never carried over; anything else it omits (a reused
+// verdict's external_assessment, a lazily loaded section it didn't send) stays.
+function adoptedServerVersion(subject, current, incoming, merged) {
+  const out = { ...merged };
+  const owned = new Set([...curatorOwnedFields(subject, current), ...curatorOwnedFields(subject, incoming)]);
+  new Set([...curationKeys(subject), ...owned]).forEach((key) => {
+    if (key in incoming) out[key] = incoming[key];
+    else if (owned.has(key)) delete out[key];
+  });
+  return out;
 }
 
 // `merged` with the curation metadata and server-owned flags (recheck_allowed)
@@ -338,10 +397,6 @@ function withServerCuration(shown, incoming, merged) {
   return out;
 }
 
-// For callers with no other merge: a job poll, a fusion-evidence poll, a refresh.
-function reconcileCuratedRecord(subject, existing, incoming, polled = null) {
-  return reconcileAutomatedUpdate(subject, existing, incoming, incoming, polled);
-}
 
 // `incoming` with every curation key of `existing`, as they are there.
 function withCuratedKeys(subject, existing, incoming) {
@@ -442,7 +497,7 @@ function reconcileAnnotationResult(previous, next) {
     ...next,
     annotations: (next.annotations || []).map((annotation) => {
       const subject = geneCurationSubject(annotation, next);
-      return reconcileCuratedRecord(subject, findCurationRecord(subject, previous), annotation);
+      return showCurationRecord(subject, findCurationRecord(subject, previous), annotation, { source: "job_poll" }).record;
     }),
     fusion_evidence: reconcileFusionEvidence(previous?.fusion_evidence, next.fusion_evidence),
   };
@@ -454,7 +509,9 @@ function reconcileFusionEvidence(existingList, incomingList) {
   );
   return (incomingList || []).map((item) => {
     const subject = fusionCurationSubject(item);
-    return reconcileCuratedRecord(subject, existingById.get(curationSubjectId(subject)), item);
+    return showCurationRecord(subject, existingById.get(curationSubjectId(subject)), item, {
+      source: "fusion_evidence_poll",
+    }).record;
   });
 }
 
@@ -1159,18 +1216,24 @@ function curationRemovedSections(record, payload) {
   return (record?.curated_fields || []).filter((key) => !(key in (payload || {})));
 }
 
-// After a successful save whose reload failed: overlay the saved override
-// when that is exact, else mark the subject pending refresh (with Retry).
+// After a successful save whose reload FAILED (never one that found a newer
+// version on screen): the saved override is just another candidate record with
+// its version, so it goes through showCurationRecord and can't replace a higher
+// version on screen. It is overlaid when that is exact, else the subject is
+// marked pending refresh (with Retry).
 function applySavedCurationFallback(subject, saved) {
   const id = curationSubjectId(subject);
   const record = findCurationRecord(subject);
   if (!record) return;
+  const candidate = curatedRecordFromOverride(subject, record, saved);
+  const shown = showCurationRecord(subject, record, candidate, { source: "save_fallback" });
+  if (shown.outcome !== "shown") return;
   if (curationRemovedSections(record, saved.override?.payload).length) {
     curationState.pendingRefresh.add(id);
     curationState.pendingRefreshKind.set(id, "save");
     return;
   }
-  replaceCurationRecord(subject, curatedRecordFromOverride(subject, record, saved));
+  replaceCurationRecord(subject, shown.record);
 }
 
 function markCurationRevertPending(id) {
@@ -1296,11 +1359,7 @@ async function saveCurationDraft(session) {
       return;
     }
     const saved = await response.json();
-    curationState.localVersions.set(curationSubjectId(session.subject), { version: saved.version, revertedFrom: 0 });
-    curationState.pendingRefresh.delete(curationSubjectId(session.subject));
-    // Render what the server serves; fall back to the saved (full) override.
-    const fresh = await reloadCurationSubject(session.subject).catch(() => null);
-    if (!fresh) applySavedCurationFallback(session.subject, saved);
+    await showSavedCuration(session.subject, saved);
     curationState.busy = false;
     discardCurationSession(session);
     // Re-render before closing so focus returns to the re-rendered opener.
@@ -1364,27 +1423,76 @@ function handleCurationSaveError(session, status, detail) {
 // override on every read). Returns the fresh record, or null.
 // Only updates the displayed result when it is that run and shows this exact
 // subject (same tumor context).
+// After a save made here (`saved`: the PUT's answer): the saved run is
+// re-fetched and shown through showCurationRecord; only when that FAILED does
+// the saved override stand in for it (never when a newer version is already on
+// screen). Every save path goes through here.
+async function showSavedCuration(subject, saved) {
+  const id = curationSubjectId(subject);
+  curationState.localVersions.set(id, { version: saved.version, revertedFrom: 0 });
+  curationState.pendingRefresh.delete(id);
+  const refreshed = await refreshCurationSubject(subject);
+  if (refreshed.status === "failed") applySavedCurationFallback(subject, saved);
+  return refreshed;
+}
+
+// After a revert made here of `version`: the pipeline version is shown when the
+// refresh brings it (or a newer version is on screen); otherwise the old curated
+// content is marked pending, never presented as current. Every revert path goes
+// through here.
+async function showRevertedCuration(subject, version) {
+  const id = curationSubjectId(subject);
+  curationState.localVersions.set(id, { version: 0, revertedFrom: version });
+  const refreshed = await refreshCurationSubject(subject);
+  if (refreshed.status !== "failed") curationState.pendingRefresh.delete(id);
+  else markCurationRevertPending(id);
+  return refreshed;
+}
+
+// Re-fetches the saved run and shows `subject`'s record from it through
+// showCurationRecord. Never throws: returns refreshOutcome's { status, record }.
+async function refreshCurationSubject(subject) {
+  try {
+    return await reloadCurationSubject(subject);
+  } catch {
+    return refreshOutcome(null);
+  }
+}
+
 async function reloadCurationSubject(subject) {
-  if (subject.type === "fusion_partner") return reloadPartnerCurationViews(subject);
+  if (subject.type === "fusion_partner") {
+    // A partner lookup is replaced wholesale by a fresh lookup (no run record).
+    const fresh = await reloadPartnerCurationViews(subject);
+    return { status: fresh ? "shown" : "failed", record: fresh };
+  }
   const runId = state.currentResult?.run_id;
-  if (!runId || !findCurationRecord(subject)) return null;
+  if (!runId || !findCurationRecord(subject)) return refreshOutcome(null);
   // The version on screen as the request goes out: the server looks overrides up
   // when it answers, so an uncurated answer to it proves a revert since, made
   // here or in another browser (curationRevertConfirmed).
   const polled = shownCuratedVersion(subject, findCurationRecord(subject));
   const response = await fetch(`/v1/annotate/${encodeURIComponent(runId)}`);
-  if (!response.ok) return null;
+  if (!response.ok) return refreshOutcome(null);
   const result = await response.json();
   const found = findCurationRecord(subject, result);
-  if (!found || state.currentResult?.run_id !== runId) return null;
-  const shown = findCurationRecord(subject);
-  const kind = automatedUpdateKind(subject, shown, found, polled);
+  if (!found || state.currentResult?.run_id !== runId) return refreshOutcome(null);
   // Asked for after this save or revert: an answer behind it keeps what is shown.
-  const fresh = reconcileCuratedRecord(subject, shown, found, polled);
-  if (!replaceCurationRecord(subject, fresh)) return null;
-  // Refreshed only when the server's version is what is now shown; an answer the
-  // rule kept off the screen (behind what is shown) is not a refresh.
-  return kind === "behind" ? null : fresh;
+  const shown = showCurationRecord(subject, findCurationRecord(subject), found, {
+    source: "refresh", shownVersionAtFetch: polled,
+  });
+  if (!replaceCurationRecord(subject, shown.record)) return refreshOutcome(null);
+  return refreshOutcome(shown);
+}
+
+// What a refresh did, for its caller: { status, record }, status
+//   "shown": the server's version is now on screen;
+//   "newer_shown": the answer was older than the curator version on screen,
+//     which is kept: not a failure, so no fallback may follow;
+//   "failed": nothing current could be shown (no answer, or one that can't
+//     be confirmed): the caller falls back or marks the record pending.
+function refreshOutcome(shown) {
+  if (!shown) return { status: "failed", record: null };
+  return { status: shown.outcome === "ignored" ? "failed" : shown.outcome, record: shown.record };
 }
 
 // Whether the record on screen for `subject` is the version `current` (the
@@ -1649,19 +1757,8 @@ async function saveCurationCall(subject, edit, errorNode, controls) {
       return;
     }
     const id = curationSubjectId(subject);
-    let fresh;
-    if (reverting) {
-      curationState.localVersions.set(id, { version: 0, revertedFrom: current.version });
-      fresh = await reloadCurationSubject(subject).catch(() => null);
-      if (fresh) curationState.pendingRefresh.delete(id);
-      else markCurationRevertPending(id);
-    } else {
-      const saved = await response.json();
-      curationState.localVersions.set(id, { version: saved.version, revertedFrom: 0 });
-      curationState.pendingRefresh.delete(id);
-      fresh = await reloadCurationSubject(subject).catch(() => null);
-      if (!fresh) applySavedCurationFallback(subject, saved);
-    }
+    if (reverting) await showRevertedCuration(subject, current.version);
+    else await showSavedCuration(subject, await response.json());
     curationState.busy = false;
     curationState.callDrafts.delete(id);
     refreshCurationView(subject);
@@ -1694,13 +1791,13 @@ async function reloadAfterCurationConflict(session) {
       return;
     }
     if (!canCurate()) return;
-    const refreshed = await reloadCurationSubject(session.subject).catch(() => null);
+    const refreshed = await refreshCurationSubject(session.subject);
     if (!canCurate()) return;
     const override = current.override;
     const changes = override
       ? `v${current.version} by ${override.curator_email} on ${formatCurationDate(override.updated_at)}`
       : `v${current.version} (the curated version was reverted to pipeline output)`;
-    if (refreshed && curationShowsVersion(session.subject, current)) {
+    if (refreshed.status === "shown" && curationShowsVersion(session.subject, current)) {
       // The latest content is on screen, so saving over it is an informed choice;
       // only now does the save target it.
       refreshCurationView(session.subject);
@@ -1775,12 +1872,8 @@ async function revertCuration(subject, version, errorNode, button, cancelButton)
       }
       return;
     }
-    curationState.localVersions.set(curationSubjectId(subject), { version: 0, revertedFrom: version });
-    const fresh = await reloadCurationSubject(subject).catch(() => null);
+    const fresh = (await showRevertedCuration(subject, version)).status !== "failed";
     curationState.busy = false;
-    if (fresh) curationState.pendingRefresh.delete(curationSubjectId(subject));
-    // Don't present the old curated content as current: mark it pending.
-    else markCurationRevertPending(curationSubjectId(subject));
     // Re-render before closing so focus returns to the re-rendered card.
     refreshCurationView(subject);
     closeCurationAuxModal();
@@ -1800,7 +1893,8 @@ async function retryCurationRefresh(subject, button) {
   curationState.busy = true;
   button.disabled = true;
   try {
-    const fresh = await reloadCurationSubject(subject).catch(() => null);
+    const refreshed = await refreshCurationSubject(subject);
+    const fresh = refreshed.status === "failed" ? null : findCurationRecord(subject) || refreshed.record;
     if (fresh) {
       curationState.pendingRefresh.delete(curationSubjectId(subject));
       showCurationToast(
