@@ -23,6 +23,7 @@ function geneAnnotation(overrides = {}) {
     quality_flags: [],
     retrieved_pmids: [],
     retrieval_count: 0,
+    curated: false, // the server always says (GeneAnnotation.curated)
     ...overrides,
   };
 }
@@ -956,6 +957,241 @@ async function test_an_open_editor_names_a_retracted_pmid_still_in_its_draft() {
   assert.match(notice(), /PMID 111/, "still named when reopened");
 }
 
+// Browser A shows ALK v3 (citations 333); browser B reverts it to the pipeline
+// version (111). A's save conflicts and A reloads the latest version in the page.
+// `run` is the saved run as the server then serves it.
+async function revertedElsewhereThenReloaded(run) {
+  const puts = [];
+  const V3 = {
+    version: 3,
+    override: { curator_email: "b@x", updated_at: "2026-10-10T00:00:00Z", payload: { citations: ["333"] } },
+  };
+  let current = V3;
+  const app = loadCurationApp({
+    routes: jobRoutes({
+      current: () => current,
+      extra: async (method, url, reqBody) => {
+        if (method === "PUT") {
+          puts.push(reqBody);
+          return [409, { detail: { current_version: 0 } }];
+        }
+        if (method === "GET" && url === "/v1/annotate/run-1") return run;
+        return undefined;
+      },
+    }),
+  });
+  render(app, geneResult({
+    citations: ["333"], curated: true, curated_by: "b@x", curated_at: "2026-10-10T00:00:00Z",
+    curation_version: 3, curated_fields: ["citations"],
+  }));
+  await toDraft(app);
+  const session = app.curationState.sessions.get("gene|ALK|luad");
+  assert.strictEqual(session.baseVersion, 3);
+  current = { version: 0, override: null }; // B reverted
+  footerButton(app, "save").click();
+  await waitFor(() => byData(app.root("curation-status"), "curation", "reload-conflict").length, "conflict");
+  oneByData(app.root("curation-status"), "curation", "reload-conflict").click();
+  await waitFor(() => !app.curationState.busy && /Loaded|couldn't/.test(
+    byData(app.root("curation-status"), "curation", "message")[0]?.textContent || ""), "reloaded");
+  return {
+    app, session, puts,
+    shown: app.state.currentResult.annotations[0],
+    message: oneByData(app.root("curation-status"), "curation", "message").textContent,
+  };
+}
+
+async function test_reload_after_a_revert_in_another_browser_shows_the_pipeline_version() {
+  const { session, shown, message } = await revertedElsewhereThenReloaded([200, geneResult({ citations: ["111"] })]);
+  assert.strictEqual(shown.curated, false);
+  assert.deepStrictEqual([...shown.citations], ["111"], "the reverted (pipeline) content is on screen");
+  assert.strictEqual(session.baseVersion, 0, "the save now targets the revert");
+  assert.match(message, /reverted to pipeline output.*The results now show it/);
+}
+
+// The run can't confirm the revert: the server couldn't look overrides up
+// (curation_unavailable), or still serves v3. Nothing stale is reported as
+// current, and the save keeps targeting v3.
+async function test_reload_that_cannot_show_the_revert_keeps_the_expected_version() {
+  const unavailable = geneResult({
+    citations: ["111"],
+    quality_flags: [{ code: "curation_unavailable", label: "Curator edits unavailable", severity: "critical" }],
+  });
+  const stillV3 = geneResult({
+    citations: ["333"], curated: true, curated_by: "b@x", curation_version: 3, curated_fields: ["citations"],
+  });
+  for (const [label, run] of [["unavailable", [200, unavailable]], ["still v3", [200, stillV3]], ["down", [500, { detail: "x" }]]]) {
+    const { session, shown, message } = await revertedElsewhereThenReloaded(run);
+    assert.strictEqual(session.baseVersion, 3, `${label}: not advanced`);
+    assert.match(message, /couldn't be refreshed.*still targets v3/, `${label}: ${message}`);
+    assert.ok(!/The results now show it/.test(message), label);
+    assert.deepStrictEqual([...shown.citations], ["333"], `${label}: what is shown is unchanged`);
+  }
+}
+
+// A saves v1; while its post-save refresh is in flight, B saves v2 and an
+// enrichment shows v2 on A. A's refresh then answers with v1 (delayed), or fails.
+// Neither may put v1 back: the refresh's older answer is ignored as stale ("a
+// newer version is shown"), and a failed refresh's saved-override fallback is
+// just a candidate with version 1, which can't replace v2.
+async function savedHereWhileANewerVersionArrives(runAnswer) {
+  let app;
+  const v2 = geneAnnotation({
+    cancer_association_rationale: "B's v2 rationale.", citations: ["999"], curated: true, curated_by: "b@x",
+    curated_at: "2026-10-13T00:00:00Z", curation_version: 2, curated_fields: ["cancer_association_rationale", "citations"],
+  });
+  app = loadCurationApp({
+    routes: jobRoutes({
+      extra: async (method, url, reqBody) => {
+        if (method === "PUT") return [200, { version: 1, override: { curator_email: "a@x", updated_at: "2026-10-12T00:00:00Z", payload: reqBody.payload } }];
+        if (method === "GET" && url === "/v1/annotate/run-1") {
+          // The enrichment that lands first, as mergeAnnotations applies it.
+          const polled = app.shownCuratedVersion(geneSubject(app), app.state.currentResult.annotations[0]);
+          app.state.currentResult = {
+            ...app.state.currentResult,
+            annotations: app.mergeAnnotations(app.state.currentResult.annotations, [v2], polled),
+          };
+          return runAnswer();
+        }
+        return undefined;
+      },
+    }),
+  });
+  render(app, geneResult());
+  await saveOnce(app, 1);
+  await waitFor(() => !app.curationState.busy, "save finished");
+  return app;
+}
+
+function assertShowsV2(app, label) {
+  const shown = app.state.currentResult.annotations[0];
+  assert.strictEqual(shown.curation_version, 2, label);
+  assert.strictEqual(shown.cancer_association_rationale, "B's v2 rationale.", `${label}: not A's older rationale`);
+  assert.deepStrictEqual([...shown.citations], ["999"], label);
+  assert.ok(!app.curationState.pendingRefresh.size, `${label}: nothing pending`);
+}
+
+async function test_a_delayed_post_save_refresh_never_puts_an_older_version_back() {
+  const v1 = geneResult({
+    cancer_association_rationale: "Suggested rationale.", curated: true, curated_by: "a@x",
+    curation_version: 1, curated_fields: ["cancer_association_rationale"],
+  });
+  assertShowsV2(await savedHereWhileANewerVersionArrives(() => [200, v1]), "delayed v1 answer");
+}
+
+async function test_a_failed_post_save_refresh_never_falls_back_over_a_newer_version() {
+  assertShowsV2(await savedHereWhileANewerVersionArrives(() => [500, { detail: "down" }]), "failed refresh");
+}
+
+// A changes the call to No; B saves v4 with the call Yes; A's save conflicts and
+// the results can't be refreshed. The preview must show v4's call before A can
+// confirm it, and only the confirmed PUT targets v4.
+async function conflictWithOppositeCall(v4Payload) {
+  const puts = [];
+  let current = { version: 0, override: null };
+  const app = loadCurationApp({
+    routes: jobRoutes({
+      current: () => current,
+      extra: async (method, url, reqBody) => {
+        if (method === "PUT") {
+          puts.push(reqBody);
+          return [200, { version: 5, override: { curator_email: "a@x", updated_at: "2026-10-12T00:00:00Z", payload: reqBody.payload } }];
+        }
+        if (method === "GET" && url === "/v1/annotate/run-1") return [500, { detail: "run store down" }];
+        return undefined;
+      },
+    }),
+  });
+  render(app, geneResult());
+  await toDraft(app);
+  const call = oneByData(app.root("curation-body"), "curation", "cancer-associated");
+  call.value = "false";
+  call.fire("change");
+  current = { version: 4, override: { curator_email: "b@x", updated_at: "2026-10-11T00:00:00Z", payload: v4Payload } };
+  footerButton(app, "save").click();
+  await waitFor(() => byData(app.root("curation-status"), "curation", "reload-conflict").length, "conflict");
+  assert.strictEqual(puts.length, 0);
+  const session = app.curationState.sessions.get("gene|ALK|luad");
+  oneByData(app.root("curation-status"), "curation", "reload-conflict").click();
+  await waitFor(() => byData(app.root("curation-status"), "curation", "conflict-preview").length, "preview");
+  assert.strictEqual(session.baseVersion, 0, "not advanced by the preview alone");
+  return { app, session, puts };
+}
+
+const previewEntries = (app) => {
+  const preview = oneByData(app.root("curation-status"), "curation", "conflict-preview");
+  const terms = preview.querySelectorAll("dt").map((el) => el.textContent);
+  const values = preview.querySelectorAll("dd").map((el) => el.textContent);
+  return terms.map((term, index) => [term, values[index]]);
+};
+
+async function test_a_conflict_preview_shows_the_other_curators_call_before_it_can_be_confirmed() {
+  const { app, session, puts } = await conflictWithOppositeCall({
+    cancer_associated: true, cancer_association_rationale: "B's rationale.", citations: ["9"],
+  });
+  const entries = previewEntries(app);
+  assert.ok(entries.some(([term, value]) => term === "Cancer-associated call" && value === "Yes"),
+    `v4's call is shown: ${JSON.stringify(entries)}`);
+  oneByData(app.root("curation-status"), "curation", "accept-conflict").click();
+  assert.strictEqual(session.baseVersion, 4);
+  footerButton(app, "save").click();
+  await waitFor(() => puts.length, "PUT");
+  assert.strictEqual(puts[0].expected_version, 4);
+  assert.strictEqual(puts[0].payload.cancer_associated, false, "A's call, saved knowingly over v4's Yes");
+}
+
+// Every section of the list is shown, set or not: a v4 that sets no call says so.
+async function test_a_conflict_preview_says_when_the_other_version_sets_no_call() {
+  const { app } = await conflictWithOppositeCall({ cancer_association_rationale: "B's rationale." });
+  const entries = previewEntries(app);
+  assert.ok(entries.some(([term, value]) => term === "Cancer-associated call" && /No curator-set call/.test(value)),
+    JSON.stringify(entries));
+}
+
+// A section the preview can't show (here one the page doesn't know) blocks the
+// confirmation: there is no "I've reviewed" button and the save keeps its target.
+async function test_a_conflict_preview_missing_a_section_cannot_be_confirmed() {
+  const { app, session } = await conflictWithOppositeCall({ cancer_associated: true, future_section: ["x"] });
+  assert.strictEqual(byData(app.root("curation-status"), "curation", "accept-conflict").length, 0);
+  assert.match(oneByData(app.root("curation-status"), "curation", "preview-incomplete").textContent,
+    /future_section.*still targets v0/);
+  assert.strictEqual(session.baseVersion, 0);
+}
+
+// Derived from the one section list: every curator-ownable section of every
+// subject type has a preview renderer that shows it set and unset, and an
+// editor draft only ever writes sections of the list. Adding a section to the
+// list without preview coverage fails here.
+async function test_every_curator_ownable_section_has_preview_coverage() {
+  const app = loadCurationApp();
+  const samples = {
+    cancer_associated: false, cancer_association_rationale: "R.", citations: ["1"], evidence_cards: [],
+    supporting_quotes: [{ pmid: "1", quote: "Q." }], therapeutic_precedent: { summary: "S.", precedents: [] },
+    interpretation: "I.", well_supported: true, has_precedent: false, pmids: ["1"],
+  };
+  const tables = app.curationSectionTables();
+  for (const [type, sections] of Object.entries(tables.fields)) {
+    for (const section of Object.keys(sections)) {
+      assert.ok(tables.preview[section], `${type}.${section} has a preview renderer`);
+      assert.ok(section in samples, `${type}.${section} has a sample here`);
+      for (const payload of [{ [section]: samples[section] }, {}]) {
+        const shown = app.curationPreviewSections({ type }, payload, geneAnnotation())
+          .find(([name]) => name === section);
+        assert.ok(shown && shown[1].length, `${type}.${section} is shown when ${section in payload ? "set" : "unset"}`);
+      }
+    }
+  }
+  render(app, geneResult());
+  const session = app.getCurationSession(geneSubject(app), "evidence");
+  session.draft = {
+    cards: [], rationale: "R.", rationaleShown: "R.", rationaleStored: "R.", quotes: [],
+    precedent: { summary: "", items: [] }, cancerAssociated: false, callInitial: null,
+  };
+  session.submitted = { include: { evidence: true, precedent: true }, lists: { evidence: [] } };
+  const written = Object.keys(app.buildCurationPayload(session, {}));
+  assert.ok(written.includes("cancer_associated") && written.includes("citations"), written.join());
+  written.forEach((section) => assert.ok(section in tables.fields.gene, `a draft writes ${section}`));
+}
+
 async function test_conflict_reload_with_failed_run_refresh_requires_reviewing_preview() {
   const puts = [];
   let current = { version: 0, override: null };
@@ -1645,6 +1881,14 @@ runTests("curation UI", [
   test_failed_conflict_reload_keeps_expected_version,
   test_focus_trap_and_inert_background,
   test_revert_with_failed_reload_shows_pending_refresh,
+  test_reload_after_a_revert_in_another_browser_shows_the_pipeline_version,
+  test_reload_that_cannot_show_the_revert_keeps_the_expected_version,
+  test_a_delayed_post_save_refresh_never_puts_an_older_version_back,
+  test_a_failed_post_save_refresh_never_falls_back_over_a_newer_version,
+  test_a_conflict_preview_shows_the_other_curators_call_before_it_can_be_confirmed,
+  test_a_conflict_preview_says_when_the_other_version_sets_no_call,
+  test_a_conflict_preview_missing_a_section_cannot_be_confirmed,
+  test_every_curator_ownable_section_has_preview_coverage,
   test_conflict_reload_with_failed_run_refresh_requires_reviewing_preview,
   test_conflict_with_revert_and_failed_refresh_keeps_version,
   test_a_conflict_preview_leaves_out_papers_retracted_for_the_run,

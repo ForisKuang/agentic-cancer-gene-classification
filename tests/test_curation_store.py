@@ -274,3 +274,130 @@ async def test_replace_check_runs_in_the_save_transaction(mysql_store):
     from tests.test_curation_extended import assert_replace_check_contract
 
     await assert_replace_check_contract(mysql_store, "CURTEST-PARTNER")
+
+
+# ---------------------------------------------------------------------------
+# Real MySQL: an automated run write vs a curator's save
+# (RunStore.merge_run_result_unless_curated, used by run retries)
+# ---------------------------------------------------------------------------
+
+_GUARD_RUN = "curtest-guarded-run"
+_GUARD_KEY = ("CURTEST1", "luad")
+
+
+async def _guarded_run(store):
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute("DELETE FROM runs WHERE run_id = %s", (_GUARD_RUN,))
+    await store.save_run(
+        _GUARD_RUN, "2026-12-21T00:00:00+00:00", {"fusions": []},
+        {"run_id": _GUARD_RUN, "annotations": [{"gene": "CURTEST1", "gene_summary": "pipeline"}]},
+    )
+
+
+async def _until_waiting_on_a_lock(store, table, task, timeout=30.0):
+    """Poll until a statement on `table` from another connection is waiting on
+    a lock, while `task` (the statement's caller) hasn't finished. Returns how
+    that was seen: an InnoDB transaction in LOCK WAIT (needs the PROCESS
+    privilege), else, for a user without it, the statement still running on
+    the user's own processlist while this transaction holds its locks."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    precise = True
+    async with store._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            while True:
+                assert not task.done(), "the save finished without waiting on the lock"
+                if precise:
+                    try:
+                        await cursor.execute(
+                            "SELECT COUNT(*) FROM information_schema.innodb_trx "
+                            "WHERE trx_state = 'LOCK WAIT' AND trx_query LIKE %s",
+                            (f"%{table}%",),
+                        )
+                        if (await cursor.fetchone())[0]:
+                            return "innodb_trx LOCK WAIT"
+                    except pymysql.err.OperationalError as error:
+                        if error.args[0] != 1227:  # ER_SPECIFIC_ACCESS_DENIED_ERROR (PROCESS)
+                            raise
+                        precise = False
+                if not precise:
+                    await cursor.execute(
+                        "SELECT COUNT(*) FROM information_schema.processlist "
+                        "WHERE id <> CONNECTION_ID() AND info LIKE %s AND info NOT LIKE %s AND time >= 1",
+                        (f"%{table}%", "%information_schema%"),
+                    )
+                    if (await cursor.fetchone())[0]:
+                        return "processlist"
+                assert asyncio.get_running_loop().time() < deadline, "the save never waited on the lock"
+                # InnoDB refreshes the innodb_trx view only when it hasn't been
+                # read for 0.1s: polling faster would keep reading a stale copy.
+                await asyncio.sleep(0.25)
+
+
+def _write_unless_curated(seen):
+    """A mutate that records what it saw and writes only when nothing is curated."""
+
+    def mutate(stored, curated):
+        seen.append(set(curated))
+        if not curated:
+            stored["annotations"][0]["gene_summary"] = "automated"
+        return stored
+
+    return mutate
+
+
+async def test_guarded_merge_sees_a_save_committed_inside_its_transaction(mysql_store):
+    """The save commits after the run row is locked but before ownership is read:
+    the write sees it and leaves the gene alone."""
+    await _guarded_run(mysql_store)
+    seen = []
+
+    async def keys(_stored):
+        # Another connection; the run row lock doesn't block a curator's save.
+        await asyncio.wait_for(_save(mysql_store, 0, {"citations": ["111"]}), timeout=10)
+        return [_GUARD_KEY]
+
+    await mysql_store.merge_run_result_unless_curated(_GUARD_RUN, _write_unless_curated(seen), keys)
+
+    assert seen == [{_GUARD_KEY}]
+    stored = await mysql_store.get_run(_GUARD_RUN)
+    assert stored["annotations"][0]["gene_summary"] == "pipeline"
+
+
+async def test_a_save_started_after_the_ownership_read_waits_for_the_write(mysql_store):
+    """No override when ownership is read: a save that starts then is held by the
+    locking read's gap lock until the write commits, so it lands after it."""
+    await _guarded_run(mysql_store)
+    seen = []
+    write = _write_unless_curated(seen)
+    save = {}
+
+    async def mutate(stored, curated):
+        save["task"] = asyncio.create_task(_save(mysql_store, 0, {"citations": ["111"]}))
+        # Released only once the save is seen waiting on this transaction's lock.
+        save["evidence"] = await _until_waiting_on_a_lock(mysql_store, "curated_overrides", save["task"])
+        save["blocked"] = not save["task"].done()
+        return write(stored, curated)
+
+    await mysql_store.merge_run_result_unless_curated(_GUARD_RUN, mutate, lambda _stored: [_GUARD_KEY])
+    saved = await asyncio.wait_for(save["task"], timeout=30)
+
+    assert seen == [set()]
+    assert save["blocked"], "the save did not wait for the automated write"
+    assert save["evidence"] in ("innodb_trx LOCK WAIT", "processlist")
+    assert saved.version == 1
+    stored = await mysql_store.get_run(_GUARD_RUN)
+    assert stored["annotations"][0]["gene_summary"] == "automated"
+    assert (await mysql_store.get_curated_override("gene", *_GUARD_KEY)).version == 1
+
+
+async def test_guarded_merge_writes_nothing_when_its_check_fails(mysql_store):
+    await _guarded_run(mysql_store)
+
+    def keys(_stored):
+        raise RuntimeError("tumor context unknown")
+
+    with pytest.raises(RuntimeError):
+        await mysql_store.merge_run_result_unless_curated(_GUARD_RUN, _write_unless_curated([]), keys)
+    stored = await mysql_store.get_run(_GUARD_RUN)
+    assert stored["annotations"][0]["gene_summary"] == "pipeline"

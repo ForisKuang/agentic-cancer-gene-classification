@@ -1149,27 +1149,14 @@ async function pollAnnotationJob(statusUrl, { onFirstStatus = () => {} } = {}) {
       onFirstStatus();
     }
     firstStatus = false;
-    const partial = reconcileAnnotationResult(state.currentResult, status.result || {
-      run_id: status.job_id,
-      timestamp: "",
-      fusions_processed: status.fusions_processed,
-      genes_annotated: status.genes_total || status.genes_completed,
-      annotations: status.annotations || [],
-      // Completed genes' tumor context, so enrichment started mid-run gets the
-      // right tumor-scoped curator override.
-      annotation_tumor_types: status.annotation_tumor_types || {},
-      fusion_evidence: state.currentResult?.fusion_evidence || [],
-      timings_ms: status.timings_ms || {},
-    });
+    // A save/revert made here, or a curator's version on screen, survives it.
+    const partial = reconcileAnnotationResult(state.currentResult, polledResult(status));
     state.currentResult = partial;
     renderAnnotationResult(partial);
     updateExportState({ annotationExportDisabled: status.status !== "complete" });
     elements.shareRun.disabled = status.status !== "complete";
 
     if (status.status === "complete") {
-      // A save/revert made while this job ran must survive its final result.
-      state.currentResult = reconcileAnnotationResult(state.currentResult, status.result);
-      renderAnnotationResult(state.currentResult);
       return state.currentResult;
     }
 
@@ -1177,6 +1164,22 @@ async function pollAnnotationJob(statusUrl, { onFirstStatus = () => {} } = {}) {
     setMessage(`Annotation running: ${status.genes_completed}/${total} genes complete.`, "info");
     await sleep(1500);
   }
+}
+
+// An annotation job status as a result: its completed result, or the progress so far.
+function polledResult(status) {
+  return status.result || {
+    run_id: status.job_id,
+    timestamp: "",
+    fusions_processed: status.fusions_processed,
+    genes_annotated: status.genes_total || status.genes_completed,
+    annotations: status.annotations || [],
+    // Completed genes' tumor context, so enrichment started mid-run gets the
+    // right tumor-scoped curator override.
+    annotation_tumor_types: status.annotation_tumor_types || {},
+    fusion_evidence: state.currentResult?.fusion_evidence || [],
+    timings_ms: status.timings_ms || {},
+  };
 }
 
 function isFusionInputValue(value) {
@@ -1248,7 +1251,11 @@ function mergeFusionEvidence(existing, incoming) {
     const key = fusionEvidenceKey(item);
     if (replacements.has(key)) {
       const next = replacements.get(key);
-      merged.push(fusionEvidenceSucceeded(item) && !fusionEvidenceSucceeded(next) ? item : next);
+      // A re-run card replaces this one only through showCurationRecord, so a
+      // curator's version of the fusion on screen is never replaced by it.
+      merged.push(fusionEvidenceSucceeded(item) && !fusionEvidenceSucceeded(next)
+        ? item
+        : showCurationRecord(fusionCurationSubject(next), item, next, { source: "fusion_evidence_rerun" }).record);
       replaced.add(key);
     } else {
       merged.push(item);
@@ -1474,9 +1481,10 @@ function isTransientAnnotationError(message) {
 
 // Error rows the server can plausibly fix on a retry. Deterministic rejections
 // (bad accession, mismatched transcript) are deliberately excluded.
+// Never a gene the server marks as not to be retried (recheckAllowed).
 function retryableErrorAnnotations(annotations) {
   return (annotations || []).filter(
-    (annotation) => annotation.error && isTransientAnnotationError(annotation.error),
+    (annotation) => annotation.error && isTransientAnnotationError(annotation.error) && recheckAllowed(annotation),
   );
 }
 
@@ -1484,14 +1492,31 @@ function retryableErrorAnnotations(annotations) {
 // Re-check them with force_refresh, since a cached low-evidence result would
 // just repeat itself.
 // `annotations`: as shown (shownResult), so a gene whose last citation a learned
-// retraction hid is included; the server strips it from the saved run too. Not
-// when that citation was a curator's: the list is the curator's to change, the
-// saved pipeline row still has a result, and the server would reject the re-check.
+// retraction hid is included; the server strips it from the saved run too. Never
+// a gene the server marks as not re-checkable (a curator's, even one whose
+// curator left it no citations): the server would refuse it.
 function recheckNoResultAnnotations(annotations) {
-  const stored = new Map((state.currentResult?.annotations || []).map((annotation) => [annotation.gene, annotation]));
   return (annotations || []).filter((annotation) => isRetryEligible(annotation, "noresult") &&
-    (!annotation.curated_fields?.includes("citations") ||
-      (stored.get(annotation.gene) || annotation).insufficient_evidence));
+    recheckAllowed(annotation));
+}
+
+// The server decides whether a gene may be re-checked at all: recheck_allowed is
+// false where a curator owns its content (or that can't be ruled out), and it
+// refuses such a re-check. A record from before that field was served is judged
+// by the same rule: a curator's version is never re-checked.
+function recheckAllowed(annotation) {
+  if (annotation.recheck_allowed === false) return false;
+  return annotation.recheck_allowed === true || !annotation.curated;
+}
+
+// Rows that would be retried but for a curation lookup that failed (the server
+// fails closed: recheck_allowed false, curation_unavailable). Not a curator's:
+// shown as pipeline output that can be retried once the check works again.
+function curationUncheckedRetries(annotations) {
+  return (annotations || []).filter((annotation) => !annotation.curated &&
+    annotation.recheck_allowed === false &&
+    (annotation.quality_flags || []).some((flag) => flag.code === "curation_unavailable") &&
+    (isRetryEligible(annotation, "noresult") || isRetryEligible(annotation, "errors")));
 }
 
 // Same normalization as the server's _normalized_retry_token.
@@ -1569,7 +1594,11 @@ function rowHasGeneIdentity(row) {
 // the retried input now resolves to a different gene, to none, or no usable
 // result came back for it. Rows are judged as shown in `run`, the server's as
 // stored without their retracted papers.
-function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches = [], run = currentRunKey()) {
+// `tumorTypes`: the retry's annotation_tumor_types: a replaced row is served
+// under the tumor type it was retried with (as the server stores it).
+function mergeRetriedAnnotations(
+  existing, incoming, targets, kind, mismatches = [], run = currentRunKey(), tumorTypes = {},
+) {
   const eligible = (row) => isRetryEligible(shownAnnotation(row, run), kind);
   const merged = [...(existing || [])];
   const updated = new Set();
@@ -1605,9 +1634,13 @@ function mergeRetriedAnnotations(existing, incoming, targets, kind, mismatches =
     }
     if (annotationRank(annotation) < annotationRank(shownAnnotation(merged[first], run))) return;
     const resolvedInputs = mergedResolvedInputs(merged[first], annotation);
-    merged[first] = resolvedInputs.length
-      ? { ...annotation, resolved_inputs: resolvedInputs }
-      : annotation;
+    const written = resolvedInputs.length ? { ...annotation, resolved_inputs: resolvedInputs } : annotation;
+    // A retried row is put on screen like any other record (showCurationRecord),
+    // as the subject it now is: its gene under the tumor type it was retried with.
+    const context = { annotation_tumor_types: { ...(state.currentResult?.annotation_tumor_types || {}), ...tumorTypes } };
+    merged[first] = showCurationRecord(geneCurationSubject(written, context), merged[first], written, {
+      source: "retry", currentSubject: geneCurationSubject(merged[first]),
+    }).record;
     updated.add(normalizedRetryToken(rowGene));
     rest.reverse().forEach((index) => {
       if (annotationRank(shownAnnotation(merged[index], run)) <= annotationRank(annotation)) merged.splice(index, 1);
@@ -1699,14 +1732,19 @@ async function retryFailedAnnotations(kind) {
     const retried = await pollRetriedAnnotationsJob(job.status_url, token);
     // Another run is shown (or another retry started): drop it.
     if (retried === null) return;
-    // Apply only the fully completed retry, matching what the server saved.
+    // Apply only the fully completed retry, matching what the server saved: a
+    // row the server reports it didn't write (retry_outcomes: a curator's
+    // version, a gene the input no longer resolves to) is never merged, whatever
+    // the job returned for it.
     const mismatches = [];
     const merged = mergeRetriedAnnotations(
       state.currentResult.annotations || [],
       retried.annotations,
-      new Set(inputs.map((item) => normalizedRetryToken(item.fusion))),
+      retryTargetsWritten(inputs, retried.outcomes),
       kind,
       mismatches,
+      currentRunKey(),
+      retried.tumorTypes,
     );
     // The server's per-input outcome wins; a mismatch only the page saw
     // still explains why its row didn't change.
@@ -1723,10 +1761,19 @@ async function retryFailedAnnotations(kind) {
     (state.currentResult.annotations || []).forEach((annotation) => {
       if (!unchanged.has(annotation)) state.enrichmentByGene.delete(annotation.gene);
     });
+    // A replaced row takes the tumor type it was retried with; the others keep theirs.
+    const tumorTypes = { ...(state.currentResult.annotation_tumor_types || {}) };
+    const before = new Set(state.currentResult.annotations || []);
+    merged.forEach((annotation) => {
+      if (!before.has(annotation) && annotation.gene in retried.tumorTypes) {
+        tumorTypes[annotation.gene] = retried.tumorTypes[annotation.gene];
+      }
+    });
     state.currentResult = {
       ...state.currentResult,
       annotations: merged,
       genes_annotated: merged.length,
+      annotation_tumor_types: tumorTypes,
     };
     state.annotationRetryStatus = null;
     state.annotationRetryKind = null;
@@ -1746,6 +1793,17 @@ async function retryFailedAnnotations(kind) {
     renderAnnotationResult(state.currentResult);
     setMessage(formatRunError(error.message), "error");
   }
+}
+
+// The retried inputs' row keys, less every row (and input) the server reports in
+// `outcomes` as not written.
+function retryTargetsWritten(inputs, outcomes) {
+  const targets = new Set((inputs || []).map((item) => normalizedRetryToken(item.fusion)));
+  (outcomes || []).forEach((outcome) => {
+    targets.delete(normalizedRetryToken(outcome?.row_gene));
+    targets.delete(normalizedRetryToken(outcome?.input));
+  });
+  return targets;
 }
 
 // Resolves to { annotations, outcomes } for the completed retry, or null once
@@ -1768,6 +1826,7 @@ async function pollRetriedAnnotationsJob(statusUrl, token) {
       return {
         annotations: status.result?.annotations || status.annotations || [],
         outcomes: status.retry_outcomes || [],
+        tumorTypes: status.result?.annotation_tumor_types || status.annotation_tumor_types || {},
       };
     }
 
@@ -1865,51 +1924,49 @@ async function pollFusionEvidenceJob(
 // Enrichment adds to genes already shown; it never adds a gene. `polled` is the
 // curated version on screen when the response was asked for (shownCuratedVersion).
 // Both inputs and the output are records as kept in state, never shownResult()'s.
-// `retracted`: the response's retracted_pmids ({ gene: [pmid] }).
-function mergeAnnotations(existing, enriched, polled = null, retracted = {}) {
+// How a curator's version on screen is kept is decided by showCurationRecord
+// (curation.js), the same as for every other automatic update. Papers the response
+// reports retracted are learned by the caller (rememberRetractions) and left out
+// of what is shown, not out of the stored record.
+// `requestedTumorTypes`: the tumor context the request carried ({ gene: type });
+// an answer about a subject the row no longer is (its tumor type changed while
+// the request was in flight) is stale: an enrichment never changes a row's
+// subject (showCurationRecord's changesSubject: false).
+function mergeAnnotations(existing, enriched, polled = null, requestedTumorTypes = null) {
   const byGene = new Map((existing || []).map((annotation) => [annotation.gene, annotation]));
+  const shownContext = state.currentResult?.annotation_tumor_types || {};
+  const askedContext = { annotation_tumor_types: { ...shownContext, ...(requestedTumorTypes || {}) } };
   (enriched || []).forEach((annotation) => {
     const previous = byGene.get(annotation.gene);
     if (!previous) return;
-    const reported = new Set((retracted[annotation.gene] || []).map(String));
-    annotation = completeCuratedPaperFields(previous, annotation, reported);
+    const subject = geneCurationSubject(annotation, askedContext);
+    const identity = { currentSubject: geneCurationSubject(previous), changesSubject: false };
     if (previous.external_assessment) {
-      const subject = geneCurationSubject(annotation);
-      byGene.set(annotation.gene, curationRevertConfirmed(subject, previous, annotation, polled)
-        ? restoredPipelineRecord(subject, previous, annotation)
-        : fillReusedVerdict(previous, annotation, reported));
+      // A reused OncoTagger verdict keeps its external_assessment (label, papers
+      // block) and otherwise gains only its missing lazy fields; what the curator
+      // owns is decided by the same rule as any other gene (showCurationRecord):
+      // a strictly newer curator's version brings the server's record for every
+      // section either version owns, released ones included.
+      const merged = automatedUpdateKind(subject, previous, annotation, polled) === "revert"
+        ? { ...previous, ...annotation }
+        : fillReusedVerdict(previous, annotation);
+      byGene.set(annotation.gene, showCurationRecord(subject, previous, annotation, {
+        source: "enrichment", shownVersionAtFetch: polled, merged, ...identity,
+      }).record);
       return;
     }
-    const merged = keepReportedCuratedPapers(
-      previous, keepExternalEvidence(previous, { ...previous, ...annotation }, annotation),
-      reported);
-    // A response computed before a curator save here must not undo it.
-    byGene.set(annotation.gene, reconcileCuratedRecord(geneCurationSubject(annotation), previous, merged));
+    const merged = keepExternalEvidence(previous, { ...previous, ...annotation }, annotation);
+    byGene.set(annotation.gene, showCurationRecord(subject, previous, annotation, {
+      source: "enrichment", shownVersionAtFetch: polled, merged, ...identity,
+    }).record);
   });
   return Array.from(byGene.values()).sort((a, b) => a.gene.localeCompare(b.gene));
 }
 
-// A partial response must not erase a curated field. A null precedent is
-// authoritative only when the server reports every previous paper retracted.
-function completeCuratedPaperFields(previous, incoming, retracted) {
-  if (!previous.curated || !incoming.curated ||
-      (previous.curation_version || 0) !== (incoming.curation_version || 0)) return incoming;
-  const completed = { ...incoming };
-  (previous.curated_fields || []).forEach((section) => {
-    const field = CURATED_PAPER_FIELDS[section];
-    if (!field || incoming[field] != null) return;
-    const pmids = previous.clinical_actionability?.pmids || [];
-    const confirmedEmpty = field === "clinical_actionability" && incoming[field] === null &&
-      pmids.length > 0 && pmids.every((pmid) => retracted.has(String(pmid)));
-    if (!confirmedEmpty) completed[field] = previous[field];
-  });
-  return completed;
-}
-
 // A reused OncoTagger verdict only gains the lazy fields still missing here;
-// nothing shown is replaced. Retracted papers are left out by shownResult(), and a
-// confirmed curator revert is handled before this (see mergeAnnotations).
-function fillReusedVerdict(previous, incoming, retracted = new Set()) {
+// nothing shown is replaced, a curator's content included. Retracted papers are
+// left out by shownResult(), and a confirmed revert is handled before this.
+function fillReusedVerdict(previous, incoming) {
   const filled = { ...previous };
   const curated = new Set([...(previous.curated_fields || []), ...(incoming.curated_fields || [])]);
   ["supporting_quotes", "evidence_cards", ...lazyAnnotationFields].forEach((field) => {
@@ -1917,14 +1974,6 @@ function fillReusedVerdict(previous, incoming, retracted = new Set()) {
     const missing = Array.isArray(filled[field]) ? !filled[field].length : !hasFieldValue(filled, field);
     if (missing && incoming[field] !== undefined) filled[field] = incoming[field];
   });
-  if (previous.curated && incoming.curated &&
-      (previous.curation_version || 0) === (incoming.curation_version || 0)) {
-    (previous.curated_fields || []).forEach((section) => {
-      const field = CURATED_PAPER_FIELDS[section];
-      if (field && field in incoming) filled[field] = incoming[field];
-    });
-    return keepReportedCuratedPapers(previous, filled, retracted);
-  }
   return filled;
 }
 
@@ -2104,80 +2153,6 @@ function newerEvidenceFlagWithoutPapers(flag, retracted) {
   return kept.length ? { ...flag, detail: flag.detail.replace(pmids.join(", "), kept.join(", ")) } : null;
 }
 
-// The paper lists of a curator's edit, by the section that sets them.
-const CURATED_PAPER_FIELDS = {
-  citations: "citations", evidence_cards: "evidence_cards", supporting_quotes: "supporting_quotes",
-  therapeutic_precedent: "clinical_actionability",
-};
-
-// A curator's edit coming back (same version) is stored as the server sends it,
-// except that a paper the server removed and reported retracted in this response
-// is kept in the stored record: shownResult() leaves it out for this run only, and
-// the edit can still be carried into another run (reconcileCuratedRecord) with
-// every paper that run has not learned is retracted. Anything else the server
-// removed stays removed, and anything it supplies is kept.
-function keepReportedCuratedPapers(previous, merged, retracted) {
-  const sameEdit = previous.curated && merged.curated &&
-    (merged.curation_version || 0) === (previous.curation_version || 0);
-  if (!sameEdit || !retracted.size) return merged;
-  const kept = { ...merged };
-  (previous.curated_fields || []).forEach((section) => {
-    const field = CURATED_PAPER_FIELDS[section];
-    if (!field) return;
-    kept[field] = field === "clinical_actionability"
-      ? precedentWithReported(previous[field], merged[field], retracted)
-      : listWithReported(previous[field], merged[field], retracted, PAPERS_OF[field]);
-  });
-  return kept;
-}
-
-const pmidPapers = (pmid) => [String(pmid)];
-const itemPapers = (item) => [String(item?.pmid)];
-const componentPapers = (component) => (component?.pmids || []).map(String);
-const PAPERS_OF = { citations: pmidPapers, evidence_cards: itemPapers, supporting_quotes: itemPapers };
-
-// `server`'s list plus the items of `previous` it lacks whose papers are in
-// `retracted`, in `previous`'s order where the two agree.
-function listWithReported(previous, server, retracted, papersOf) {
-  if (!Array.isArray(previous)) return server;
-  const supplied = Array.isArray(server) ? server : [];
-  const key = (item) => JSON.stringify(papersOf(item));
-  const suppliedKeys = new Set(supplied.map(key));
-  const restored = previous.filter((item) => !suppliedKeys.has(key(item)) &&
-    papersOf(item).some((pmid) => retracted.has(pmid)));
-  if (!restored.length) return server;
-  const out = [];
-  const used = new Set();
-  previous.forEach((item) => {
-    if (restored.includes(item)) {
-      out.push(item);
-      return;
-    }
-    const match = supplied.find((candidate) => !used.has(candidate) && key(candidate) === key(item));
-    if (match) {
-      out.push(match);
-      used.add(match);
-    }
-  });
-  supplied.forEach((item) => { if (!used.has(item)) out.push(item); });
-  return out;
-}
-
-// The same rule for a curator's precedent, which the server drops once none of its
-// papers is left.
-function precedentWithReported(previous, server, retracted) {
-  if (!previous) return server;
-  const base = server || { ...previous, pmids: [], evidence: [], score_components: [] };
-  const next = {
-    ...base,
-    pmids: listWithReported(previous.pmids, base.pmids, retracted, pmidPapers),
-    evidence: listWithReported(previous.evidence, base.evidence, retracted, itemPapers),
-    score_components: listWithReported(previous.score_components, base.score_components, retracted, componentPapers),
-  };
-  if (!server && !next.pmids?.length) return server;
-  return ["pmids", "evidence", "score_components"].every((field) => next[field] === base[field]) ? server : next;
-}
-
 // An evidence-only gene's record and flag survive a response without them.
 function keepExternalEvidence(previous, merged, incoming) {
   if (!previous.external_evidence || incoming.external_evidence) return merged;
@@ -2258,7 +2233,9 @@ async function submitAnnotationEnrichment(annotation, label, stale = () => false
   }
 
   const job = await response.json();
-  const enriched = await pollAnnotationEnrichmentJob(job.status_url, annotation.gene, stale, run);
+  // The subject asked about: this gene under the tumor type the request carried.
+  const requested = { [annotation.gene]: tumorTypes[annotation.gene] || null };
+  const enriched = await pollAnnotationEnrichmentJob(job.status_url, annotation.gene, stale, run, requested);
   if (stale()) return null;
   setMessage(`${annotation.gene} ${label} enriched.`, "info");
   return enriched;
@@ -2266,7 +2243,9 @@ async function submitAnnotationEnrichment(annotation, label, stale = () => false
 
 // `run`: the run the request was made for, which its retractions are learned for
 // even when another run is on screen by the time they arrive.
-async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false, run = currentRunKey()) {
+async function pollAnnotationEnrichmentJob(
+  statusUrl, gene, stale = () => false, run = currentRunKey(), requestedTumorTypes = null,
+) {
   while (true) {
     if (stale()) return null;
     const subject = geneCurationSubject({ gene });
@@ -2294,7 +2273,7 @@ async function pollAnnotationEnrichmentJob(statusUrl, gene, stale = () => false,
     if (annotations.length) {
       state.currentResult = {
         ...state.currentResult,
-        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations, polled, status.retracted_pmids || {}),
+        annotations: mergeAnnotations(state.currentResult?.annotations || [], annotations, polled, requestedTumorTypes),
       };
     }
 
@@ -3152,6 +3131,15 @@ function renderNoResultView(hiddenAnnotations) {
 
     list.appendChild(actions);
   }
+  const unchecked = curationUncheckedRetries(hiddenAnnotations);
+  if (state.canModifyRun && unchecked.length) {
+    const note = document.createElement("p");
+    note.className = "annotation-retry-unavailable";
+    note.setAttribute("role", "status");
+    note.textContent = `Curator edits couldn't be checked right now, so ${unchecked.map((a) => a.gene).join(", ")} ` +
+      "can't be re-checked or retried yet. Try again in a moment.";
+    list.appendChild(note);
+  }
 
   hiddenAnnotations.forEach((annotation, index) => {
     const isError = Boolean(annotation.error);
@@ -3176,6 +3164,11 @@ function renderNoResultView(hiddenAnnotations) {
         </div>
       </header>
     `;
+    // A curator's version with no citations is still the curator's: say so. (An
+    // OncoTagger verdict's card says whose call it is below.)
+    const curationPanel = annotation.curated && !annotation.external_assessment
+      ? renderCurationPanel(geneCurationSubject(annotation), annotation) : null;
+    if (curationPanel) card.appendChild(curationPanel);
     // An OncoTagger verdict stands even when ACGC has no result of its own.
     const external = renderExternalVerdict(annotation);
     if (external) {

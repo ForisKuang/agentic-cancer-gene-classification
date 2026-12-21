@@ -208,10 +208,11 @@ function test_enrichment_merge_keeps_a_reused_verdict() {
   const app = loadCurationApp({ auth: { can_curate: false } });
   const curated = { ...STATES.reuse, curated: true, curation_version: 3,
     curated_fields: ["citations"], citations: ["90000001"] };
+  // The same curator version again: an automatic answer never replaces what the
+  // curator set (reconcileAutomatedUpdate), whatever it lists. A paper it reports
+  // retracted is left out of what is shown (shownResult), not of the stored edit.
   const incoming = { ...curated, citations: ["90000002"] };
-  assert.deepStrictEqual([...app.mergeAnnotations([curated], [incoming])[0].citations], ["90000002"]);
-  assert.deepStrictEqual([...app.mergeAnnotations([curated], [incoming], null,
-    { [curated.gene]: ["90000001"] })[0].citations], ["90000001", "90000002"]);
+  assert.deepStrictEqual([...app.mergeAnnotations([curated], [incoming])[0].citations], ["90000001"]);
   for (const record of [curated, (({ external_assessment, ...plain }) => plain)(curated)]) {
     for (const missing of [null, undefined]) {
       const partial = { ...record, citations: missing };
@@ -763,29 +764,159 @@ async function test_a_failed_submission_keeps_the_opened_run_rerunnable() {
 }
 
 // A curated ordinary gene (assessment mode off, no external record) coming back in
-// the same curator version: the card and the CSV export follow the server's lists.
-async function curatedEdit(before, after, retracted_pmids) {
-  const { app } = await enrichWhile(curatedPlain(1, before), curatedPlain(1, after), () => {}, retracted_pmids);
+// the same curator version: the card and the CSV export keep the curator's lists as
+// they are on screen; only a newer version, a confirmed revert, or a retraction the
+// server reports changes them (reconcileAutomatedUpdate).
+async function curatedEdit(before, after, retracted_pmids, afterVersion = 1) {
+  const { app } = await enrichWhile(
+    curatedPlain(1, before), curatedPlain(afterVersion, after), () => {}, retracted_pmids,
+  );
   const csv = app.annotationResultToCsv(app.shownResult());
   return { linked: linkedByCard(app).SYNPLAIN, csv };
 }
 
-// The server removed one of the curator's papers without reporting it retracted
-// (a gene without an external record, before the server reported those): it
-// stays removed, on the card and in the export.
-async function test_a_paper_the_server_removed_from_a_curated_edit_stays_removed() {
+// An answer for the same curator version that lacks one of the curator's papers,
+// without reporting it retracted (a partial answer): the paper stays, on the card
+// and in the export.
+async function test_a_same_version_answer_missing_a_curated_paper_keeps_it() {
   const { linked, csv } = await curatedEdit(["90000071", "90000072"], ["90000072"]);
-  assert.ok(!linked.has("90000071"), `the card links ${[...linked]}`);
-  assert.ok(linked.has("90000072"));
+  assert.ok(linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000071") && csv.includes("90000072"), "the CSV export");
+}
+
+// An answer for the same curator version listing a paper the curator's version on
+// screen lacks: it is not added to the curator's list.
+async function test_a_same_version_answer_listing_another_paper_does_not_add_it() {
+  const { linked, csv } = await curatedEdit(["90000072"], ["90000071", "90000072"]);
+  assert.ok(!linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
+  assert.ok(!csv.includes("90000071"), "the CSV export");
+}
+
+// A strictly newer curator version from the server replaces the lists: a paper it
+// removed leaves the card and the export, and one it added appears on both.
+async function test_a_newer_curator_version_removing_a_paper_removes_it() {
+  const { linked, csv } = await curatedEdit(["90000071", "90000072"], ["90000072"], undefined, 2);
+  assert.ok(!linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
   assert.ok(!csv.includes("90000071") && csv.includes("90000072"), "the CSV export");
 }
 
-// The server now lists a paper the stored copy of the same curator version lacks,
-// and reports nothing as retracted: the paper is shown.
-async function test_a_paper_the_server_supplies_for_a_curated_edit_is_shown() {
-  const { linked, csv } = await curatedEdit(["90000072"], ["90000071", "90000072"]);
+async function test_a_newer_curator_version_adding_a_paper_adds_it() {
+  const { linked, csv } = await curatedEdit(["90000072"], ["90000071", "90000072"], undefined, 2);
   assert.ok(linked.has("90000071") && linked.has("90000072"), `the card links ${[...linked]}`);
-  assert.ok(csv.includes("90000071"), "the CSV export");
+  assert.ok(csv.includes("90000071") && csv.includes("90000072"), "the CSV export");
+}
+
+// The same with a genuine reused OncoTagger verdict (curatedVersion: an
+// external_assessment under the curator's version). A strictly newer curator's
+// version wins: its curator-owned fields are adopted, while the verdict keeps its
+// external_assessment (label, papers block); the same or an older version changes
+// nothing the curator owns.
+async function reusedEdit(before, after) {
+  const { app, shown } = await enrichWhile(before, after);
+  const card = app.root("results-window").querySelectorAll(".annotation-card")
+    .find((node) => node.allText.includes("SYNCUR"));
+  const text = `${card.allText} ${card.querySelectorAll("a").map((a) => a.href || "").join(" ")}`;
+  const linked = new Set([...text.matchAll(/pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)/g)].map((m) => m[1]));
+  return { app, linked, csv: app.annotationResultToCsv(app.shownResult()), shown };
+}
+
+function assertKeepsTheVerdict(shown) {
+  assert.deepStrictEqual(plain(shown.external_assessment), plain(ORIGINAL.external_assessment), "the reused verdict");
+}
+
+async function test_a_newer_curator_version_of_a_reused_verdict_replaces_its_paper() {
+  const { linked, csv, shown } = await reusedEdit(
+    curatedVersion(1, { citations: ["90000077"] }), curatedVersion(2, { citations: ["90000078"] }),
+  );
+  assert.deepStrictEqual(plain(shown.citations), ["90000078"]);
+  assert.strictEqual(shown.curation_version, 2);
+  assert.strictEqual(shown.cancer_association_rationale, "Curator's v2.");
+  assert.ok(linked.has("90000078") && !linked.has("90000077"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000078") && !csv.includes("90000077"), "the CSV export");
+  assertKeepsTheVerdict(shown);
+}
+
+async function test_a_newer_curator_version_of_a_reused_verdict_adds_a_paper() {
+  const { linked, csv, shown } = await reusedEdit(
+    curatedVersion(1, { citations: ["90000077"] }), curatedVersion(2, { citations: ["90000077", "90000079"] }),
+  );
+  assert.ok(linked.has("90000077") && linked.has("90000079"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000077") && csv.includes("90000079"), "the CSV export");
+  assertKeepsTheVerdict(shown);
+}
+
+async function test_a_newer_curator_version_of_a_reused_verdict_removes_a_paper() {
+  const { linked, csv, shown } = await reusedEdit(
+    curatedVersion(1, { citations: ["90000077", "90000079"] }), curatedVersion(2, { citations: ["90000077"] }),
+  );
+  assert.ok(linked.has("90000077") && !linked.has("90000079"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000077") && !csv.includes("90000079"), "the CSV export");
+  assertKeepsTheVerdict(shown);
+}
+
+async function test_the_same_curator_version_of_a_reused_verdict_changes_nothing_it_owns() {
+  const { linked, csv, shown } = await reusedEdit(
+    curatedVersion(1, { citations: ["90000077"] }), curatedVersion(1, { citations: ["90000078"] }),
+  );
+  assert.deepStrictEqual(plain(shown.citations), ["90000077"]);
+  assert.ok(linked.has("90000077") && !linked.has("90000078"), `the card links ${[...linked]}`);
+  assert.ok(csv.includes("90000077") && !csv.includes("90000078"), "the CSV export");
+  assertKeepsTheVerdict(shown);
+}
+
+async function test_an_older_curator_version_of_a_reused_verdict_changes_nothing_it_owns() {
+  const { linked, csv, shown } = await reusedEdit(
+    curatedVersion(2, { citations: ["90000077"] }), curatedVersion(1, { citations: ["90000078"] }),
+  );
+  assert.deepStrictEqual(plain(shown.citations), ["90000077"]);
+  assert.strictEqual(shown.curation_version, 2);
+  assert.strictEqual(shown.cancer_association_rationale, "Curator's v2.");
+  assert.ok(linked.has("90000077") && !linked.has("90000078"), `the card links ${[...linked]}`);
+  assert.ok(!csv.includes("90000078"), "the CSV export");
+  assertKeepsTheVerdict(shown);
+}
+
+// A newer curator version that RELEASES a section of a reused verdict: v2
+// overrides the call (No) and curates the rationale and citations; v3 drops the
+// call override. The server then sends the verdict's own call (Yes) with
+// cancer_associated no longer in curated_fields: the card and the CSV show it.
+function csvCell(csv, column) {
+  const [header, row] = csv.split("\n");
+  const cells = row.match(/"(?:[^"]|"")*"|[^,]+|(?<=,)(?=,|$)/g);
+  return cells[header.split(",").indexOf(column)].replace(/^"|"$/g, "");
+}
+
+async function test_a_newer_curator_version_releasing_the_call_of_a_reused_verdict_restores_it() {
+  const v2 = curatedVersion(2, { citations: ["90000077"] });
+  const v3 = curatedVersion(3, {
+    cancer_associated: true, citations: ["90000077"],
+    curated_fields: ["cancer_association_rationale", "citations"],
+    quality_flags: ORIGINAL.quality_flags,
+  });
+  const { app, csv, shown } = await reusedEdit(v2, v3);
+  assert.strictEqual(shown.cancer_associated, true);
+  assert.deepStrictEqual(plain(shown.curated_fields), ["cancer_association_rationale", "citations"]);
+  const card = app.root("results-window").querySelectorAll(".annotation-card").find((n) => n.allText.includes("SYNCUR"));
+  assert.match(card.allText, /Cancer associated: Yes/);
+  assert.ok(!card.allText.includes("Curator-set"), "the curator-set call flag is gone");
+  assert.strictEqual(csvCell(csv, "cancer_associated"), "TRUE");
+  assert.ok(!csvCell(csv, "quality_flags").includes("curator_set_cancer_association"));
+  assert.strictEqual(shown.cancer_association_rationale, "Curator's v3.", "what v3 still owns is v3's");
+  assertKeepsTheVerdict(shown);
+}
+
+async function test_a_newer_curator_version_releasing_the_citations_of_a_reused_verdict_restores_them() {
+  const v2 = curatedVersion(2, { citations: ["90000077"] });
+  const v3 = curatedVersion(3, {
+    citations: [...ORIGINAL.citations], curated_fields: ["cancer_associated", "cancer_association_rationale"],
+  });
+  const { linked, csv, shown } = await reusedEdit(v2, v3);
+  assert.deepStrictEqual(plain(shown.citations), plain(ORIGINAL.citations));
+  assert.ok(!linked.has("90000077"), `the card links ${[...linked]}`);
+  assert.ok(ORIGINAL.citations.length, "the verdict has papers of its own");
+  ORIGINAL.citations.forEach((pmid) => assert.ok(csvCell(csv, "citations").includes(pmid), `the CSV lists ${pmid}`));
+  assert.ok(!csv.includes("90000077"), "the CSV export");
+  assert.strictEqual(shown.cancer_associated, false, "the call v3 still owns stays");
 }
 
 // Reported retracted: left out on this run's card, but kept in the stored edit
@@ -1034,15 +1165,21 @@ async function test_editor_hides_the_internal_rule_and_saves_untouched_text_as_s
   }
 }
 
+// A preview shows every curator-ownable section (CURATED_SECTION_FIELDS), so a
+// call-only override lists its Rationale too, as not curator-set: the reused
+// verdict's own rationale is never presented as the curator's.
 function test_conflict_preview_shows_a_rationale_only_if_the_override_has_one() {
   const app = loadCurationApp({ auth: { can_curate: true } });
-  const labels = (payload) => app.renderCurationOverridePreview(
-    { curator_email: "c@example.org", payload }, 2, STATES.reuse).querySelectorAll("dt").map((el) => el.textContent);
+  const rationale = (payload) => {
+    const preview = app.renderCurationOverridePreview({ curator_email: "c@example.org", payload }, 2, STATES.reuse);
+    const terms = preview.querySelectorAll("dt").map((el) => el.textContent);
+    return preview.querySelectorAll("dd").map((el) => el.textContent)[terms.indexOf("Rationale")];
+  };
   const verdictOnly = app.renderCurationOverridePreview(
     { curator_email: "c@example.org", payload: { cancer_associated: false } }, 2, STATES.reuse);
   assert.ok(!verdictOnly.allText.includes("Synthetic rationale."));
-  assert.ok(!labels({ cancer_associated: false }).includes("Rationale"));
-  assert.ok(labels({ cancer_association_rationale: "Curator's." }).includes("Rationale"));
+  assert.strictEqual(rationale({ cancer_associated: false }), "Not curator-set (the pipeline's)");
+  assert.strictEqual(rationale({ cancer_association_rationale: "Curator's." }), "Curator's.");
 }
 
 function test_enrichment_merge_keeps_the_evidence_only_record_and_flag() {
@@ -1082,8 +1219,17 @@ runTests("OncoTagger UI", [
   test_a_newer_edit_carried_into_another_run_keeps_the_papers_only_its_own_run_lost,
   test_a_retraction_read_after_leaving_and_reopening_its_run_still_reaches_its_card,
   test_a_failed_submission_keeps_the_opened_run_rerunnable,
-  test_a_paper_the_server_removed_from_a_curated_edit_stays_removed,
-  test_a_paper_the_server_supplies_for_a_curated_edit_is_shown,
+  test_a_same_version_answer_missing_a_curated_paper_keeps_it,
+  test_a_same_version_answer_listing_another_paper_does_not_add_it,
+  test_a_newer_curator_version_removing_a_paper_removes_it,
+  test_a_newer_curator_version_adding_a_paper_adds_it,
+  test_a_newer_curator_version_of_a_reused_verdict_replaces_its_paper,
+  test_a_newer_curator_version_of_a_reused_verdict_adds_a_paper,
+  test_a_newer_curator_version_of_a_reused_verdict_removes_a_paper,
+  test_the_same_curator_version_of_a_reused_verdict_changes_nothing_it_owns,
+  test_an_older_curator_version_of_a_reused_verdict_changes_nothing_it_owns,
+  test_a_newer_curator_version_releasing_the_call_of_a_reused_verdict_restores_it,
+  test_a_newer_curator_version_releasing_the_citations_of_a_reused_verdict_restores_them,
   test_a_paper_reported_retracted_leaves_the_card_but_not_the_stored_edit,
   test_a_confirmed_revert_shows_the_saved_original,
   test_a_confirmed_revert_of_an_edit_saved_here,

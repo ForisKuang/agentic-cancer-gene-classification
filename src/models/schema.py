@@ -535,6 +535,21 @@ class GeneAnnotation(BaseModel):
     curated_at: Optional[str] = None
     curation_version: Optional[int] = None
     curated_fields: List[str] = Field(default_factory=list)
+    # Set by the server when it serves a gene (curation.apply_override and the
+    # curation_unavailable flag), never stored: False when no automated re-check
+    # (POST /v1/runs/{id}/retry, kind no_result) may touch this gene, because a
+    # curator owns its content or that can't be ruled out; the server refuses
+    # one (see curation.recheck_blocked_genes). None (omitted) otherwise: a
+    # no-result gene may then be re-checked. The page offers "Re-check no-result
+    # genes" only for genes where this isn't False. Omitted when None, so
+    # uncurated genes and stored runs are serialized as before.
+    recheck_allowed: Optional[bool] = Field(
+        default=None,
+        description=(
+            "False when the server refuses to re-check this gene automatically: a curator "
+            "owns its content, or that can't be ruled out. Omitted otherwise."
+        ),
+    )
     # Assessment mode only (src/pipeline/assessment_mode.py): a dumped
     # src.models.external_assessment.ExternalAssessment. Kept out of the JSON
     # Schema / OpenAPI (SkipJsonSchema) and omitted from the serialized payload
@@ -570,7 +585,7 @@ class GeneAnnotation(BaseModel):
     def _omit_unset_external_records(self, handler):
         data = handler(self)
         if isinstance(data, dict):
-            for key in ("external_assessment", "external_evidence"):
+            for key in ("external_assessment", "external_evidence", "recheck_allowed"):
                 if data.get(key, ...) is None:
                     del data[key]
         return data

@@ -287,6 +287,8 @@ def apply_override(
         _add_flag(curated.quality_flags, _curator_call_flag(payload.cancer_associated, pipeline.cancer_associated))
 
     curated.curated = True
+    # A curator's version is never re-checked automatically.
+    curated.recheck_allowed = False
     curated.curated_by = override.curator_email
     curated.curated_at = override.updated_at
     curated.curation_version = override.version
@@ -474,11 +476,17 @@ async def _retracted_among(overrides: Iterable[CuratedOverride], subject_type: s
         return set()
 
 
-def _gene_key(annotation: GeneAnnotation, tumor_type: Optional[str]) -> Optional[Tuple[str, str]]:
+def gene_override_key(gene: Optional[str], tumor_type: Optional[str]) -> Optional[Tuple[str, str]]:
+    """(subject_key, tumor_type) of a gene's override, as stored; None when `gene`
+    is not a single gene symbol (it can have no override)."""
     try:
-        return normalize_subject_key(GENE, annotation.gene), normalize_tumor_type(tumor_type)
+        return normalize_subject_key(GENE, gene or ""), normalize_tumor_type(tumor_type)
     except ValueError:
         return None
+
+
+def _gene_key(annotation: GeneAnnotation, tumor_type: Optional[str]) -> Optional[Tuple[str, str]]:
+    return gene_override_key(annotation.gene, tumor_type)
 
 
 def flag_curation_unavailable(annotation: GeneAnnotation) -> GeneAnnotation:
@@ -490,6 +498,8 @@ def flag_curation_unavailable(annotation: GeneAnnotation) -> GeneAnnotation:
 def _flag_gene_unavailable(annotation: GeneAnnotation) -> GeneAnnotation:
     flagged = annotation.model_copy(deep=True)
     _add_flag(flagged.quality_flags, _curation_unavailable_flag())
+    # A curator may own it: not re-checked automatically until that is known.
+    flagged.recheck_allowed = False
     flagged._pipeline_annotation = annotation
     return flagged
 
@@ -637,6 +647,37 @@ async def overlay_annotation_result(result: AnnotationResult, run_store: Any) ->
             or has_curation_unavailable(fusion_evidence),
         }
     )
+
+
+async def recheck_blocked_genes(result: AnnotationResult, run_store: Any) -> Tuple[Set[str], Set[str]]:
+    """(curated, unknown): the genes of `result` (a stored pipeline run, its tumor
+    context resolved) that no automated re-check may touch. `curated` have a
+    CURRENT curator override under the tumor type the run serves them with;
+    `unknown` might (their tumor context is unresolved, or the lookup failed).
+    The same rule as recheck_allowed on served genes, without the retraction check."""
+    unresolved = result._unresolved_tumor_genes
+    tumor_types = _annotation_tumor_types(result)
+    unknown = {a.gene for a in result.annotations if a.gene in unresolved}
+    keyed = [
+        (a.gene, _gene_key(a, tt))
+        for a, tt in zip(result.annotations, tumor_types)
+        if a.gene not in unresolved
+    ]
+    overrides, failed = await _lookup_overrides(run_store, GENE, [key for _, key in keyed if key])
+    if failed:
+        return set(), unknown | {gene for gene, key in keyed if key}
+    curated = {gene for gene, key in keyed if key and (GENE, *key) in overrides}
+    return curated, unknown
+
+
+async def curated_gene_keys(run_store: Any, keys: Iterable[Tuple[str, str]]) -> Optional[Set[Tuple[str, str]]]:
+    """Which of `keys` ((subject_key, tumor_type), as gene_override_key gives them)
+    have a CURRENT curator override; None when that can't be looked up."""
+    wanted = list(dict.fromkeys(keys))
+    overrides, failed = await _lookup_overrides(run_store, GENE, wanted)
+    if failed:
+        return None
+    return {key for key in wanted if (GENE, *key) in overrides}
 
 
 # ---------------------------------------------------------------------------

@@ -21,6 +21,7 @@ function geneAnnotation(overrides = {}) {
     supporting_quotes: [],
     clinical_actionability: null,
     quality_flags: [],
+    curated: false, // the server always says (GeneAnnotation.curated)
     ...overrides,
   };
 }
@@ -273,6 +274,53 @@ async function test_call_only_keep_pipeline_reverts_call_only_override() {
   assert.deepStrictEqual(writes, [{ method: "DELETE", url: "/v1/curation/gene/ALK?tumor_type=LUAD&expected_version=2" }]);
   await waitFor(() => app.state.currentResult.annotations[0].cancer_associated === true, "pipeline call back");
   assert.strictEqual(byData(app.root("results-window"), "curation", "curator-set").length, 0);
+}
+
+// The same for a cancer-call save: A saves its call (v5); B's v6 arrives by
+// enrichment before A's refresh answers with v5, or fails.
+async function callSavedHereWhileANewerVersionArrives(answer) {
+  let app;
+  const current = { version: 4, override: { ...OVERRIDE_META, payload: { citations: ["111"] } } };
+  const v6 = geneAnnotation({
+    cancer_associated: true, cancer_association_rationale: "B's v6.", curated: true, curation_version: 6,
+    curated_by: "b@x", curated_fields: ["cancer_association_rationale", "citations"],
+  });
+  app = loadCurationApp({
+    routes: async (method, url, reqBody) => {
+      if (method === "GET" && url === "/v1/annotate/run-1") {
+        const polled = app.shownCuratedVersion(app.geneCurationSubject({ gene: "ALK" }), app.state.currentResult.annotations[0]);
+        app.state.currentResult = {
+          ...app.state.currentResult,
+          annotations: app.mergeAnnotations(app.state.currentResult.annotations, [v6], polled),
+        };
+        return answer();
+      }
+      return callRoutes({ current: () => current, onWrite: () => undefined })(method, url, reqBody);
+    },
+  });
+  render(app, { curated: true, curation_version: 4, curated_fields: ["citations"] });
+  oneByData(app.root("results-window"), "curation", "edit-call").click();
+  const select = oneByData(app.root("curation-aux-body"), "curation", "cancer-associated");
+  select.value = "false";
+  select.fire("change");
+  oneByData(app.root("curation-aux-footer"), "curation", "save-call").click();
+  await waitFor(() => app.root("curation-aux-modal").classList.contains("hidden"), "call saved");
+  const shown = app.state.currentResult.annotations[0];
+  assert.strictEqual(shown.curation_version, 6);
+  assert.strictEqual(shown.cancer_associated, true, "not A's older call");
+  assert.strictEqual(shown.cancer_association_rationale, "B's v6.");
+  assert.ok(!app.curationState.pendingRefresh.size, "nothing pending");
+}
+
+async function test_a_delayed_call_save_refresh_never_puts_an_older_version_back() {
+  await callSavedHereWhileANewerVersionArrives(() => [200, {
+    run_id: "run-1", annotation_tumor_types: { ALK: "LUAD" }, fusion_evidence: [],
+    annotations: [geneAnnotation({ cancer_associated: false, curated: true, curation_version: 5, curated_fields: ["cancer_associated", "citations"] })],
+  }]);
+}
+
+async function test_a_failed_call_save_refresh_never_falls_back_over_a_newer_version() {
+  await callSavedHereWhileANewerVersionArrives(() => [500, { detail: "down" }]);
 }
 
 async function test_call_only_conflict_and_no_op() {
@@ -923,6 +971,8 @@ runTests("curation extended UI", [
   test_call_only_edit_keeps_other_sections_byte_identical,
   test_call_only_keep_pipeline_reverts_call_only_override,
   test_call_only_conflict_and_no_op,
+  test_a_delayed_call_save_refresh_never_puts_an_older_version_back,
+  test_a_failed_call_save_refresh_never_falls_back_over_a_newer_version,
   test_sole_call_removal_delete_race_retry_keeps_new_section,
   test_call_control_on_no_result_cards_and_hidden_from_viewers,
   test_call_removal_with_failed_reload_shows_pending_not_pipeline,

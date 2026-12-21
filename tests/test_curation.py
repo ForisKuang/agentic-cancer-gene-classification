@@ -62,6 +62,7 @@ class FakeCurationStore:
         self.fail_curation = False  # simulate the curation tables being unreachable
         self.revisions: Dict[str, int] = {}
         self.before_cas = None  # one-shot async hook: a concurrent write before the next CAS
+        self.before_merge = None  # one-shot async hook: a concurrent write just before the next merge
         self.cas_rejections = 0
         self.lookup_calls = 0
 
@@ -184,12 +185,32 @@ class FakeCurationStore:
                 context.setdefault(gene, tumor_type)
             self._bump(run_id)
 
+    async def _before_merge(self):
+        if self.before_merge:
+            hook, self.before_merge = self.before_merge, None
+            await hook()
+
     async def merge_run_result(self, run_id, mutate, *, sync_genes_annotated=False):
         """Row-locked read-mutate-write (RunStore.merge_run_result); bumps revision."""
+        await self._before_merge()
         if run_id not in self.runs:
             return None
         stored = copy.deepcopy(self.runs[run_id])
         updated = mutate(stored)
+        self.runs[run_id] = copy.deepcopy(stored if updated is None else updated)
+        self._bump(run_id)
+        return copy.deepcopy(self.runs[run_id])
+
+    async def merge_run_result_unless_curated(self, run_id, mutate, gene_override_keys, *, sync_genes_annotated=False):
+        """RunStore.merge_run_result_unless_curated: which keys have a gene override
+        is read in the same atomic step as the write (nothing else runs between)."""
+        await self._before_merge()
+        if run_id not in self.runs:
+            return None
+        self._maybe_fail()
+        stored = copy.deepcopy(self.runs[run_id])
+        curated = {key for key in gene_override_keys(stored) if ("gene", *key) in self.overrides}
+        updated = mutate(stored, curated)
         self.runs[run_id] = copy.deepcopy(stored if updated is None else updated)
         self._bump(run_id)
         return copy.deepcopy(self.runs[run_id])
@@ -1308,13 +1329,15 @@ def test_run_retry_merges_pipeline_pure_rows_and_polls_show_live_override(client
     ).model_dump()
     store.requests["run-retry"] = {"fusions": [{"fusion": "ALK", "tumor_type": "LUAD"}]}
     store.owners["run-retry"] = {"owner_email": "local@internal", "source": "local"}
-    store.overrides[("gene", "ALK", "luad")] = _override({"citations": ["222"]})
+    # Saved once the retry is done: a gene a curator owns is never retried
+    # (tests/test_curator_edit_protection.py).
+    override = _override({"citations": ["222"]})
 
     async def fake_run_pipeline(fusions, **_kwargs):
         annotation = _pipeline_annotation()
         annotation.analysis_tumor_type = "LUAD"
-        # run_pipeline returns annotations with the current override applied.
-        curated = apply_override(annotation, store.overrides[("gene", "ALK", "luad")])
+        # run_pipeline returns annotations with an override applied.
+        curated = apply_override(annotation, override)
         return AnnotationResult(run_id="pipeline-id", timestamp=NOW, fusions_processed=1, genes_annotated=1,
                                 annotations=[curated], annotation_tumor_types={"ALK": "LUAD"})
 
@@ -1324,6 +1347,8 @@ def test_run_retry_merges_pipeline_pure_rows_and_polls_show_live_override(client
     assert resp.status_code == 200, resp.text
     job = _poll(client, resp.json()["status_url"])
     assert job["status"] == "complete", job
+    store.overrides[("gene", "ALK", "luad")] = override
+    job = client.get(resp.json()["status_url"]).json()
     assert job["annotations"][0]["curated"] is True and job["annotations"][0]["citations"] == ["222"]
 
     stored = store.runs["run-retry"]["annotations"][0]
@@ -1384,14 +1409,15 @@ def _retry_pipeline(tumor_type: str, **annotation_overrides):
 def test_retry_with_another_tumor_type_updates_the_rows_tumor_context(client, store, monkeypatch):
     main._annotation_jobs.clear_local()
     _retry_run(store, "run-tt")
-    store.overrides[("gene", "ALK", "luad")] = _override({"citations": ["333"]}, tumor_type="luad")
-    store.overrides[("gene", "ALK", "nsclc")] = _override({"citations": ["222"]}, tumor_type="nsclc")
     monkeypatch.setattr(main, "run_pipeline", _retry_pipeline("NSCLC"))
 
     resp = client.post("/v1/runs/run-tt/retry",
                        json={"kind": "errors", "inputs": [{"fusion": "ALK", "tumor_type": "NSCLC"}]})
     assert resp.status_code == 200, resp.text
     assert _poll(client, resp.json()["status_url"])["status"] == "complete"
+    # Saved after the retry (a gene a curator owns is never retried).
+    store.overrides[("gene", "ALK", "luad")] = _override({"citations": ["333"]}, tumor_type="luad")
+    store.overrides[("gene", "ALK", "nsclc")] = _override({"citations": ["222"]}, tumor_type="nsclc")
 
     # Merged under the same lock as the row; the untouched row keeps its context.
     assert store.runs["run-tt"]["annotation_tumor_types"] == {"ALK": "NSCLC", "TP53": "LUAD"}
@@ -1405,7 +1431,6 @@ def test_retry_with_another_tumor_type_updates_the_rows_tumor_context(client, st
 def test_retry_that_leaves_the_row_unchanged_keeps_its_tumor_context(client, store, monkeypatch):
     main._annotation_jobs.clear_local()
     _retry_run(store, "run-keep")
-    store.overrides[("gene", "ALK", "luad")] = _override({"citations": ["333"]}, tumor_type="luad")
     # The retry resolves to another gene: the ALK row is not replaced.
     monkeypatch.setattr(main, "run_pipeline", _retry_pipeline("NSCLC", gene="ROS1"))
 
