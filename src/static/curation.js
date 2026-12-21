@@ -1068,6 +1068,8 @@ function curationEvidenceType(value) {
   return CURATION_EVIDENCE_TYPES.includes(value) ? value : "other";
 }
 
+const curationEvidenceTypeLabel = (type) => String(type || "").replace(/_/g, " ");
+
 function curationDraftCard(card) {
   return {
     pmid: card.pmid,
@@ -1274,7 +1276,17 @@ function applySavedCurationFallback(subject, saved) {
   const candidate = curatedRecordFromOverride(subject, record, saved);
   const shown = showCurationRecord(subject, record, candidate, { source: "save_fallback" });
   if (shown.outcome !== "shown") return;
-  if (curationRemovedSections(record, saved.override?.payload).length) {
+  // Nor when it lists a retracted paper (a section the save didn't change keeps it),
+  // which only the server's version leaves out. The save's answer names them; an
+  // older server sends no list, but rejects such saves. The record on screen can
+  // name one too: the save's PubMed data may be cached from before the retraction.
+  const retracted = new Set([
+    ...(saved.kept_retracted_pmids || []),
+    ...(record.quality_flags || [])
+      .filter((flag) => flag.code === "curated_retracted_pmids_removed").flatMap(curationNewerPmids),
+  ]);
+  if (curationRemovedSections(record, saved.override?.payload).length ||
+      curationPayloadWithout(saved.override?.payload || {}, retracted).removed.length) {
     curationState.pendingRefresh.add(id);
     curationState.pendingRefreshKind.set(id, "save");
     return;
@@ -2327,7 +2339,8 @@ function renderCurationStatus(session, node) {
       className: "curation-error",
       dataset: { curation: "retracted-in-draft" },
       text: `PMID${several ? "s" : ""} ${retracted.join(", ")} ${several ? "have" : "has"} been confirmed as retracted ` +
-        `and ${several ? "are" : "is"} still in this draft. Remove ${several ? "them" : "it"} before saving.`,
+        `and ${several ? "are" : "is"} still in this draft. Remove ${several ? "them" : "it"} from any section you add or change; ` +
+        `a section you leave unchanged keeps ${several ? "them" : "it"} stored but hidden, and can still be saved.`,
     }));
   }
   const job = session.job;
@@ -2414,7 +2427,7 @@ function curationPayloadWithout(payload, retracted) {
 // can't leave out one a draft could replace; a section with no renderer here is
 // reported (curationPreviewUncovered) and blocks confirming the preview.
 const curationCardLine = (card) =>
-  [`PMID ${card.pmid}`, card.evidence_type, card.selected_reason, card.quote ? `“${card.quote}”` : ""]
+  [`PMID ${card.pmid}`, curationEvidenceTypeLabel(card.evidence_type), card.selected_reason, card.quote ? `“${card.quote}”` : ""]
     .filter(Boolean).join(" — ");
 const curationYesNo = (value) => (value ? "Yes" : "No");
 const NOT_CURATOR_SET = "Not curator-set (the pipeline's)";
@@ -2448,7 +2461,8 @@ const CURATION_SECTION_PREVIEW = {
       ["Precedent summary", value.summary || "(none)"],
       ...(items.length
         ? items.map((item) => ["Precedent", [
-          `PMID ${item.pmid}`, (item.therapies || []).join(", "), item.quote ? `“${item.quote}”` : "",
+          `PMID ${item.pmid}`, curationEvidenceTypeLabel(item.evidence_type), (item.therapies || []).join(", "),
+          item.quote ? `“${item.quote}”` : "",
         ].filter(Boolean).join(" — ")])
         : [["Precedent", "Cleared (no therapeutic precedent)"]]),
     ];
@@ -2694,7 +2708,7 @@ function curationQuoteWarning(quote, abstract) {
 function curationEvidenceTypeSelect(value, onChange, id) {
   const select = curationEl("select", { dataset: { curation: "evidence-type" } });
   CURATION_EVIDENCE_TYPES.forEach((type) => {
-    const option = curationEl("option", { text: type.replace(/_/g, " ") });
+    const option = curationEl("option", { text: curationEvidenceTypeLabel(type) });
     option.value = type;
     if (type === value) option.selected = true;
     select.appendChild(option);

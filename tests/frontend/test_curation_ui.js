@@ -948,13 +948,21 @@ async function test_an_open_editor_names_a_retracted_pmid_still_in_its_draft() {
   assert.strictEqual(input.selectionEnd, 5);
   const notice = () => byData(app.root("curation-status"), "curation", "retracted-in-draft")[0]?.textContent || "";
   await waitFor(() => notice(), "notice");
-  assert.match(notice(), /PMID 111 has been confirmed as retracted and is still in this draft/);
+  // The server's rule: only a section the save adds or changes must drop the paper.
+  assert.strictEqual(notice(), "PMID 111 has been confirmed as retracted and is still in this draft. " +
+    "Remove it from any section you add or change; a section you leave unchanged keeps it stored but hidden, and can still be saved.");
   assert.deepStrictEqual([...session.lists.evidence], ["111", "222"], "the draft is not changed");
 
   app.closeCurationDialog();
   app.openCurationDialog(geneSubject(app), { focus: "evidence" });
   assert.strictEqual(app.curationState.sessions.get("gene|ALK|luad"), session, "the same session");
   assert.match(notice(), /PMID 111/, "still named when reopened");
+
+  app.rememberRetractions("run-1", { ALK: ["222"] });
+  app.showLearnedRetractions();
+  assert.strictEqual(notice(), "PMIDs 111, 222 have been confirmed as retracted and are still in this draft. " +
+    "Remove them from any section you add or change; a section you leave unchanged keeps them stored but hidden, and can still be saved.");
+  assert.deepStrictEqual([...session.lists.evidence], ["111", "222"], "the draft is still not changed");
 }
 
 // Browser A shows ALK v3 (citations 333); browser B reverts it to the pipeline
@@ -1085,7 +1093,7 @@ async function test_a_failed_post_save_refresh_never_falls_back_over_a_newer_ver
 // A changes the call to No; B saves v4 with the call Yes; A's save conflicts and
 // the results can't be refreshed. The preview must show v4's call before A can
 // confirm it, and only the confirmed PUT targets v4.
-async function conflictWithOppositeCall(v4Payload) {
+async function conflictWithOppositeCall(v4Payload, answer = {}) {
   const puts = [];
   let current = { version: 0, override: null };
   const app = loadCurationApp({
@@ -1094,7 +1102,7 @@ async function conflictWithOppositeCall(v4Payload) {
       extra: async (method, url, reqBody) => {
         if (method === "PUT") {
           puts.push(reqBody);
-          return [200, { version: 5, override: { curator_email: "a@x", updated_at: "2026-10-12T00:00:00Z", payload: reqBody.payload } }];
+          return [200, { version: 5, override: { curator_email: "a@x", updated_at: "2026-10-12T00:00:00Z", payload: reqBody.payload }, ...answer }];
         }
         if (method === "GET" && url === "/v1/annotate/run-1") return [500, { detail: "run store down" }];
         return undefined;
@@ -1137,6 +1145,21 @@ async function test_a_conflict_preview_shows_the_other_curators_call_before_it_c
   await waitFor(() => puts.length, "PUT");
   assert.strictEqual(puts[0].expected_version, 4);
   assert.strictEqual(puts[0].payload.cancer_associated, false, "A's call, saved knowingly over v4's Yes");
+}
+
+// The evidence edit keeps v4's precedent, which lists 666, retracted since: only
+// the server's answer to the save says so, and the refresh after it fails.
+async function test_an_editor_save_over_a_previewed_version_never_shows_its_retracted_paper() {
+  const { app, puts } = await conflictWithOppositeCall(
+    { therapeutic_precedent: { summary: "S.", precedents: [{ pmid: "666", therapies: ["x"] }, { pmid: "789", therapies: ["y"] }] } },
+    { kept_retracted_pmids: ["666"] },
+  );
+  oneByData(app.root("curation-status"), "curation", "accept-conflict").click();
+  footerButton(app, "save").click();
+  await waitFor(() => puts.length && app.root("curation-modal").classList.contains("hidden"), "saved");
+  assert.deepStrictEqual(puts[0].payload.therapeutic_precedent.precedents.map((item) => item.pmid), ["666", "789"], "kept as stored");
+  assert.ok(!JSON.stringify(app.state.currentResult).includes('"666"'), "666 is never put on screen");
+  assert.match(oneByData(app.root("results-window"), "flag", "pending_refresh").allText, /Saved — refresh pending/);
 }
 
 // Every section of the list is shown, set or not: a v4 that sets no call says so.
@@ -1190,6 +1213,49 @@ async function test_every_curator_ownable_section_has_preview_coverage() {
   const written = Object.keys(app.buildCurationPayload(session, {}));
   assert.ok(written.includes("cancer_associated") && written.includes("citations"), written.join());
   written.forEach((section) => assert.ok(section in tables.fields.gene, `a draft writes ${section}`));
+}
+
+async function test_a_conflict_preview_tells_precedents_apart_by_evidence_type() {
+  const precedent = { pmid: "789", therapies: ["alectinib"], quote: "Q." };
+  const { app } = await conflictWithOppositeCall({
+    therapeutic_precedent: {
+      summary: "S.", precedents: [{ ...precedent, evidence_type: "clinical" }, { ...precedent, evidence_type: "case_report" }],
+    },
+  });
+  assert.deepStrictEqual(previewEntries(app).filter(([term]) => term === "Precedent").map(([, text]) => text), [
+    "PMID 789 — clinical — alectinib — “Q.”",
+    "PMID 789 — case report — alectinib — “Q.”",
+  ]);
+}
+
+// Every value an editor draft writes, at any depth, for every subject type:
+// changing just that value changes what the preview shows.
+async function test_a_conflict_preview_shows_every_value_a_draft_writes() {
+  const app = loadCurationApp();
+  const card = { pmid: "11", evidence_type: "clinical", selected_reason: "Reason.", quote: "Card quote." };
+  const written = (type) => JSON.parse(JSON.stringify(app.curationEditedSections({
+    subject: { type },
+    submitted: { include: { evidence: true, precedent: true }, lists: { evidence: ["11", "12"] } },
+    draft: {
+      rationale: "Rationale.", rationaleShown: "", rationaleStored: "", wellSupported: true, cards: [card],
+      quotes: [{ pmid: "11", quote: "Supporting quote." }],
+      precedent: { summary: "Summary.", items: [{ pmid: "13", quote: "Q.", therapies: "a, b", evidence_type: "review" }] },
+    },
+  })));
+  const leaves = (value, path = []) => (value && typeof value === "object"
+    ? Object.entries(value).flatMap(([key, item]) => leaves(item, [...path, key])) : [path]);
+  const preview = (type, payload) => JSON.stringify(app.curationPreviewSections({ type }, payload, geneAnnotation()));
+  for (const type of Object.keys(app.curationSectionTables().fields)) {
+    const payload = type === "gene" ? { ...written(type), cancer_associated: true } : written(type);
+    const missing = leaves(payload).filter((path) => {
+      const changed = JSON.parse(JSON.stringify(payload));
+      const parent = path.slice(0, -1).reduce((node, key) => node[key], changed);
+      const key = path[path.length - 1];
+      parent[key] = typeof parent[key] === "boolean" ? !parent[key] : key === "evidence_type" ? "preclinical" : `${parent[key]}9`;
+      return preview(type, changed) === preview(type, payload);
+    });
+    assert.deepStrictEqual(missing.map((path) => path.join(".")), [], `${type}: values the preview leaves out`);
+  }
 }
 
 async function test_conflict_reload_with_failed_run_refresh_requires_reviewing_preview() {
@@ -1886,9 +1952,12 @@ runTests("curation UI", [
   test_a_delayed_post_save_refresh_never_puts_an_older_version_back,
   test_a_failed_post_save_refresh_never_falls_back_over_a_newer_version,
   test_a_conflict_preview_shows_the_other_curators_call_before_it_can_be_confirmed,
+  test_an_editor_save_over_a_previewed_version_never_shows_its_retracted_paper,
   test_a_conflict_preview_says_when_the_other_version_sets_no_call,
   test_a_conflict_preview_missing_a_section_cannot_be_confirmed,
   test_every_curator_ownable_section_has_preview_coverage,
+  test_a_conflict_preview_tells_precedents_apart_by_evidence_type,
+  test_a_conflict_preview_shows_every_value_a_draft_writes,
   test_conflict_reload_with_failed_run_refresh_requires_reviewing_preview,
   test_conflict_with_revert_and_failed_refresh_keeps_version,
   test_a_conflict_preview_leaves_out_papers_retracted_for_the_run,

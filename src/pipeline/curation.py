@@ -33,6 +33,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from pydantic import ValidationError
+
 from src.models.schema import (
     AnnotationResult,
     ClinicalActionability,
@@ -150,6 +152,40 @@ def payload_pmids(payload: CurationPayload) -> List[str]:
 def payload_fields(payload: CurationPayload) -> List[str]:
     """Names of the sections the payload sets (non-None), in field order."""
     return [name for name in type(payload).model_fields if getattr(payload, name) is not None]
+
+
+# Filled in by the server on save whatever the client sent (curation_routes.
+# _fill_from_pubmed), so a difference in them is not a curator's change.
+_SERVER_FILLED_FIELDS = frozenset({
+    "title", "journal", "publication_types", "is_preprint", "abstract",
+    "fusion", "matched_via_alias", "alias_matches",
+})
+
+
+def _curator_content(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _curator_content(item) for key, item in value.items() if key not in _SERVER_FILLED_FIELDS}
+    if isinstance(value, list):
+        return [_curator_content(item) for item in value]
+    return value
+
+
+def unchanged_sections(
+    subject_type: str, payload: CurationPayload, stored_payload: Optional[Dict[str, Any]]
+) -> List[str]:
+    """Sections `payload` sets to exactly what the stored override has: the same
+    curator-set content, in the same order. None without a (readable) override."""
+    if not stored_payload:
+        return []
+    try:
+        stored = parse_payload(subject_type, stored_payload).model_dump(mode="json")
+    except ValidationError:
+        return []
+    submitted = payload.model_dump(mode="json")
+    return [
+        name for name in payload_fields(payload)
+        if _curator_content(submitted[name]) == _curator_content(stored[name])
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +507,7 @@ async def _retracted_among(overrides: Iterable[CuratedOverride], subject_type: s
     try:
         return await find_retracted_pmids(pmids)
     except Exception:
-        # PMIDs were validated as non-retracted when the curator saved.
+        # Each PMID was validated as non-retracted when its section was last changed.
         logger.warning("Retraction check for curated PMIDs failed", exc_info=True)
         return set()
 

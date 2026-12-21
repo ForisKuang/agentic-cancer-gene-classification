@@ -465,6 +465,154 @@ def test_fusion_put_fills_cards_and_snapshots_pipeline(client, store, monkeypatc
 
 
 # ---------------------------------------------------------------------------
+# A paper retracted after it was saved (666), in a section this save leaves alone
+# ---------------------------------------------------------------------------
+
+_ALK = "/v1/curation/gene/ALK?tumor_type=luad"
+# Titles PubMed doesn't have now: a section that is kept isn't filled in again.
+STORED_PRECEDENT = {
+    "summary": "Two trials.",
+    "precedents": [
+        {"pmid": "666", "quote": "Responded.", "therapies": ["crizotinib"], "evidence_type": "clinical",
+         "title": "Title when saved", "abstract": "Abstract when saved."},
+        {"pmid": "333", "therapies": [], "evidence_type": "review", "title": "Other title when saved"},
+    ],
+}
+STORED_GENE = {"cancer_association_rationale": "Old.", "citations": ["222"], "therapeutic_precedent": STORED_PRECEDENT}
+STORED_CARDS = [{"pmid": "666", "selected_reason": "Key", "evidence_type": "clinical", "title": "Title when saved"}]
+
+
+def _store_override(store, payload, **kwargs) -> CuratedOverride:
+    override = _override(copy.deepcopy(payload), **kwargs)
+    store.overrides[(override.subject_type, override.subject_key, override.tumor_type)] = override
+    return override
+
+
+@pytest.mark.parametrize(
+    ("subject_type", "key", "stored", "change"),
+    [
+        ("gene", "ALK", STORED_GENE, {"cancer_associated": False}),
+        ("gene", "ALK", STORED_GENE, {"cancer_association_rationale": "New.", "citations": ["111"]}),
+        ("gene", "ALK", {"citations": ["666", "222"], "supporting_quotes": [{"pmid": "666", "quote": "Q."}]},
+         {"therapeutic_precedent": {"summary": "New.", "precedents": [{"pmid": "333"}]}}),
+        ("fusion", "EML4::ALK", {"pmids": ["666"], "evidence_cards": STORED_CARDS}, {"interpretation": "New."}),
+        ("fusion_partner", "ALK", {"pmids": ["666"], "evidence_cards": STORED_CARDS}, {"has_precedent": True}),
+    ],
+)
+def test_save_keeps_an_unchanged_section_that_lists_a_since_retracted_paper(
+    client, store, monkeypatch, subject_type, key, stored, change
+):
+    async def no_evidence(*_args, **_kwargs):
+        raise RuntimeError("no snapshot")
+
+    monkeypatch.setattr(curation_routes.literature, "retrieve_fusion_evidence", no_evidence)
+    monkeypatch.setattr(curation_routes.literature, "retrieve_fusion_partner_evidence", no_evidence)
+    _store_override(store, stored, subject_type=subject_type, key=key)
+    url = f"/v1/curation/{subject_type}/{key}?tumor_type=luad"
+    # As the page does: the stored override as loaded, with the edited sections replaced.
+    loaded = client.get(url).json()["override"]["payload"]
+    resp = client.put(url, json={"expected_version": 1, "payload": {**loaded, **change}})
+    assert resp.status_code == 200, resp.text
+    saved = store.overrides[(subject_type, key, "luad")]
+    assert saved.version == 2
+    for section, value in stored.items():
+        if section not in change:
+            assert saved.payload[section] == value == store.history[-1].payload[section], section
+    for section in change:
+        assert saved.payload[section] != stored.get(section)
+
+
+def test_a_save_answer_names_only_the_retracted_papers_it_kept(client, store):
+    first = client.put(_ALK, json={"payload": {"citations": ["222"]}})
+    assert first.json()["kept_retracted_pmids"] == []
+
+    _store_override(store, STORED_GENE)
+    kept = client.put(_ALK, json={"expected_version": 1, "payload": {**STORED_GENE, "cancer_associated": False}})
+    assert kept.status_code == 200 and kept.json()["kept_retracted_pmids"] == ["666"]  # not 222 or 333
+
+    without = {"citations": ["222"], "therapeutic_precedent": {"summary": "S.", "precedents": [{"pmid": "333"}]}}
+    removed = client.put(_ALK, json={"expected_version": 2, "payload": without})
+    assert removed.status_code == 200 and removed.json()["kept_retracted_pmids"] == []
+
+
+async def test_a_kept_retracted_paper_stays_hidden_where_the_gene_is_served(client, store, monkeypatch):
+    _store_override(store, STORED_GENE)
+    resp = client.put(_ALK, json={"expected_version": 1, "payload": {**STORED_GENE, "cancer_associated": False}})
+    assert resp.status_code == 200, resp.text
+
+    async def retract_666(pmids):
+        return {"666"} & set(pmids)
+
+    monkeypatch.setattr(curation, "find_retracted_pmids", retract_666)
+    [served] = await apply_current_gene_overrides([_pipeline_annotation()], store, ["luad"])
+    assert served.cancer_associated is False
+    assert served.clinical_actionability.pmids == ["333"]
+    assert CURATED_RETRACTED_FLAG in [flag.code for flag in served.quality_flags]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Edited, reordered, or another section that starts listing the paper.
+        {"therapeutic_precedent": {**STORED_PRECEDENT, "summary": "Edited."}},
+        {"therapeutic_precedent": {**STORED_PRECEDENT, "precedents": STORED_PRECEDENT["precedents"][::-1]}},
+        {"therapeutic_precedent": {
+            **STORED_PRECEDENT,
+            "precedents": [{**STORED_PRECEDENT["precedents"][0], "evidence_type": "review"},
+                           STORED_PRECEDENT["precedents"][1]],
+        }},
+        {"citations": ["222", "666"]},
+        {"evidence_cards": [{"pmid": "666"}]},
+    ],
+)
+def test_save_still_rejects_a_retracted_paper_in_a_section_it_adds_or_changes(client, store, change):
+    before = _store_override(store, STORED_GENE)
+    resp = client.put(_ALK, json={"expected_version": 1, "payload": {**STORED_GENE, **change}})
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["invalid_pmids"] == [{"pmid": "666", "reason": "retracted"}]
+    assert store.overrides[("gene", "ALK", "luad")] is before and store.history == []
+
+
+def test_first_save_has_no_stored_section_to_keep(client, store):
+    _store_override(store, STORED_GENE, tumor_type="nsclc")  # another subject's override doesn't count
+    resp = client.put(_ALK, json={"payload": STORED_GENE})
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["invalid_pmids"] == [{"pmid": "666", "reason": "retracted"}]
+
+
+def test_a_stale_save_that_keeps_a_retracted_paper_is_a_version_conflict(client, store, monkeypatch):
+    current = _store_override(store, STORED_GENE, version=2)
+    body = {"expected_version": 1, "payload": {**STORED_GENE, "cancer_associated": False}}
+    resp = client.put(_ALK, json=body)
+    assert resp.status_code == 409 and resp.json()["detail"]["current_version"] == 2
+    assert store.overrides[("gene", "ALK", "luad")] is current
+
+    # Another curator's save lands after the stored sections were compared.
+    read = store.get_curated_override
+
+    async def read_then_other_save(*args):
+        found = await read(*args)
+        _store_override(store, {"citations": ["111"]}, version=3)
+        return found
+
+    monkeypatch.setattr(store, "get_curated_override", read_then_other_save)
+    resp = client.put(_ALK, json={**body, "expected_version": 2})
+    assert resp.status_code == 409 and resp.json()["detail"]["current_version"] == 3
+    assert store.overrides[("gene", "ALK", "luad")].payload == {"citations": ["111"]}
+
+
+def test_a_save_that_keeps_a_section_still_needs_pubmed(client, store, monkeypatch):
+    async def down(*_args, **_kwargs):
+        raise RuntimeError("PubMed down")
+
+    monkeypatch.setattr(curation_routes.literature, "_efetch", down)
+    before = _store_override(store, STORED_GENE)
+    resp = client.put(_ALK, json={"expected_version": 1, "payload": {**STORED_GENE, "cancer_associated": False}})
+    assert resp.status_code == 503
+    assert store.overrides[("gene", "ALK", "luad")] is before
+
+
+# ---------------------------------------------------------------------------
 # apply_override (pure)
 # ---------------------------------------------------------------------------
 

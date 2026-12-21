@@ -1094,6 +1094,11 @@ lookups hide PMIDs shown earlier, so this stops a save built from a filtered vie
 from silently replacing the saved list. The editor always starts from the complete
 stored override (or the unfiltered lookup when none is stored) and sends the PMIDs
 the curator removed.
+A save is rejected with 422 when a section it adds or changes lists a retracted
+PMID. A section identical to the stored override's is kept exactly as stored, so a
+paper retracted since that section was last edited doesn't block saving another one.
+The save response lists such papers in `kept_retracted_pmids` (empty when there are
+none); served results leave them out.
 `evidence_support_score` stays the pipeline's literature-grounding score, and
 benchmarks score pipeline output only. Retracted PMIDs are still stripped from curated
 content (flag `curated_retracted_pmids_removed`), and when the pipeline later
