@@ -257,7 +257,8 @@ class Settings(BaseSettings):
     # principal) and loads it into gene_assessments.
     oncotagger_sync_enabled: bool = False
     oncotagger_export_dir: str = "/Volumes/cdsi_prod/oncotagger/files/runs/exports"
-    # Where the compressed export is spooled while it is converted ("" = system temp).
+    # Where the sync and the manual import spool the compressed export while it
+    # is converted ("" = system temp).
     oncotagger_spool_dir: str = ""
     # Size guard of every gene_assessments load (sync job and manual import;
     # src/pipeline/assessment_store.py): refuse an export whose total, strong

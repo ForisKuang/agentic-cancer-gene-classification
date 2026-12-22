@@ -1263,7 +1263,7 @@ record (the default 64 MiB does).
 |---|---|---|
 | `ONCOTAGGER_SYNC_ENABLED` | `false` | The sync job exits without doing anything unless this is `true`. |
 | `ONCOTAGGER_EXPORT_DIR` | `/Volumes/cdsi_prod/oncotagger/files/runs/exports` | Unity Catalog volume directory with the exports. |
-| `ONCOTAGGER_SPOOL_DIR` | system temp | Where the sync job keeps the compressed export (~374 MB) while it converts it. |
+| `ONCOTAGGER_SPOOL_DIR` | system temp | Where the sync job and the manual import keep a private copy of the compressed export (~374 MB) while they convert it. Deleted afterwards. |
 | `ONCOTAGGER_MAX_CHANGE_FRACTION` | `0.05` | Size guard of every load (sync and `--load-mysql`): the largest accepted change, up or down, of the total, strong and middle gene counts. 0 to 0.5. See "Size guard". |
 | `DATABRICKS_HOST` | | Workspace URL (workspace mode-prod). |
 | `DATABRICKS_CLIENT_ID` / `DATABRICKS_CLIENT_SECRET` | | Service principal OAuth (M2M) credentials. Never logged. |
@@ -1374,6 +1374,12 @@ python -m src.pipeline.oncotagger_import \
   --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz --load-mysql \
   --out oncotagger-assessments-20261101-gene-assessment-1.jsonl
 ```
+
+The tarball is first copied to a private temp file (in `ONCOTAGGER_SPOOL_DIR`),
+hashed as it is copied, and only that copy is read. Replacing or overwriting the
+original during a run therefore cannot change what is converted: the SHA-256 in
+the ledger, and the one given to `--accept-large-change`, is always that of the
+published bytes.
 
 `--export-date YYYYMMDD` is needed only if the file was renamed. `--out` is
 written to a uniquely named temp file beside it and renamed into place only

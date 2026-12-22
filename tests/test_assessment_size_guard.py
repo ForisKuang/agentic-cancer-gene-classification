@@ -17,6 +17,7 @@ from src.config import Settings, settings
 from src.models.gene_assessment import GeneAssessment
 from src.pipeline import databricks_files, oncotagger_sync
 from src.pipeline import oncotagger_import as oi
+from src.pipeline import oncotagger_policy as policy
 from src.pipeline.assessment_store import (
     STATUS_DONE,
     STATUS_FAILED,
@@ -211,6 +212,15 @@ async def test_only_the_producers_own_rows_are_compared(live, template):
     assert len(await live.fetch_records("other-assessor")) == 400
 
 
+async def test_classes_are_counted_by_their_exact_spelling(live):
+    """The column's collation may ignore case; the class groups must not."""
+    _sync_query(f"UPDATE {live.table} SET final_class = 'iiia' WHERE final_class = 'IIIa' LIMIT 25")
+    async with live._pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            counts = await live._class_counts(cursor, live.table, "oncotagger")
+    assert counts == ClassCounts(total=400, strong=40, middle=75, other=285)
+
+
 async def test_an_older_export_is_superseded_whatever_its_size(live, template):
     old = _export("20261001")
     with pytest.raises(StaleExportError):
@@ -275,6 +285,152 @@ async def test_import_command_refuses_then_accepts_that_file(shrunken, tmp_path,
     summary = json.loads(capsys.readouterr().out)
     assert summary["counts"] == {"before": LIVE_COUNTS, "after": FIXTURE_COUNTS}
     assert len(out.read_text().splitlines()) == 4
+
+
+# --- the published bytes are the hashed bytes -------------------------------------
+
+
+def _without_one_gene(relative, data):
+    """A consistent export of 3 genes: SYNTHOT3 (class IV) is gone everywhere."""
+    if relative.endswith("genes/SYNTHOT3.json"):
+        return None
+    if relative.endswith(".tsv"):
+        return b"".join(x for x in data.splitlines(True) if not x.startswith(b"SYNTHOT3\t"))
+    return data
+
+
+def _other_hgnc_id(relative, data):
+    """The same genes and classes, but SYNTHOT1's record has another HGNC ID."""
+    return data.replace(b"HGNC:999101", b"HGNC:999901") if relative.endswith(".json") else data
+
+
+def _replace_file(monkeypatch, path, data: bytes, moment: str, how: str) -> list:
+    """Replace ``path`` while oi.main runs; returns a list with one entry once done."""
+    done = []
+
+    def replace():
+        inode = path.stat().st_ino
+        if how == "in_place":
+            path.write_bytes(data)
+        else:
+            other = path.with_name("incoming")
+            other.write_bytes(data)
+            other.replace(path)
+        assert (path.stat().st_ino == inode) == (how == "in_place")
+        done.append(True)
+
+    if moment == "after_hashing":
+        real_info = oi.export_info
+
+        def info_then_replace(*args, **kwargs):
+            info = real_info(*args, **kwargs)
+            replace()
+            return info
+
+        monkeypatch.setattr(oi, "export_info", info_then_replace)
+    else:
+        real_members, passes = oi._iter_members, []
+
+        def members(archive_path):
+            passes.append(archive_path)
+            if len(passes) == 2:
+                replace()
+            return real_members(archive_path)
+
+        monkeypatch.setattr(oi, "_iter_members", members)
+    return done
+
+
+@pytest.fixture
+def spool(tmp_path, monkeypatch):
+    path = tmp_path / "spool"
+    path.mkdir()
+    monkeypatch.setattr(settings, "oncotagger_spool_dir", str(path))
+    return path
+
+
+@pytest.mark.parametrize("how", ["in_place", "rename_over"])
+@pytest.mark.parametrize("moment", ["after_hashing", "between_passes"])
+async def test_a_replaced_file_never_borrows_the_acceptance(
+    shrunken, spool, tmp_path, monkeypatch, moment, how
+):
+    """MySQL, the JSONL and the scores all come from the file that was accepted."""
+    other = build_tarball(tmp_path / "other", "20261201", mutate=_other_hgnc_id).read_bytes()
+    done = _replace_file(monkeypatch, shrunken.path, other, moment, how)
+    out = tmp_path / "out" / "records.jsonl"
+    argv = ["--tarball", str(shrunken.path), "--load-mysql", "--out", str(out), "--write-scores"]
+    argv += ["--accept-large-change", shrunken.sha256]
+    assert await asyncio.to_thread(oi.main, argv) == 0
+    assert done == [True] and oi.sha256_file(shrunken.path) != shrunken.sha256
+
+    ids = {assessment_id for assessment_id, _ in await _live(shrunken.store)}
+    assert len(ids) == 4 and "oncotagger:20261201:HGNC:999101" in ids
+    assert {json.loads(x)["assessment_id"] for x in out.read_text().splitlines()} == ids
+    scores = policy.read_scores(policy.scores_path(out))
+    assert set(scores) == ids
+    record = await shrunken.store.get_import("oncotagger_outputs_20261201")
+    assert record.status == STATUS_DONE and record.sha256 == shrunken.sha256
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("how", ["in_place", "rename_over"])
+async def test_a_refused_file_cannot_be_replaced_by_a_passing_one(
+    store, spool, tmp_path, monkeypatch, capsys, how  # noqa: F811
+):
+    """3 genes over 4 live ones is refused, even if a 4-gene file takes its place
+    once it is hashed. Nothing of either file goes live and no copy is left."""
+    monkeypatch.setattr(
+        settings, "assessment_db_table_prefix", store.table[: -len("gene_assessments")]
+    )
+    first = build_tarball(tmp_path / "first", "20261101")
+    assert await asyncio.to_thread(oi.main, ["--tarball", str(first), "--load-mysql"]) == 0
+    before = await _live(store)
+    assert len(before) == 4
+
+    path = build_tarball(tmp_path / "new", "20261201", mutate=_without_one_gene)
+    sha256 = oi.sha256_file(path)
+    passing = build_tarball(tmp_path / "other", "20261201").read_bytes()
+    done = _replace_file(monkeypatch, path, passing, "after_hashing", how)
+    assert await asyncio.to_thread(oi.main, ["--tarball", str(path), "--load-mysql"]) == 3
+    assert done == [True] and "total 4 -> 3" in capsys.readouterr().err
+    assert await _live(store) == before
+    record = await store.get_import("oncotagger_outputs_20261201")
+    assert record.status == STATUS_FAILED and record.sha256 == sha256
+    assert list(spool.iterdir()) == []
+
+
+def test_jsonl_only_output_comes_from_the_hashed_file(spool, tmp_path, monkeypatch):
+    path = build_tarball(tmp_path / "new", "20261201")
+    other = build_tarball(tmp_path / "other", "20261201", mutate=_other_hgnc_id).read_bytes()
+    done = _replace_file(monkeypatch, path, other, "between_passes", "in_place")
+    out = tmp_path / "records.jsonl"
+    assert oi.main(["--tarball", str(path), "--out", str(out)]) == 0
+    assert done == [True] and "HGNC:999101" in out.read_text()
+    assert "HGNC:999901" not in out.read_text()
+    assert list(spool.iterdir()) == []
+
+
+def test_a_failed_copy_leaves_nothing_behind(spool, tmp_path, monkeypatch):
+    path = build_tarball(tmp_path / "new", "20261201")
+    monkeypatch.setattr(oi, "SPOOL_CHUNK_BYTES", 64)
+
+    class DiskFull:
+        def __init__(self):
+            self.reads = 0
+
+        def sha256(self):
+            return self
+
+        def update(self, chunk):
+            self.reads += 1
+            if self.reads == 3:
+                assert len(list(spool.iterdir())) == 1  # the copy is under way
+                raise OSError("synthetic: no space left on device")
+
+    monkeypatch.setattr(oi, "hashlib", DiskFull())
+    with pytest.raises(OSError, match="no space left"):
+        oi.main(["--tarball", str(path), "--out", str(tmp_path / "records.jsonl")])
+    assert list(spool.iterdir()) == [] and path.is_file()
 
 
 @pytest.mark.parametrize("value", ["", "all", "oncotagger_outputs_20261201", "f" * 63])

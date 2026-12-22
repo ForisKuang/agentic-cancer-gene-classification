@@ -36,10 +36,13 @@ Peak memory is therefore the two TSV dicts, the retracted-PMID set and one
 gene record, independent of archive size. Decompressing and parsing twice
 costs CPU, not memory.
 
-A two-pass read needs a re-readable source. A path is reopened. A non-seekable
-binary stream (e.g. an HTTP download) is first spooled, still compressed, to a
-temporary file in fixed-size chunks while its SHA-256 is computed
-(:func:`spool_stream`); disk use is the compressed size, memory one chunk.
+A two-pass read needs a re-readable source that cannot change: the SHA-256 is
+what an operator accepts and what the ledger records, so both passes must read
+exactly the bytes that were hashed. Every source, a local path as well as a
+non-seekable stream (e.g. an HTTP download), is therefore first spooled, still
+compressed, to a private temporary file in fixed-size chunks while its SHA-256
+is computed (:func:`materialize`), and only that copy is read afterwards. Disk
+use is the compressed size, memory one chunk.
 Buffering only the TSVs instead would be unbounded in the worst case (they
 can follow 2.7 GB of gene records), so it is not offered.
 
@@ -112,6 +115,7 @@ from typing import IO, Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from pydantic import ValidationError
 
+from src.config import settings
 from src.models.gene_assessment import LEVEL_LADDERS, UNKNOWN, GeneAssessment
 
 logger = logging.getLogger(__name__)
@@ -271,17 +275,23 @@ def spool_stream(stream: IO[bytes], directory: Optional[str] = None) -> Tuple[Pa
 def materialize(
     source: "str | os.PathLike[str] | IO[bytes]", spool_dir: Optional[str] = None
 ) -> Iterator[Tuple[Path, str]]:
-    """Yield (re-readable path, sha256) for a path or a binary stream.
+    """Yield (re-readable private copy, sha256) for a path or a binary stream.
 
-    A stream is spooled to a temp file (deleted on exit); a path is used as is.
+    The source is read once, into a temp file (deleted on exit) hashed as it is
+    written. A path is copied too: the file there can be replaced or overwritten
+    (say, by a download still running) after hashing or between the converter's
+    two passes, and the copy cannot.
     """
     if isinstance(source, (str, os.PathLike)):
         path = Path(source)
         if not path.is_file():
             raise OncoTaggerExportError(f"Export tarball not found: {path}")
-        yield path, sha256_file(path)
-        return
-    path, digest, _size = spool_stream(source, spool_dir)
+        with open(path, "rb") as stream:
+            spooled, digest, _size = spool_stream(stream, spool_dir)
+        logger.info("Reading %s from the private copy %s", path, spooled)
+        path = spooled
+    else:
+        path, digest, _size = spool_stream(source, spool_dir)
     try:
         yield path, digest
     finally:
@@ -1346,7 +1356,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     out = Path(args.out) if args.out else None
     stats = ConversionStats()
     try:
-        with materialize(tarball) as (path, digest):
+        with materialize(tarball, settings.oncotagger_spool_dir or None) as (path, digest):
             info = export_info(path, digest, file_name=tarball.name, export_date=args.export_date)
             if args.load_mysql:
                 result = asyncio.run(

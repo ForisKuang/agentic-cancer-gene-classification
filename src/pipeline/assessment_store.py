@@ -735,7 +735,8 @@ class AssessmentStore:
 
     async def _class_counts(self, cursor, table: str, producer: str) -> ClassCounts:
         await cursor.execute(
-            f"SELECT final_class, COUNT(*) FROM {table} WHERE producer = %s GROUP BY final_class",
+            f"SELECT final_class, COUNT(*) FROM {table} WHERE producer = %s "
+            "GROUP BY final_class, CAST(final_class AS BINARY)",  # exact in any collation
             (producer,),
         )
         by_class = dict(await cursor.fetchall())
