@@ -917,12 +917,19 @@ async def run_pipeline(
             # (that cache must not depend on assessment mode).
             evidence_assessment, assessment = assessment, None
         if evidence_assessment is not None:
-            if not (force_refresh or local_mode or run_store is None or not settings.gene_cache_enabled):
+            if not (
+                force_refresh or local_mode or run_store is None or not settings.gene_cache_enabled
+            ) and not (
+                # The request wants the OncoKB shortcut for this gene, not a full annotation.
+                skip_literature_for_oncokb
+                and await check_oncokb_membership(canonical, lookup=oncokb_lookup) is True
+            ):
                 from src.pipeline import oncotagger_evidence_cache
 
                 annotation = await oncotagger_evidence_cache.reuse_annotation(
                     gene=canonical,
                     fusions=associated_fusions,
+                    gene_identity=_format_gene_identity(resolved_gene),
                     assessment=evidence_assessment,
                     tumor_type=tumor_type,
                     now=started_at,
@@ -1036,7 +1043,14 @@ async def run_pipeline(
 
                     annotation.last_pubmed_checked_at = timestamp
                     await oncotagger_evidence_cache.save_annotation(
-                        run_store, annotation, evidence_assessment, tumor_type, started_at, mode
+                        run_store,
+                        annotation,
+                        fusions=associated_fusions,
+                        gene_identity=_format_gene_identity(resolved_gene),
+                        assessment=evidence_assessment,
+                        tumor_type=tumor_type,
+                        updated_at=started_at,
+                        mode=mode,
                     )
                 else:
                     annotation.last_pubmed_checked_at = timestamp

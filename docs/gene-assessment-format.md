@@ -316,20 +316,25 @@ For a gene that has a usable record, in either annotation mode:
 ### Cache of evidence-tier genes
 
 A gene that only got papers from OncoTagger is cached too, in the same table and never in the
-normal cache. Its `assessment_id` column holds `evidence/<hash>`, which no assessment ID can be. The
+normal cache. Its `assessment_id` column holds `evidence/<content>/<fusions>`, which no assessment ID can be. The
 key is:
 
 - gene, normalized tumor type, annotation mode and `ASSESSMENT_MODE_MAX_PAPERS`;
+- the gene's fusions in the run, exactly as submitted and in order, or `gene-only`: they reach the
+  searches, the ranking and the prompts. The list itself is not stored; a hit shows its own run's;
+- the HGNC identity text given to the models;
 - the record's **content**: producer, HGNC ID, exact class and supporting PMIDs in order. The export
   ID and date, `assessment_id` and `central_score` are left out: they change with every export, so a
   new export recomputes only the genes whose record changed;
 - a hash of ACGC's own pipeline: the effective synthesis, selection and retrieval models, their system
-  prompts and tools, and the paper limits, escalation and ranking settings. A code change that alters
+  prompts and tools, and the paper limits, escalation and ranking settings, plus the abstract-distillation
+  model, prompt and tool when that is enabled. A code change that alters
   results without changing any of these must bump `EVIDENCE_CACHE_VERSION`
   (`src/pipeline/oncotagger_evidence_cache.py`).
 
 Age windows, the check for new PubMed papers and the retraction check are the normal cache's; the
-retraction check includes OncoTagger's papers. A result is not stored (`cache_status` `bypassed`) when
+retraction check includes OncoTagger's papers. A request with `skip_literature_for_oncokb` never gets
+a stored result for a gene in OncoKB: it gets the shortcut, which is not stored. A result is not stored (`cache_status` `bypassed`) when
 the normal cache would refuse it, when the synthesis is empty (`synthesis_empty`), or when a paper of
 OncoTagger's could not be obtained for any reason but a retraction (`oncotagger_papers_incomplete`).
 

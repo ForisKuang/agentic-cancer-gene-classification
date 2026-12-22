@@ -4,14 +4,15 @@ Imported lazily, only for a gene in that tier (orchestrator.run_pipeline).
 
 Storage: rows of ``assessment_gene_annotations`` (run_store.py), never of the normal
 ``gene_annotations`` cache, which must not depend on assessment mode. A row's
-``assessment_id`` is ``evidence/<hash>``. No assessment can have that ID (the
+``assessment_id`` is ``evidence/<content>/<fusions>``. No assessment can have that ID (the
 format forbids "/"), so these rows and those of reused verdicts never meet.
 
 Key: every input that changes the result (:func:`cache_key`). What OncoTagger
 contributes is identified by its content, never by the export: the assessment_id,
 export date and central_score (a percentile within one export) change daily for
 an unchanged gene. A gene that leaves the tier, or loses its record, is never
-looked up here.
+looked up here. The run's fusions are in the key too: they reach the searches, the
+ranking and the prompts, so the text of one fusion's run must not answer another's.
 
 Freshness is the normal cache's (orchestrator._reuse_if_fresh): age windows, the
 probe for new papers and the retraction check, which covers OncoTagger's papers.
@@ -29,7 +30,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from src.config import settings
 from src.models.gene_assessment import GeneAssessment
 from src.models.schema import AnnotationMode, GeneAnnotation
-from src.pipeline import literature, llm_client, selection, synthesis
+from src.pipeline import literature, llm_client, pmid_distillation, selection, synthesis
 from src.pipeline.assessment_mode import normalize_tumor_type
 from src.pipeline.oncotagger_policy import EVIDENCE_FLAG_CODE, evidence_source, headline
 
@@ -38,6 +39,8 @@ logger = logging.getLogger(__name__)
 # Bump when code changes the result without changing a prompt, tool, model or setting
 # hashed below (user prompt layout, ranking, citation checks, the evidence record).
 EVIDENCE_CACHE_VERSION = "evidence-v1"
+# Fusion part of the key for a gene submitted on its own; not a possible digest.
+NO_FUSIONS = "gene-only"
 # cache_reason of a result that is not stored because OncoTagger's papers were not all obtained.
 PAPERS_INCOMPLETE_REASON = "oncotagger_papers_incomplete"
 # ... or because the synthesis model answered without any text.
@@ -50,7 +53,6 @@ _SETTINGS = (
     "max_papers_for_synthesis",
     "min_papers_for_strong_association",
     "pmid_distillation_enabled",
-    "pmid_distillation_model",
     "pubmed_max_partner_queries",
     "pubmed_max_results",
     "pubmed_staged_retrieval",
@@ -64,18 +66,29 @@ def _digest(value: Any, length: int) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:length]
 
 
-def content_id(assessment: GeneAssessment) -> str:
-    """Identity of what this record contributes to the gene, whatever export it came in."""
-    return "evidence/" + _digest(
+def content_digest(assessment: GeneAssessment, gene_identity: Optional[str]) -> str:
+    """Identity of what is said about the gene: what the record contributes, whatever
+    export it came in, and the HGNC identity text ACGC's prompts give."""
+    return _digest(
         {
             "producer": assessment.provenance.producer,
             "hgnc_id": assessment.gene.hgnc_id,
             "class": headline(assessment),
             # In order: it decides which papers are fetched under the cap.
             "pmids": assessment.supporting_pmids(),
+            "gene_identity": gene_identity,
         },
         64,
     )
+
+
+def fusion_digest(fusions: List[str]) -> str:
+    """Identity of the fusion context, exactly as the pipeline gets it.
+
+    Order and spelling count: prompts list the strings as they are, and the cap on
+    partner searches keeps the first partners.
+    """
+    return _digest(fusions, 32) if fusions else NO_FUSIONS
 
 
 def _model(model: str, purpose: str) -> str:
@@ -94,6 +107,17 @@ def _models() -> Dict[str, str]:
     }
 
 
+def _distillation() -> Optional[list]:
+    """What writes the takeaways that replace abstracts in the synthesis prompt (None: off)."""
+    if not settings.pmid_distillation_enabled:
+        return None
+    return [
+        _model(settings.pmid_distillation_model, "pmid_distillation"),
+        pmid_distillation.DISTILL_SYSTEM_PROMPT,
+        pmid_distillation.DISTILL_TOOL,
+    ]
+
+
 def pipeline_fingerprint(mode: AnnotationMode) -> str:
     """Hash of the models, prompts, tools, limits and weights of ACGC's own pipeline."""
     core = mode == "core"
@@ -109,6 +133,7 @@ def pipeline_fingerprint(mode: AnnotationMode) -> str:
             "retrieval": [
                 literature._AGENTIC_SYSTEM, literature._SEARCH_PUBMED_TOOL, literature._DONE_TOOL,
             ],
+            "distillation": _distillation(),
             "settings": {n: getattr(settings, n) for n in names if core or not n.startswith("core_")},
         },
         32,
@@ -116,12 +141,17 @@ def pipeline_fingerprint(mode: AnnotationMode) -> str:
 
 
 def cache_key(
-    assessment: GeneAssessment, tumor_type: Optional[str], mode: AnnotationMode
+    assessment: GeneAssessment,
+    *,
+    fusions: List[str],
+    gene_identity: Optional[str],
+    tumor_type: Optional[str],
+    mode: AnnotationMode,
 ) -> Dict[str, Any]:
     """Key columns of assessment_gene_annotations, besides the gene."""
     models = _models()
     return {
-        "assessment_id": content_id(assessment),
+        "assessment_id": f"evidence/{content_digest(assessment, gene_identity)}/{fusion_digest(fusions)}",
         # For reading the table; pipeline_fingerprint has every model in full.
         "rationale_model": f"{models['synthesis_fast']}+{models['synthesis']}"[:128],
         "prompt_version": f"{EVIDENCE_CACHE_VERSION}:{mode}:{pipeline_fingerprint(mode)}",
@@ -151,6 +181,7 @@ async def reuse_annotation(
     *,
     gene: str,
     fusions: List[str],
+    gene_identity: Optional[str],
     assessment: GeneAssessment,
     tumor_type: Optional[str],
     now: datetime,
@@ -167,7 +198,9 @@ async def reuse_annotation(
     if getter is None:
         return None
     try:
-        key = cache_key(assessment, tumor_type, mode)
+        key = cache_key(
+            assessment, fusions=fusions, gene_identity=gene_identity, tumor_type=tumor_type, mode=mode
+        )
         cached = await getter(gene, **key)
         if not cached:
             return None
@@ -209,16 +242,23 @@ async def reuse_annotation(
 async def save_annotation(
     run_store: Any,
     annotation: GeneAnnotation,
+    *,
+    fusions: List[str],
+    gene_identity: Optional[str],
     assessment: GeneAssessment,
     tumor_type: Optional[str],
     updated_at: datetime,
     mode: AnnotationMode,
 ) -> None:
-    """Store a complete annotation. A failure is logged, never raised."""
+    """Store a complete annotation, without the run's fusion list (a hit fills in its own).
+    A failure is logged, never raised."""
     saver = getattr(run_store, "save_assessment_annotation", None)
     if saver is None:
         return
     try:
-        await saver(annotation, updated_at, **cache_key(assessment, tumor_type, mode))
+        key = cache_key(
+            assessment, fusions=fusions, gene_identity=gene_identity, tumor_type=tumor_type, mode=mode
+        )
+        await saver(annotation.model_copy(update={"fusions": []}), updated_at, **key)
     except Exception:
         logger.exception("Failed to persist the evidence annotation of %s", annotation.gene)

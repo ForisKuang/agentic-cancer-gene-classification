@@ -474,26 +474,131 @@ async def test_cached_card_equals_the_fresh_card(run, monkeypatch, classed):  # 
     assert policy.evidence_outcome(flag.detail) == (policy.PAPERS_ADDED, len(papers), 0, 1)
 
 
-async def test_run_fields_are_recomputed(run, store, monkeypatch, classed):  # noqa: F811
-    inputs = {"fusion": f"{GENE}::ALK"}
-    gene = ResolvedGene(
-        input_symbol=GENE, canonical_symbol=GENE, hgnc_id=classed[1].gene.hgnc_id, resolved=True
+@pytest.fixture
+def submit(run, monkeypatch, classed):  # noqa: F811
+    """submit(*inputs) annotates SYNTHOT2 with those inputs; the model repeats the fusion
+    context of its real prompt in the summary."""
+    resolved = ResolvedGene(
+        input_symbol=GENE, canonical_symbol=GENE, hgnc_id=classed[1].gene.hgnc_id, resolved=True,
+        name="synthetic gene 2",
     )
+    submit_one = {"gene": resolved}
 
-    async def normalize(_inputs, **_kwargs):
-        return {GENE: (gene, [inputs["fusion"]])}
+    async def normalize(inputs, **_kwargs):
+        return {GENE: (submit_one["gene"], list(inputs))}
 
     async def no_warnings(*_args, **_kwargs):
         return []
 
+    counted = synthesis.complete_with_tool
+
+    async def echo(**kwargs):
+        answer = await counted(**kwargs)
+        (line,) = [x for x in kwargs["user"].splitlines() if x.startswith("Associated fusions:")]
+        return {**answer, "gene_summary": line}
+
     monkeypatch.setattr(orchestrator, "normalize_fusions", normalize)
     monkeypatch.setattr(orchestrator, "unparsed_fusion_warnings", no_warnings)
-    first = await run([inputs["fusion"]])
-    assert first.fusions == [f"{GENE}::ALK"]
-    inputs["fusion"] = f"TP53::{GENE}"
-    second = await run([inputs["fusion"]])
-    assert second.cache_status == "reused" and second.fusions == [f"TP53::{GENE}"]
-    assert second.resolved_inputs == [] and set(second.timings_ms) == {"total"}
+    monkeypatch.setattr(synthesis, "complete_with_tool", echo)
+
+    async def annotate(*inputs, **kwargs):
+        return await run(inputs, **kwargs)
+
+    annotate.state = submit_one
+    return annotate
+
+
+ALK, TP53 = f"{GENE}::ALK", f"TP53::{GENE}"
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ((ALK,), (GENE,)),
+    ((GENE,), (ALK,)),
+    ((ALK,), (TP53,)),
+    ((ALK,), (ALK, TP53)),
+    ((ALK, TP53), (TP53, ALK)),  # order reaches the prompt and the partner-search cap
+])  # fmt: skip
+async def test_another_fusion_context_misses(submit, run, first, second):
+    for inputs in (first, second):
+        annotation = await submit(*inputs)
+        fusions = [value for value in inputs if value != GENE]
+        assert annotation.cache_status == "refreshed" and annotation.fusions == fusions
+        assert annotation.gene_summary == f"Associated fusions: {', '.join(fusions) or 'none'}"
+    assert run.models == 2
+    for inputs in (first, second):  # each has its own row
+        again = await submit(*inputs)
+        assert again.cache_status == "reused"
+        assert again.gene_summary.endswith(", ".join(v for v in inputs if v != GENE) or "none")
+    assert run.models == 2
+
+
+async def test_same_fusion_context_hits_and_the_list_comes_from_the_run(submit, run, store):
+    fresh = await submit(ALK)
+    (row,) = store.rows.values()
+    assert json.loads(row["json"])["fusions"] == []
+    cached = await submit(ALK)
+    assert cached.cache_status == "reused" and run.models == 1
+    assert cached.fusions == [ALK] and _card(cached) == _card(fresh)
+    assert cached.resolved_inputs == [] and set(cached.timings_ms) == {"total"}
+
+
+async def test_a_gene_only_run_has_one_stable_key(submit, store):
+    await submit(GENE)
+    ((_gene, *columns),) = store.rows
+    assert dict(columns)["assessment_id"].endswith("/gene-only")
+
+
+async def test_changed_gene_identity_text_misses(submit, run):
+    await submit(GENE)
+    gene = submit.state["gene"]
+    submit.state["gene"] = gene.model_copy(update={"alias_symbols": ["SYNTHALIAS"]})  # in the prompts
+    assert (await submit(GENE)).cache_status == "refreshed"
+    submit.state["gene"] = gene.model_copy(update={"input_symbol": "synthot2"})  # not in the prompts
+    assert (await submit(GENE)).cache_status == "reused" and run.models == 2
+
+
+@pytest.mark.parametrize("in_oncokb", [True, False])
+async def test_oncokb_shortcut_is_neither_served_from_nor_stored_in_the_cache(
+    run, store, monkeypatch, in_oncokb
+):
+    async def membership(gene, lookup=None):
+        return in_oncokb
+
+    monkeypatch.setattr(orchestrator, "check_oncokb_membership", membership)
+    full = await run()
+    rows = {key: dict(row) for key, row in store.rows.items()}
+    again = await run(skip_literature_for_oncokb=True)
+    if in_oncokb:
+        assert again.cache_reason == "oncokb_literature_skip" and again.citations == []
+    else:  # the shortcut does not apply: the option changes nothing
+        assert again.cache_status == "reused"
+    assert store.rows == rows and run.models == 1
+    assert _card(await run()) == _card(full) and run.models == 1
+
+
+@pytest.mark.parametrize("change", ["DISTILL_SYSTEM_PROMPT", "DISTILL_TOOL", "model", "mapping"])
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_distillation_is_in_the_key_only_when_enabled(
+    run, mysql_mode, monkeypatch, enabled, change  # noqa: F811
+):
+    from src.pipeline import pmid_distillation
+
+    async def no_distillation(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(orchestrator, "distill_and_save_pmid_evidence", no_distillation)
+    monkeypatch.setattr(mysql_mode, "pmid_distillation_enabled", enabled)
+    await run()
+    if change == "model":
+        monkeypatch.setattr(mysql_mode, "pmid_distillation_model", "claude-other-1")
+    elif change == "mapping":
+        monkeypatch.setattr(
+            llm_client, "resolve_sdk_model",
+            lambda model, purpose="": "mapped" if purpose == "pmid_distillation" else model,
+        )
+    else:
+        monkeypatch.setattr(pmid_distillation, change, "SYNTHETIC")
+    assert (await run()).cache_status == ("refreshed" if enabled else "reused")
 
 
 async def test_curator_override_is_applied_on_top_and_never_stored(run, store, monkeypatch):
