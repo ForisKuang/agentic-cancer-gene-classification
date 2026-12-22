@@ -7,14 +7,17 @@ SYNTHETIC (tests/fixtures/oncotagger_export/).
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 
 from src.models.gene_assessment import GeneAssessment
 from src.models.schema import FusionInput, GeneAnnotation, ResolvedGene
-from src.pipeline import literature, llm_client, orchestrator, selection, synthesis
+from src.pipeline import db_lookups, literature, llm_client, orchestrator, selection, synthesis
 from src.pipeline import oncotagger_policy as policy
 from tests.test_assessment_mode import mysql_store  # noqa: F401  (real-MySQL fixture)
 from tests.test_oncotagger_policy import (  # noqa: F401  (fixtures)
@@ -574,6 +577,122 @@ async def test_oncokb_shortcut_is_neither_served_from_nor_stored_in_the_cache(
         assert again.cache_status == "reused"
     assert store.rows == rows and run.models == 1
     assert _card(await run()) == _card(full) and run.models == 1
+
+
+def _membership(monkeypatch, value):
+    async def membership(gene, lookup=None):
+        return value
+
+    monkeypatch.setattr(orchestrator, "check_oncokb_membership", membership)
+
+
+@pytest.fixture(params=["no_token", "timeout"])
+def oncokb_down(request, monkeypatch, mysql_mode):  # noqa: F811
+    """oncokb_down() makes the real OncoKB lookup fail; .calls counts the list downloads,
+    .error is what it raises and .recover(genes) brings OncoKB back."""
+
+    def fail():
+        fail.calls = 0
+        monkeypatch.setattr(orchestrator, "check_oncokb_membership", db_lookups.check_oncokb_membership)
+        monkeypatch.setattr(
+            mysql_mode, "oncokb_api_token", "" if request.param == "no_token" else "SYNTHETIC-SECRET"
+        )
+        monkeypatch.setattr(db_lookups, "cached_call", timeout)
+
+    async def timeout(*_args, **_kwargs):
+        fail.calls += 1
+        raise httpx.ReadTimeout("timed out; Bearer SYNTHETIC-SECRET")
+
+    def recover(*genes):
+        async def listed(*_args, **_kwargs):
+            return [{"hugoSymbol": gene} for gene in genes]
+
+        monkeypatch.setattr(mysql_mode, "oncokb_api_token", "SYNTHETIC-SECRET")
+        monkeypatch.setattr(db_lookups, "cached_call", listed)
+
+    fail.error = (
+        db_lookups.OncoKBConfigurationError if request.param == "no_token" else httpx.ReadTimeout
+    )
+    fail.recover = recover
+    return fail
+
+
+@pytest.mark.parametrize("stored", [True, False])
+async def test_failed_oncokb_check_serves_the_cached_row(
+    run, store, monkeypatch, caplog, oncokb_down, stored
+):
+    _membership(monkeypatch, stored)
+    fresh = await run()
+    rows = {key: dict(row) for key, row in store.rows.items()}
+    oncokb_down()
+    with caplog.at_level(logging.WARNING, logger="src.pipeline.orchestrator"):
+        cached = await run(skip_literature_for_oncokb=True)
+    assert cached.cache_status == "reused" and run.models == 1
+    assert cached.in_oncokb is stored and _card(cached) == _card(fresh)
+    assert store.rows == rows
+    (message,) = [r.getMessage() for r in caplog.records if "membership is unknown" in r.getMessage()]
+    assert oncokb_down.error.__name__ in message and "SECRET" not in message
+    # The failure is not remembered as "not in OncoKB".
+    oncokb_down.recover(GENE)
+    again = await run(skip_literature_for_oncokb=True)
+    assert again.cache_reason == "oncokb_literature_skip" and again.in_oncokb is True
+
+
+async def test_failed_oncokb_check_does_not_stop_a_batch(run, store, classed, oncokb_down):  # noqa: F811
+    FakeDBStore.records = [
+        _change(r, final_class="IIIb") if r.gene.symbol == "SYNTHOT3" else r for r in classed
+    ]
+    genes = ["SYNTHOT1", GENE, "SYNTHOT3", "SYNTHOT4"]  # reused verdict, evidence x2, normal cache
+    store.normal["SYNTHOT4"] = {
+        "annotation": GeneAnnotation(gene="SYNTHOT4", gene_summary="normal", in_oncokb=True).model_dump(),
+        "updated_at": datetime.now(timezone.utc),
+    }
+    await orchestrator.run_pipeline(genes, run_store=store)
+    oncokb_down()
+    result = await orchestrator.run_pipeline(genes, run_store=store, skip_literature_for_oncokb=True)
+    by_gene = {a.gene: a for a in result.annotations}
+    assert sorted(by_gene) == genes and not any(a.error for a in result.annotations)
+    assert all(by_gene[g].cache_status == "reused" for g in genes[1:]) and run.models == 2
+    # One failed attempt per run, not one timeout per gene.
+    assert oncokb_down.calls == (1 if oncokb_down.error is httpx.ReadTimeout else 0)
+
+
+async def test_failed_oncokb_check_and_no_row_is_the_uncached_path(
+    run, store, monkeypatch, mysql_mode, oncokb_down  # noqa: F811
+):
+    oncokb_down()
+    with pytest.raises(oncokb_down.error):
+        await run(skip_literature_for_oncokb=True)
+    assert store.reads == 1 and store.rows == {} and run.models == 0  # nothing stored as negative
+    monkeypatch.setattr(mysql_mode, "gene_cache_enabled", False)  # no precheck: the same outcome
+    with pytest.raises(oncokb_down.error):
+        await run(skip_literature_for_oncokb=True)
+
+
+async def test_cancellation_during_the_oncokb_check_is_not_swallowed(run, store, monkeypatch):
+    await run()
+
+    async def cancelled(gene, lookup=None):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(orchestrator, "check_oncokb_membership", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await run(skip_literature_for_oncokb=True)
+    assert store.reads == 1
+
+
+async def test_row_that_contradicts_oncokb_is_recomputed(run, store, monkeypatch):
+    _membership(monkeypatch, True)
+    await run()
+    _membership(monkeypatch, False)
+    assert (await run()).in_oncokb is True and run.models == 1  # without the option: as before
+    renewed = await run(skip_literature_for_oncokb=True)
+    assert (renewed.cache_status, renewed.cache_reason) == ("refreshed", "oncokb_membership_changed")
+    assert renewed.in_oncokb is False and run.models == 2
+    (row,) = store.rows.values()  # replaced
+    assert json.loads(row["json"])["in_oncokb"] is False
+    again = await run(skip_literature_for_oncokb=True)
+    assert again.cache_status == "reused" and again.in_oncokb is False and run.models == 2
 
 
 @pytest.mark.parametrize("change", ["DISTILL_SYSTEM_PROMPT", "DISTILL_TOOL", "model", "mapping"])

@@ -334,7 +334,9 @@ key is:
 
 Age windows, the check for new PubMed papers and the retraction check are the normal cache's; the
 retraction check includes OncoTagger's papers. A request with `skip_literature_for_oncokb` never gets
-a stored result for a gene in OncoKB: it gets the shortcut, which is not stored. A result is not stored (`cache_status` `bypassed`) when
+a stored result for a gene in OncoKB: it gets the shortcut, which is not stored. If OncoKB cannot be
+checked, a stored result is still served; if the gene is no longer in OncoKB but its stored result says
+it is, the result is recomputed and replaced (`oncokb_membership_changed`). A result is not stored (`cache_status` `bypassed`) when
 the normal cache would refuse it, when the synthesis is empty (`synthesis_empty`), or when a paper of
 OncoTagger's could not be obtained for any reason but a retraction (`oncotagger_papers_incomplete`).
 

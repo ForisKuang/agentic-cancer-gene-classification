@@ -899,6 +899,30 @@ async def run_pipeline(
     annotation_start = perf_counter()
     gene_semaphore = asyncio.Semaphore(max(1, settings.annotation_gene_concurrency))
     oncokb_lookup = OncoKBGeneLookup()
+    oncokb_precheck_lock = asyncio.Lock()
+    oncokb_precheck_failed = False
+
+    async def oncokb_precheck(gene: str) -> Optional[bool]:
+        """OncoKB membership before an evidence-cache lookup; None if it is unknown.
+
+        Never raises. After one failure the run's other genes are unknown too, instead of
+        each waiting for the same timeout; _annotate_gene still does its own lookup.
+        """
+        nonlocal oncokb_precheck_failed
+        async with oncokb_precheck_lock:
+            if oncokb_precheck_failed:
+                return None
+            try:
+                return await check_oncokb_membership(gene, lookup=oncokb_lookup)
+            except Exception as exc:
+                oncokb_precheck_failed = True
+                # The type only: a transport error's text can quote the request's headers.
+                logger.warning(
+                    "OncoKB membership check failed before the evidence cache lookup of %s (%s); "
+                    "membership is unknown",
+                    gene, type(exc).__name__,
+                )
+                return None
 
     async def annotate_one(
         canonical: str,
@@ -911,19 +935,19 @@ async def run_pipeline(
         annotation = None
         assessment = _lookup_assessment(assessment_index, resolved_gene)
         evidence_assessment = None
+        oncokb_changed = False
         if assessment is not None and _is_evidence_tier(assessment_index, assessment):
             # OncoTagger EVIDENCE tier: the normal pipeline decides; the record
             # only contributes papers. Cached apart from the normal gene cache
             # (that cache must not depend on assessment mode).
             evidence_assessment, assessment = assessment, None
         if evidence_assessment is not None:
-            if not (
+            use_cache = not (
                 force_refresh or local_mode or run_store is None or not settings.gene_cache_enabled
-            ) and not (
-                # The request wants the OncoKB shortcut for this gene, not a full annotation.
-                skip_literature_for_oncokb
-                and await check_oncokb_membership(canonical, lookup=oncokb_lookup) is True
-            ):
+            )
+            in_oncokb = await oncokb_precheck(canonical) if use_cache and skip_literature_for_oncokb else None
+            # True: the request wants the OncoKB shortcut for this gene, not a full annotation.
+            if use_cache and in_oncokb is not True:
                 from src.pipeline import oncotagger_evidence_cache
 
                 annotation = await oncotagger_evidence_cache.reuse_annotation(
@@ -937,6 +961,8 @@ async def run_pipeline(
                     mode=mode,
                     reuse_if_fresh=_reuse_if_fresh,
                 )
+                if annotation is not None and in_oncokb is False and annotation.in_oncokb is True:
+                    annotation, oncokb_changed = None, True
         elif assessment is not None:
             if not (force_refresh or local_mode or run_store is None or not settings.gene_cache_enabled):
                 from src.pipeline import assessment_mode
@@ -1020,6 +1046,8 @@ async def run_pipeline(
                                 annotation.cache_status, annotation.cache_reason = "bypassed", blocker
             if force_refresh and annotation.cache_status == "refreshed":
                 annotation.cache_reason = "force_refresh"
+            elif oncokb_changed and annotation.cache_status == "refreshed":
+                annotation.cache_reason = "oncokb_membership_changed"
             elif annotation.cache_status == "refreshed":
                 annotation.cache_reason = annotation.cache_reason or "cache_miss_or_stale"
 
