@@ -74,7 +74,7 @@ class FakeStore:
         self.reconciled = getattr(self, "reconciled", 0) + 1
         return []
 
-    async def load_export(self, info, records):
+    async def load_export(self, info, records, *, accept_large_change=None):
         if self.done.get(info.export_id) == info.sha256:
             return LoadResult(info.export_id, "already_loaded", 0)
         records = list(records)

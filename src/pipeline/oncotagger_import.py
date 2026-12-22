@@ -1223,6 +1223,7 @@ async def _load_mysql(
     out: Optional[Path],
     stats: ConversionStats,
     with_scores: bool = False,
+    accept_large_change: Optional[str] = None,
 ):
     """Load into MySQL; with ``out``, also write the JSONL from the same conversion.
 
@@ -1241,7 +1242,11 @@ async def _load_mysql(
     try:
         await store.ensure_schema()
         if out is None:
-            return await store.load_export(info, iter_scored_assessments(path, info, stats))
+            return await store.load_export(
+                info,
+                iter_scored_assessments(path, info, stats),
+                accept_large_change=accept_large_change,
+            )
         handle, tmp = _temp_beside(out)
         complete = []
         score_rows: List[Tuple[str, Optional[float]]] = []
@@ -1264,7 +1269,9 @@ async def _load_mysql(
             handle.close()
             complete.append(True)
 
-        result = await store.load_export(info, records())
+        result = await store.load_export(
+            info, records(), accept_large_change=accept_large_change
+        )
         if result.status == "loaded":
             if not complete:  # pragma: no cover - load_export always drains the records
                 raise RuntimeError("load_export published without reading every record")
@@ -1293,6 +1300,13 @@ async def _load_mysql(
                 await store.close()
 
 
+def sha256_arg(value: str) -> str:
+    """argparse type of --accept-large-change (this module and oncotagger_sync)."""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        raise argparse.ArgumentTypeError("expected the export file's SHA-256 (64 hex digits)")
+    return value.lower()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m src.pipeline.oncotagger_import",
@@ -1312,11 +1326,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         "needs when ONCOTAGGER_EVIDENCE_MIN_SCORE is set",
     )
     parser.add_argument("--export-date", help="YYYYMMDD, if the file name does not carry it")
+    parser.add_argument(
+        "--accept-large-change",
+        metavar="SHA256",
+        type=sha256_arg,
+        help="With --load-mysql: publish the file with this SHA-256 even if its gene counts "
+        "differ from the live export by more than ONCOTAGGER_MAX_CHANGE_FRACTION",
+    )
     args = parser.parse_args(argv)
     if not args.out and not args.load_mysql:
         parser.error("give --out, --load-mysql, or both")
     if args.write_scores and not args.out:
         parser.error("--write-scores needs --out")
+    if args.accept_large_change and not args.load_mysql:
+        parser.error("--accept-large-change needs --load-mysql")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     tarball = Path(args.tarball)
@@ -1326,12 +1349,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         with materialize(tarball) as (path, digest):
             info = export_info(path, digest, file_name=tarball.name, export_date=args.export_date)
             if args.load_mysql:
-                result = asyncio.run(_load_mysql(path, info, out, stats, args.write_scores))
+                result = asyncio.run(
+                    _load_mysql(
+                        path, info, out, stats, args.write_scores, args.accept_large_change
+                    )
+                )
                 print(
                     json.dumps(
                         {
                             "export_id": info.export_id,
                             "load": result.as_dict(),
+                            "counts": result.counts.as_dict() if result.counts else None,
                             "conversion": stats.as_dict(),
                         },
                         indent=2,
@@ -1356,9 +1384,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except RuntimeError as exc:
-        from src.pipeline.assessment_store import AssessmentImportConflict, StaleExportError
+        from src.pipeline.assessment_store import (
+            AssessmentImportConflict,
+            LargeChangeError,
+            StaleExportError,
+        )
 
-        if not isinstance(exc, (AssessmentImportConflict, StaleExportError)):
+        if not isinstance(exc, (AssessmentImportConflict, LargeChangeError, StaleExportError)):
             raise
         print(f"refused: {exc}", file=sys.stderr)
         return 3

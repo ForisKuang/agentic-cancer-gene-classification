@@ -846,7 +846,7 @@ class _FakeLoadStore:
     async def close(self):
         pass
 
-    async def load_export(self, info, records):
+    async def load_export(self, info, records, *, accept_large_change=None):
         from src.pipeline.assessment_store import LoadResult
 
         consumed = list(records)  # the JSONL temp file is now fully written
@@ -1233,7 +1233,7 @@ def test_explicit_blank_cells_stay_valid(tmp_path):
 class _PublishingFakeStore(_FakeLoadStore):
     published: list = []
 
-    async def load_export(self, info, records):
+    async def load_export(self, info, records, *, accept_large_change=None):
         from src.pipeline.assessment_store import LoadResult
 
         consumed = list(records)  # a staging failure would raise here
@@ -1308,7 +1308,7 @@ def test_staging_failure_then_close_failure_still_cleans_up(tarball, tmp_path, m
     closed, handles = [], []
 
     class StagingFails(_FakeLoadStore):
-        async def load_export(self, info, records):
+        async def load_export(self, info, records, *, accept_large_change=None):
             next(iter(records))  # one record staged, the file still open
             raise RuntimeError("synthetic staging failure")
 

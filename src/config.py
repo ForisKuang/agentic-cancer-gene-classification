@@ -259,6 +259,13 @@ class Settings(BaseSettings):
     oncotagger_export_dir: str = "/Volumes/cdsi_prod/oncotagger/files/runs/exports"
     # Where the compressed export is spooled while it is converted ("" = system temp).
     oncotagger_spool_dir: str = ""
+    # Size guard of every gene_assessments load (sync job and manual import;
+    # src/pipeline/assessment_store.py): refuse an export whose total, strong
+    # (Ia-IIb) or middle (IIIa-IIIb) gene count differs from the live one by
+    # more than this fraction, up or down. Capped at 0.5 so that it cannot be
+    # used to switch the guard off: a large change is accepted per file, with
+    # --accept-large-change <sha256>.
+    oncotagger_max_change_fraction: float = Field(default=0.05, ge=0.0, le=0.5)
     databricks_host: str = ""
     databricks_client_id: str = ""
     databricks_client_secret: str = ""
