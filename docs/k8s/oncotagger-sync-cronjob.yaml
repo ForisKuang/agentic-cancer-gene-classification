@@ -5,7 +5,10 @@
 # OncoTagger exports in the Unity Catalog volume, and if there is an export
 # newer than the one loaded, streams it (Databricks Files API, OAuth M2M
 # service principal), converts it and swaps it into MySQL gene_assessments.
-# A no-op when nothing is new. See README "OncoTagger import".
+# A no-op when nothing is new. An export whose gene counts changed too much is
+# refused: the job fails, daily, until a newer export arrives or an operator
+# accepts that one file with a one-off Job (never by editing this CronJob).
+# See README "OncoTagger import" -> "Size guard".
 #
 # Prerequisites (README "OncoTagger import" -> Admin prerequisites):
 # - Databricks service principal with USE CATALOG cdsi_prod, USE SCHEMA
@@ -28,7 +31,7 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
-      backoffLimit: 1
+      backoffLimit: 1                 # a size-guard refusal is retried (and downloaded) once too
       activeDeadlineSeconds: 7200
       template:
         metadata:
@@ -52,6 +55,7 @@ spec:
                   value: "/Volumes/cdsi_prod/oncotagger/files/runs/exports"
                 - name: ONCOTAGGER_SPOOL_DIR
                   value: "/scratch"
+                # ONCOTAGGER_MAX_CHANGE_FRACTION (default 0.05) sets the size guard.
                 - name: DATABRICKS_HOST
                   value: "<https://DATABRICKS_WORKSPACE_HOST>"   # workspace mode-prod
                 - name: DATABRICKS_CLIENT_ID

@@ -1263,7 +1263,8 @@ record (the default 64 MiB does).
 |---|---|---|
 | `ONCOTAGGER_SYNC_ENABLED` | `false` | The sync job exits without doing anything unless this is `true`. |
 | `ONCOTAGGER_EXPORT_DIR` | `/Volumes/cdsi_prod/oncotagger/files/runs/exports` | Unity Catalog volume directory with the exports. |
-| `ONCOTAGGER_SPOOL_DIR` | system temp | Where the sync job keeps the compressed export (~374 MB) while it converts it. |
+| `ONCOTAGGER_SPOOL_DIR` | system temp | Where the sync job and the manual import keep a private copy of the compressed export (~374 MB) while they convert it. Deleted afterwards. |
+| `ONCOTAGGER_MAX_CHANGE_FRACTION` | `0.05` | Size guard of every load (sync and `--load-mysql`): the largest accepted change, up or down, of the total, strong and middle gene counts. 0 to 0.5. See "Size guard". |
 | `DATABRICKS_HOST` | | Workspace URL (workspace mode-prod). |
 | `DATABRICKS_CLIENT_ID` / `DATABRICKS_CLIENT_SECRET` | | Service principal OAuth (M2M) credentials. Never logged. |
 | `ASSESSMENT_MODE_SOURCE` | `file` | `mysql` makes assessment mode read `gene_assessments` (falling back to `ASSESSMENT_MODE_FILE`). |
@@ -1274,8 +1275,8 @@ record (the default 64 MiB does).
 | `ONCOTAGGER_EVIDENCE_MIN_CLASS` | `IIIb` | Lowest class whose papers are used as evidence. Must be at or below the reuse floor. |
 | `ONCOTAGGER_EVIDENCE_MIN_SCORE` | unset | Optional `central_score` minimum for the evidence tier (0-1). Unset: no score filter. Records without a score are then ignored; with an assessment file, scores come from the `<file>.scores.tsv` sidecar. |
 
-These are annotation-service settings (they act when genes are annotated), not
-sync-job settings. An unknown class, an evidence floor above the reuse floor, or
+The `ASSESSMENT_MODE_*` and `ONCOTAGGER_*_MIN_*` settings belong to the annotation
+service (they act when genes are annotated), not to the sync job. An unknown class, an evidence floor above the reuse floor, or
 a score outside [0, 1] stops the service at startup.
 
 ### Using OncoTagger records in assessment mode
@@ -1374,6 +1375,12 @@ python -m src.pipeline.oncotagger_import \
   --out oncotagger-assessments-20261101-gene-assessment-1.jsonl
 ```
 
+The tarball is first copied to a private temp file (in `ONCOTAGGER_SPOOL_DIR`),
+hashed as it is copied, and only that copy is read. Replacing or overwriting the
+original during a run therefore cannot change what is converted: the SHA-256 in
+the ledger, and the one given to `--accept-large-change`, is always that of the
+published bytes.
+
 `--export-date YYYYMMDD` is needed only if the file was renamed. `--out` is
 written to a uniquely named temp file beside it and renamed into place only
 when complete; with `--load-mysql` only after MySQL has published the export.
@@ -1382,7 +1389,8 @@ On any failure an existing `--out` file is left untouched. Each run prints a
 summary: records written, exact duplicates skipped, retracted PMIDs dropped,
 records whose class disagreed with the headline, genes without scores, and
 scores.tsv rows for genes not in triage.tsv. A manual `--load-mysql` of an
-export older than the live one is refused (see below).
+export older than the live one is refused, and so is one whose gene counts
+changed too much (exit 3; see "Size guard" below).
 
 ### Sync job
 
@@ -1409,12 +1417,69 @@ still exits 0. The same holds if the download fails after a newer export went
 live. A failure record never overwrites `superseded` (or `done`, or a `running`
 load).
 
+#### Size guard
+
+Nobody checks the counts before a scheduled load, so a truncated or skewed
+export must not go live by itself. Once an export is staged, still under the
+load lock and before the swap, its gene counts are compared with the live
+OncoTagger rows. The load is refused if any of these changed by more than
+`ONCOTAGGER_MAX_CHANGE_FRACTION` (default 0.05, i.e. 5%) of the live count, up
+or down:
+
+- **total** genes;
+- **strong** genes (Ia-IIb), whose verdicts are reused directly;
+- **middle** genes (IIIa-IIIb), whose papers are used as evidence.
+
+The rest (IIIc, IV) is reported as `other` and covered by the total. With no
+live rows there is nothing to compare, so the first load is accepted. The
+comparison is always with the export live now, so several small changes in a row
+can add up to more than the limit, and it sees only counts, not which genes
+moved.
+
+A refusal leaves the live rows as they are, drops the staging table, records
+the export as `failed` with the old and new counts in
+`assessment_imports.error`, and the sync exits 1 (the manual import exits 3).
+A `failed` export is retried, so **every daily run downloads the same export,
+refuses it again and exits 1** until a newer export arrives or someone accepts
+it. That repeat is harmless and keeps the alert visible.
+
+To accept a large change after checking the counts, pass the SHA-256 of that one
+file. The refusal message prints it (it is also in `assessment_imports.sha256`):
+
+```bash
+# From the sync job
+python -m src.pipeline.oncotagger_sync --accept-large-change <SHA256>
+
+# From a downloaded tarball
+python -m src.pipeline.oncotagger_import \
+  --tarball ~/Downloads/oncotagger_outputs_20261101.tar.gz --load-mysql \
+  --accept-large-change <SHA256>
+```
+
+On Kubernetes, run the sync command once as a Job made from the CronJob:
+
+```bash
+kubectl -n <NAMESPACE> create job oncotagger-accept --from=cronjob/<CRONJOB> \
+  --dry-run=client -o json \
+  | jq '.spec.template.spec.containers[0].command += ["--accept-large-change", "<SHA256>"]' \
+  | kubectl -n <NAMESPACE> create -f -
+```
+
+Nothing is remembered: the flag has no effect on a file with any other SHA-256,
+including a later export or a new upload under the same name. There is no
+switch that turns the guard off.
+
+The sync's JSON summary has `counts`, with `total`, `strong`, `middle` and `other`
+`before` (live) and `after` (this export), both when it loaded an export and
+when it refused one (`"status": "refused"`). Runs that staged nothing have no
+counts to show. The manual import prints `counts` after a load.
+
 Downloads go straight to the workspace Files API on `DATABRICKS_HOST`
 (`disable_experimental_files_api_client`), not through presigned cloud-storage
 URLs, so the workspace IP access list is the only egress rule the job needs.
 
 It exits 0 when it loaded an export, when nothing is new and when the only
-candidates were stale, and exits 1 on failure (also recorded in `assessment_imports.error`). Ledger statuses:
+candidates were stale, and exits 1 on failure, including a refusal by the size guard (also recorded in `assessment_imports.error`). Ledger statuses:
 `running`, `done`, `failed`, `superseded`. A `running` row left by a load that
 died is resolved on the next run: `done` if its rows are live, `superseded` if a
 newer export is live (it can never be published), otherwise `failed`. If MySQL

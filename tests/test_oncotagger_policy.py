@@ -528,7 +528,7 @@ def test_write_scores_with_load_mysql(tmp_path, monkeypatch, status):
         async def ensure_schema(self):
             pass
 
-        async def load_export(self, info, records):
+        async def load_export(self, info, records, *, accept_large_change=None):
             count = len(list(records)) if status == "loaded" else 0
             return assessment_store.LoadResult(info.export_id, status, count)
 

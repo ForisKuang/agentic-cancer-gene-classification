@@ -36,10 +36,13 @@ Peak memory is therefore the two TSV dicts, the retracted-PMID set and one
 gene record, independent of archive size. Decompressing and parsing twice
 costs CPU, not memory.
 
-A two-pass read needs a re-readable source. A path is reopened. A non-seekable
-binary stream (e.g. an HTTP download) is first spooled, still compressed, to a
-temporary file in fixed-size chunks while its SHA-256 is computed
-(:func:`spool_stream`); disk use is the compressed size, memory one chunk.
+A two-pass read needs a re-readable source that cannot change: the SHA-256 is
+what an operator accepts and what the ledger records, so both passes must read
+exactly the bytes that were hashed. Every source, a local path as well as a
+non-seekable stream (e.g. an HTTP download), is therefore first spooled, still
+compressed, to a private temporary file in fixed-size chunks while its SHA-256
+is computed (:func:`materialize`), and only that copy is read afterwards. Disk
+use is the compressed size, memory one chunk.
 Buffering only the TSVs instead would be unbounded in the worst case (they
 can follow 2.7 GB of gene records), so it is not offered.
 
@@ -112,6 +115,7 @@ from typing import IO, Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from pydantic import ValidationError
 
+from src.config import settings
 from src.models.gene_assessment import LEVEL_LADDERS, UNKNOWN, GeneAssessment
 
 logger = logging.getLogger(__name__)
@@ -271,17 +275,23 @@ def spool_stream(stream: IO[bytes], directory: Optional[str] = None) -> Tuple[Pa
 def materialize(
     source: "str | os.PathLike[str] | IO[bytes]", spool_dir: Optional[str] = None
 ) -> Iterator[Tuple[Path, str]]:
-    """Yield (re-readable path, sha256) for a path or a binary stream.
+    """Yield (re-readable private copy, sha256) for a path or a binary stream.
 
-    A stream is spooled to a temp file (deleted on exit); a path is used as is.
+    The source is read once, into a temp file (deleted on exit) hashed as it is
+    written. A path is copied too: the file there can be replaced or overwritten
+    (say, by a download still running) after hashing or between the converter's
+    two passes, and the copy cannot.
     """
     if isinstance(source, (str, os.PathLike)):
         path = Path(source)
         if not path.is_file():
             raise OncoTaggerExportError(f"Export tarball not found: {path}")
-        yield path, sha256_file(path)
-        return
-    path, digest, _size = spool_stream(source, spool_dir)
+        with open(path, "rb") as stream:
+            spooled, digest, _size = spool_stream(stream, spool_dir)
+        logger.info("Reading %s from the private copy %s", path, spooled)
+        path = spooled
+    else:
+        path, digest, _size = spool_stream(source, spool_dir)
     try:
         yield path, digest
     finally:
@@ -1223,6 +1233,7 @@ async def _load_mysql(
     out: Optional[Path],
     stats: ConversionStats,
     with_scores: bool = False,
+    accept_large_change: Optional[str] = None,
 ):
     """Load into MySQL; with ``out``, also write the JSONL from the same conversion.
 
@@ -1241,7 +1252,11 @@ async def _load_mysql(
     try:
         await store.ensure_schema()
         if out is None:
-            return await store.load_export(info, iter_scored_assessments(path, info, stats))
+            return await store.load_export(
+                info,
+                iter_scored_assessments(path, info, stats),
+                accept_large_change=accept_large_change,
+            )
         handle, tmp = _temp_beside(out)
         complete = []
         score_rows: List[Tuple[str, Optional[float]]] = []
@@ -1264,7 +1279,9 @@ async def _load_mysql(
             handle.close()
             complete.append(True)
 
-        result = await store.load_export(info, records())
+        result = await store.load_export(
+            info, records(), accept_large_change=accept_large_change
+        )
         if result.status == "loaded":
             if not complete:  # pragma: no cover - load_export always drains the records
                 raise RuntimeError("load_export published without reading every record")
@@ -1293,6 +1310,13 @@ async def _load_mysql(
                 await store.close()
 
 
+def sha256_arg(value: str) -> str:
+    """argparse type of --accept-large-change (this module and oncotagger_sync)."""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        raise argparse.ArgumentTypeError("expected the export file's SHA-256 (64 hex digits)")
+    return value.lower()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m src.pipeline.oncotagger_import",
@@ -1312,26 +1336,40 @@ def main(argv: Optional[List[str]] = None) -> int:
         "needs when ONCOTAGGER_EVIDENCE_MIN_SCORE is set",
     )
     parser.add_argument("--export-date", help="YYYYMMDD, if the file name does not carry it")
+    parser.add_argument(
+        "--accept-large-change",
+        metavar="SHA256",
+        type=sha256_arg,
+        help="With --load-mysql: publish the file with this SHA-256 even if its gene counts "
+        "differ from the live export by more than ONCOTAGGER_MAX_CHANGE_FRACTION",
+    )
     args = parser.parse_args(argv)
     if not args.out and not args.load_mysql:
         parser.error("give --out, --load-mysql, or both")
     if args.write_scores and not args.out:
         parser.error("--write-scores needs --out")
+    if args.accept_large_change and not args.load_mysql:
+        parser.error("--accept-large-change needs --load-mysql")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     tarball = Path(args.tarball)
     out = Path(args.out) if args.out else None
     stats = ConversionStats()
     try:
-        with materialize(tarball) as (path, digest):
+        with materialize(tarball, settings.oncotagger_spool_dir or None) as (path, digest):
             info = export_info(path, digest, file_name=tarball.name, export_date=args.export_date)
             if args.load_mysql:
-                result = asyncio.run(_load_mysql(path, info, out, stats, args.write_scores))
+                result = asyncio.run(
+                    _load_mysql(
+                        path, info, out, stats, args.write_scores, args.accept_large_change
+                    )
+                )
                 print(
                     json.dumps(
                         {
                             "export_id": info.export_id,
                             "load": result.as_dict(),
+                            "counts": result.counts.as_dict() if result.counts else None,
                             "conversion": stats.as_dict(),
                         },
                         indent=2,
@@ -1356,9 +1394,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except RuntimeError as exc:
-        from src.pipeline.assessment_store import AssessmentImportConflict, StaleExportError
+        from src.pipeline.assessment_store import (
+            AssessmentImportConflict,
+            LargeChangeError,
+            StaleExportError,
+        )
 
-        if not isinstance(exc, (AssessmentImportConflict, StaleExportError)):
+        if not isinstance(exc, (AssessmentImportConflict, LargeChangeError, StaleExportError)):
             raise
         print(f"refused: {exc}", file=sys.stderr)
         return 3

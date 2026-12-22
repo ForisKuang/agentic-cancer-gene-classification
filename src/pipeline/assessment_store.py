@@ -76,7 +76,8 @@ Everything below runs on one connection holding a MySQL named lock
    row larger than that is still inserted, alone in its batch).
 4. Publish: ``RENAME TABLE live TO old, staging TO live`` swaps both names in
    one atomic statement, so readers see the complete old or new set. The
-   newer-than-live check is repeated right before it.
+   newer-than-live check is repeated right before it, followed by the size guard
+   (next section).
 5. Mark the ledger ``done``. If that write fails, the rows are already live:
    the export is NEVER marked failed; step 1 of the next load (or
    :meth:`reconcile`) finds the marker and records ``done``.
@@ -87,6 +88,21 @@ A failure before step 4 drops staging, leaves the live table untouched and
 records the error. Rows another producer writes into the live table during a
 load would be lost; the importer is the only writer today, and any other
 producer must load through this class.
+
+Size guard
+----------
+A truncated or skewed export must not replace a good one unattended. Once an
+export is staged, still under the lock, its rows are counted by class group
+(:class:`ClassCounts`) and compared with the producer's live rows. If the
+total, the strong group (Ia-IIb, whose verdicts are reused directly) or the
+middle group (IIIa-IIIb) differs by more than ONCOTAGGER_MAX_CHANGE_FRACTION of
+its live count, up or down, the load raises :class:`LargeChangeError`: a
+failure before step 4 like any other (ledger ``failed``, retried by the next
+sync). With no live rows there is nothing to compare, so a first load passes.
+
+``load_export(accept_large_change=<sha256>)`` skips the comparison for the file
+with exactly that SHA-256 and for no other. Nothing is stored, so an acceptance
+never extends to a later export, nor to a re-upload under the same name.
 
 The named lock is released explicitly, with RELEASE_LOCK bounded to 5 s. The
 connection goes back to the pool only once MySQL confirms the release; on an
@@ -107,7 +123,7 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
@@ -143,6 +159,9 @@ _READ_CHUNK = 50  # keys per IN list, and records per result set
 _PREFIX_RE = re.compile(r"[A-Za-z0-9_]{0,32}")
 _LOCK_NAME_MAX = 64  # MySQL's limit for GET_LOCK names
 _ONCOTAGGER_HEADLINES = ONCOTAGGER_CLASS_ORDER
+# The size guard's class groups; every other class counts as "other".
+_STRONG_CLASSES = frozenset({"Ia", "Ib", "IIa", "IIb"})
+_MIDDLE_CLASSES = frozenset({"IIIa", "IIIb"})
 
 _CREATE_GENE_ASSESSMENTS_SQL = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -204,6 +223,50 @@ class StaleExportError(RuntimeError):
     """The export is older than the producer's live export, so it is not published."""
 
 
+class LargeChangeError(RuntimeError):
+    """The export's gene counts differ too much from the live ones, so it is not published."""
+
+    def __init__(self, message: str, counts: "CountChange"):
+        super().__init__(message)
+        self.counts = counts
+
+
+@dataclass(frozen=True)
+class ClassCounts:
+    """One producer's rows by class group (see "Size guard" above)."""
+
+    total: int = 0
+    strong: int = 0  # Ia-IIb
+    middle: int = 0  # IIIa-IIIb
+    other: int = 0  # everything else (IIIc, IV)
+
+
+@dataclass(frozen=True)
+class CountChange:
+    before: ClassCounts  # the live rows
+    after: ClassCounts  # the staged export
+
+    def as_dict(self) -> Dict[str, Dict[str, int]]:
+        return asdict(self)
+
+    def too_large(self, max_fraction: float) -> List[str]:
+        """The guarded counts that moved by more than ``max_fraction``, described.
+
+        Empty with nothing live. A group that is empty in the live rows
+        may not appear at all: any growth from zero exceeds every fraction.
+        """
+        if not self.before.total:
+            return []
+        problems = []
+        for name in ("total", "strong", "middle"):
+            old, new = getattr(self.before, name), getattr(self.after, name)
+            # The epsilon keeps a change of exactly the fraction allowed (0.29 * 100 < 29).
+            if abs(new - old) > max_fraction * old + 1e-9:
+                percent = f" ({(new - old) / old:+.1%})" if old else ""
+                problems.append(f"{name} {old} -> {new}{percent}")
+        return problems
+
+
 @dataclass(frozen=True)
 class ImportRecord:
     export_id: str
@@ -221,6 +284,7 @@ class LoadResult:
     export_id: str
     status: str  # "loaded" | "already_loaded"
     n_records: int
+    counts: Optional[CountChange] = None  # None when nothing was staged
 
     def as_dict(self) -> Dict[str, Any]:
         return {"export_id": self.export_id, "status": self.status, "n_records": self.n_records}
@@ -655,6 +719,7 @@ class AssessmentStore:
         records: Iterable[GeneAssessment],
         *,
         producer: str = "oncotagger",
+        accept_large_change: Optional[str] = None,
     ) -> LoadResult:
         """Replace ``producer``'s rows with ``records`` in one atomic swap.
 
@@ -662,10 +727,41 @@ class AssessmentStore:
         oncotagger_import.ExportInfo). ``records`` is consumed lazily, so a
         no-op or refused load never converts anything. Each item is a
         ``GeneAssessment`` or a ``(GeneAssessment, scores)`` pair (see
-        "Scores" above).
+        "Scores" above). ``accept_large_change`` is the SHA-256 of the one file
+        that may exceed the size guard (see "Size guard" above).
         """
         async with self._locked() as cursor:
-            return await self._load_locked(cursor, export, records, producer)
+            return await self._load_locked(cursor, export, records, producer, accept_large_change)
+
+    async def _class_counts(self, cursor, table: str, producer: str) -> ClassCounts:
+        await cursor.execute(
+            f"SELECT final_class, COUNT(*) FROM {table} WHERE producer = %s "
+            "GROUP BY final_class, CAST(final_class AS BINARY)",  # exact in any collation
+            (producer,),
+        )
+        by_class = dict(await cursor.fetchall())
+        total = sum(by_class.values())
+        strong = sum(n for name, n in by_class.items() if name in _STRONG_CLASSES)
+        middle = sum(n for name, n in by_class.items() if name in _MIDDLE_CLASSES)
+        return ClassCounts(total, strong, middle, total - strong - middle)
+
+    def _check_change(self, export: Any, counts: CountChange, accepted: Optional[str]) -> None:
+        limit = settings.oncotagger_max_change_fraction
+        problems = counts.too_large(limit)
+        if not problems:
+            return
+        detail = (
+            f"{export.export_id}: gene counts changed by more than {limit:.1%} "
+            f"(old -> new): {'; '.join(problems)}"
+        )
+        if accepted == export.sha256:
+            logger.warning("%s; accepted for sha256 %s", detail, export.sha256)
+            return
+        raise LargeChangeError(
+            f"{detail}. Not published; all counts: {json.dumps(counts.as_dict())}. If this "
+            f"export is right, accept this one file with --accept-large-change {export.sha256}",
+            counts,
+        )
 
     async def _check_not_stale(self, cursor, export_id: str, producer: str) -> None:
         newer = [e for e in await self._live_export_ids(cursor, producer) if e > export_id]
@@ -675,7 +771,9 @@ class AssessmentStore:
                 "the live snapshot only moves forward"
             )
 
-    async def _load_locked(self, cursor, export, records, producer: str) -> LoadResult:
+    async def _load_locked(
+        self, cursor, export, records, producer: str, accept_large_change: Optional[str]
+    ) -> LoadResult:
         await self._reconcile_locked(cursor)
         existing = await self._ledger_row(cursor, export.export_id)
         if existing is not None and existing[1] == STATUS_DONE:
@@ -692,7 +790,13 @@ class AssessmentStore:
         try:
             await self._check_not_stale(cursor, export.export_id, producer)
             count = await self._stage(cursor, export.export_id, records, producer)
+            counts = CountChange(
+                before=await self._class_counts(cursor, self.table, producer),
+                after=await self._class_counts(cursor, self.staging_table, producer),
+            )
+            # Staleness first: an overtaken export is superseded, whatever its size.
             await self._check_not_stale(cursor, export.export_id, producer)
+            self._check_change(export, counts, accept_large_change)
         except BaseException as exc:
             await self._drop_quietly(cursor, self.staging_table)
             status = STATUS_SUPERSEDED if isinstance(exc, StaleExportError) else STATUS_FAILED
@@ -712,7 +816,7 @@ class AssessmentStore:
                 "%s is live; %s is left for the next load", export.export_id, self.old_table
             )
         logger.info("Loaded %d %s assessment(s) from %s", count, producer, export.export_id)
-        return LoadResult(export.export_id, "loaded", count)
+        return LoadResult(export.export_id, "loaded", count, counts)
 
     async def _ledger_row(self, cursor, export_id: str) -> Optional[Tuple[str, str]]:
         """(sha256, status) of ``export_id`` in the ledger, or None."""

@@ -39,6 +39,15 @@ What "newest not yet loaded" means: the live snapshot only moves forward.
    compressed size (~374 MB), so give the job ~1 GiB of scratch space.
 4. Convert and load through AssessmentStore.load_export (staging table + one
    atomic swap; a no-op if this export_id + sha256 is already loaded).
+   An export whose gene counts differ too much from the live ones is refused
+   (AssessmentStore "Size guard"): status ``refused``, exit 1, live rows
+   untouched. It stays ``failed``, so every run downloads and refuses it again
+   until a newer export arrives or an operator accepts that one file:
+
+       python -m src.pipeline.oncotagger_sync --accept-large-change <sha256>
+
+The printed summary has the class-group counts before and after (``counts``)
+whenever an export was staged and compared.
 
 Failures are recorded in assessment_imports.error and the exit code is 1.
 Only an actual failure exits non-zero; stale exports never do.
@@ -56,13 +65,14 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from src.config import settings
 from src.pipeline import databricks_files
-from src.pipeline.assessment_store import StaleExportError
+from src.pipeline.assessment_store import LargeChangeError, StaleExportError
 from src.pipeline.oncotagger_import import (
     EXPORT_NAME_RE,
     ConversionStats,
     export_info,
     iter_scored_assessments,
     materialize,
+    sha256_arg,
 )
 from src.pipeline.oncotagger_import import PRODUCER
 
@@ -126,8 +136,14 @@ def plan_sync(
 
 
 async def sync_once(
-    client: Any, store: Any, *, directory: str, spool_dir: str = ""
+    client: Any,
+    store: Any,
+    *,
+    directory: str,
+    spool_dir: str = "",
+    accept_large_change: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """One sync run; returns the summary to print. Status ``refused`` is a failure."""
     exports = list_exports(client, directory)
     await store.reconcile()
     statuses = {record.export_id: record.status for record in await store.list_imports()}
@@ -165,7 +181,11 @@ async def sync_once(
                 info = export_info(path, digest, file_name=chosen.name, export_date=chosen.date)
                 # From here load_export records conversion / load failures itself.
                 loading = True
-                result = await store.load_export(info, iter_scored_assessments(path, info, stats))
+                result = await store.load_export(
+                    info,
+                    iter_scored_assessments(path, info, stats),
+                    accept_large_change=accept_large_change,
+                )
         finally:
             close = getattr(stream, "close", None)
             if close is not None:
@@ -178,6 +198,17 @@ async def sync_once(
             **summary,
             "status": "superseded",
             "load": {"export_id": chosen.export_id, "status": "superseded", "detail": str(exc)},
+            "conversion": stats.as_dict(),
+        }
+    except LargeChangeError as exc:
+        # load_export recorded it 'failed'. Returned rather than raised so that
+        # the summary, with the counts, is still printed; main() exits 1.
+        logger.error("%s", exc)
+        return {
+            **summary,
+            "status": "refused",
+            "load": {"export_id": chosen.export_id, "status": "refused", "detail": str(exc)},
+            "counts": exc.counts.as_dict(),
             "conversion": stats.as_dict(),
         }
     except Exception as exc:
@@ -204,11 +235,12 @@ async def sync_once(
         **summary,
         "status": result.status,
         "load": result.as_dict(),
+        "counts": result.counts.as_dict() if result.counts else None,
         "conversion": stats.as_dict(),
     }
 
 
-async def _run() -> Dict[str, Any]:
+async def _run(accept_large_change: Optional[str] = None) -> Dict[str, Any]:
     from src.pipeline.assessment_store import AssessmentStore
 
     client = databricks_files.workspace_client()
@@ -220,27 +252,36 @@ async def _run() -> Dict[str, Any]:
             store,
             directory=settings.oncotagger_export_dir,
             spool_dir=settings.oncotagger_spool_dir,
+            accept_large_change=accept_large_change,
         )
     finally:
         await store.close()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         prog="python -m src.pipeline.oncotagger_sync",
         description="Load the newest OncoTagger export from Databricks into gene_assessments.",
-    ).parse_args(argv)
+    )
+    parser.add_argument(
+        "--accept-large-change",
+        metavar="SHA256",
+        type=sha256_arg,
+        help="Publish the export file with this SHA-256 even if its gene counts differ from the "
+        "live export by more than ONCOTAGGER_MAX_CHANGE_FRACTION; no other file is affected",
+    )
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if not settings.oncotagger_sync_enabled:
         print("OncoTagger sync is disabled (set ONCOTAGGER_SYNC_ENABLED=true); nothing to do.")
         return 0
     try:
-        summary = asyncio.run(_run())
+        summary = asyncio.run(_run(args.accept_large_change))
     except Exception as exc:
         logger.error("OncoTagger sync failed: %s: %s", type(exc).__name__, exc)
         return 1
     print(json.dumps(summary, indent=2, default=str))
-    return 0
+    return 1 if summary["status"] == "refused" else 0
 
 
 if __name__ == "__main__":  # pragma: no cover
