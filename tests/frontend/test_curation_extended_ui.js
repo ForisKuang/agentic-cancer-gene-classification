@@ -506,6 +506,23 @@ async function test_sole_call_removal_delete_race_retry_keeps_new_section() {
   });
 }
 
+function test_call_follows_result_labels() {
+  const win = render(loadCurationApp(), { quality_flags: [{ code: "extra", label: "Extra flag" }] });
+  const row = win.querySelector(".status-line");
+  assert.strictEqual(row.children.at(-2).textContent, "Extra flag");
+  assert.strictEqual(row.children.at(-1), oneByData(win, "curation", "edit-call"));
+}
+
+function test_call_follows_no_result_labels() {
+  const app = loadCurationApp();
+  app.state.resultsViewMode = "noresult";
+  const { STATES } = require("./fixtures/oncotagger_states");
+  const win = render(app, { ...STATES.reuse, insufficient_evidence: true });
+  const row = win.querySelector(".status-line");
+  assert.strictEqual(row.children[1].textContent, "OncoTagger Ib");
+  assert.ok(row.children.at(-1) === oneByData(win, "curation", "edit-call"));
+}
+
 async function test_call_control_on_no_result_cards_and_hidden_from_viewers() {
   const app = loadCurationApp();
   app.state.resultsViewMode = "noresult";
@@ -1094,6 +1111,8 @@ runTests("curation extended UI", [
   test_a_call_save_over_an_unseen_version_never_shows_its_retracted_paper,
   test_the_save_fallback_waits_only_when_the_server_reports_a_retracted_paper,
   test_sole_call_removal_delete_race_retry_keeps_new_section,
+  test_call_follows_result_labels,
+  test_call_follows_no_result_labels,
   test_call_control_on_no_result_cards_and_hidden_from_viewers,
   test_call_removal_with_failed_reload_shows_pending_not_pipeline,
   test_call_removal_in_evidence_edit_with_failed_reload_shows_pending,

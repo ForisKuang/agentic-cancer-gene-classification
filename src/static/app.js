@@ -3171,15 +3171,17 @@ function renderNoResultView(hiddenAnnotations) {
     if (curationPanel) card.appendChild(curationPanel);
     // An OncoTagger verdict stands even when ACGC has no result of its own.
     const external = renderExternalVerdict(annotation);
-    if (external) {
+    const editCall = curationCallEditButton(geneCurationSubject(annotation), annotation);
+    if (external || editCall) {
       const status = document.createElement("div");
       status.className = "status-line";
       if (annotation.external_assessment) {
         status.appendChild(renderStatusValue(annotation, "cancer_associated", "Cancer associated"));
       }
-      external.tags.forEach((tag) => status.appendChild(tag));
+      external?.tags.forEach((tag) => status.appendChild(tag));
+      if (editCall) status.appendChild(editCall);
       if (status.children.length) card.appendChild(status);
-      external.notes.forEach((note) => card.appendChild(note));
+      external?.notes.forEach((note) => card.appendChild(note));
     }
     const reasonRow = document.createElement("div");
     reasonRow.className = "field-row field-row-highlight";
@@ -3201,9 +3203,6 @@ function renderNoResultView(hiddenAnnotations) {
     uiTrack().surfaced(card, { ...geneTrackContext(annotation, "no_result", index), section: "gene_card" });
     const submittedNote = renderSubmittedInputNote(annotation.resolved_inputs);
     if (submittedNote) card.querySelector(".annotation-heading").appendChild(submittedNote);
-    // Curators can make the call for a gene the pipeline couldn't decide.
-    const editCall = curationCallEditButton(geneCurationSubject(annotation), annotation);
-    if (editCall) card.querySelector(".annotation-card-meta").appendChild(editCall);
     const summary = String(annotation.gene_summary || "").trim();
     if (summary) {
       const summaryRow = document.createElement("div");
@@ -5540,8 +5539,6 @@ function renderStatusLine(annotation, external = null) {
     wrapper.appendChild(item);
     if (field === "cancer_associated") {
       external?.tags.forEach((tag) => wrapper.appendChild(tag));
-      const editCall = curationCallEditButton(geneCurationSubject(annotation), annotation);
-      if (editCall) wrapper.appendChild(editCall);
     }
   }
 
@@ -5561,6 +5558,8 @@ function renderStatusLine(annotation, external = null) {
     wrapper.appendChild(badge);
   });
 
+  const editCall = curationCallEditButton(geneCurationSubject(annotation), annotation);
+  if (editCall) wrapper.appendChild(editCall);
   return wrapper;
 }
 

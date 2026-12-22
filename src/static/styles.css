@@ -887,6 +887,18 @@ textarea {
   margin: 0 0 12px;
 }
 
+.status-line > .review-badge {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.status-line > [data-curation="edit-call"] {
+  margin-inline-start: auto;
+  flex: none;
+  white-space: nowrap;
+}
+
 .status-value {
   font-size: 13px;
   font-weight: 700;
