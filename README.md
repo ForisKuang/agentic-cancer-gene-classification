@@ -1222,6 +1222,15 @@ Pieces:
   locks on the table: a long-running reader transaction on `gene_assessments`
   delays a migration or a swap, and new readers then queue behind the waiting
   ALTER/RENAME until it gets through. Keep reader transactions short.
+- **Reading (`ASSESSMENT_MODE_SOURCE=mysql`).** Each run reads only its own
+  genes' rows, by the `gene` and `hgnc_id` indexes, in one short transaction, so
+  a run never mixes two exports and the next run after an import sees the new
+  one. The table is never loaded into memory. Rules about the whole export (two
+  records for one gene, no evidence-class record with a score) are checked in SQL
+  once per export and process. A stored record that no longer validates makes the
+  runs that read it fall back to the normal pipeline; the importer validates every
+  record before publishing. A table that does not answer within 60 s counts as
+  unreachable. Runs read one at a time per process.
 - An export is **all-or-nothing**: if any gene cannot be converted (bad JSON,
   missing or unknown headline, a record the format rejects, a gene missing on
   either side of triage.tsv, two different records for one gene), nothing is

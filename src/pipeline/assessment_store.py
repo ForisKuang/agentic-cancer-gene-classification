@@ -139,6 +139,7 @@ _LOCK_TIMEOUT_SECONDS = 10
 # RELEASE_LOCK gets this long; past it the connection is discarded instead.
 _RELEASE_TIMEOUT_SECONDS = 5.0
 _ERROR_MAX = 4000
+_READ_CHUNK = 50  # keys per IN list, and records per result set
 _PREFIX_RE = re.compile(r"[A-Za-z0-9_]{0,32}")
 _LOCK_NAME_MAX = 64  # MySQL's limit for GET_LOCK names
 _ONCOTAGGER_HEADLINES = ONCOTAGGER_CLASS_ORDER
@@ -273,6 +274,18 @@ def final_class(record: GeneAssessment) -> str:
             f"got {subtypes}"
         )
     return subtypes[0]
+
+
+def parse_rows(rows: Iterable[Sequence[Any]]) -> list:
+    """(record_json, final_class, export_id, central_score) rows with the record validated.
+
+    CPU-bound (about 0.4 ms a record): call it off the event loop for more than a few rows.
+    """
+    return [
+        (GeneAssessment.model_validate(json.loads(value) if isinstance(value, (str, bytes)) else value),
+         *metadata)
+        for value, *metadata in rows
+    ]
 
 
 def _split(item: Any) -> Tuple[GeneAssessment, Any]:
@@ -866,11 +879,24 @@ class AssessmentStore:
                     "WHERE producer = %s ORDER BY assessment_id", (producer,),
                 )
                 rows = await cursor.fetchall()
-        return [
-            (GeneAssessment.model_validate(json.loads(value) if isinstance(value, (str, bytes)) else value),
-             final_class, export_id, score)
-            for value, final_class, export_id, score in rows
-        ]
+        return parse_rows(rows)
+
+    @asynccontextmanager
+    async def read_snapshot(self, producer: str) -> AsyncIterator["AssessmentSnapshot"]:
+        """Several reads of ``producer``'s rows that all see one published export.
+
+        One transaction: its first SELECT takes a shared metadata lock on the
+        table, so the publishing RENAME waits for the end of this block. Keep the
+        block short (no parsing, no other I/O): new readers queue behind that RENAME.
+        """
+        async with self._pool.acquire() as conn:
+            await conn.begin()
+            async with conn.cursor() as cursor:
+                snapshot = AssessmentSnapshot(cursor, self.table, producer)
+                await snapshot.open()
+                yield snapshot
+            # On an error the pool closes the connection instead, which also ends it.
+            await conn.rollback()
 
     async def fetch_records(self, producer: str) -> List[GeneAssessment]:
         """Every stored record of ``producer``, validated."""
@@ -886,3 +912,117 @@ class AssessmentStore:
             data = json.loads(value) if isinstance(value, (str, bytes)) else value
             records.append(GeneAssessment.model_validate(data))
         return records
+
+
+def _marks(values: Sequence[Any]) -> str:
+    return ", ".join(["%s"] * len(values))
+
+
+class AssessmentSnapshot:
+    """Reads inside one :meth:`AssessmentStore.read_snapshot` transaction."""
+
+    def __init__(self, cursor: Any, table: str, producer: str):
+        self._cursor = cursor
+        self._table = table
+        self._producer = producer
+        self._case_insensitive = True
+        # Changes whenever the producer's rows are replaced; None when it has no rows.
+        # A load gives all of them one export_id and created_at, so the first row is enough.
+        self.signature: Optional[Tuple[Any, ...]] = None
+
+    async def _query(self, sql: str, args: Sequence[Any]) -> list:
+        await self._cursor.execute(sql, args)
+        return list(await self._cursor.fetchall())
+
+    async def open(self) -> None:
+        rows = await self._query(
+            f"SELECT export_id, created_at, COLLATION(gene) FROM {self._table} "
+            "WHERE producer = %s ORDER BY assessment_id LIMIT 1",
+            (self._producer,),
+        )
+        if not rows:
+            return
+        export_id, created_at, collation = rows[0]
+        ((count,),) = await self._query(
+            f"SELECT COUNT(*) FROM {self._table} WHERE producer = %s", (self._producer,)
+        )
+        self._case_insensitive = "_ci" in collation
+        self.signature = (count, export_id, created_at)
+
+    async def has_duplicate_genes(self) -> bool:
+        """Whether two of the producer's rows share a symbol (ignoring case) or an HGNC ID."""
+        for index, column, key in (
+            ("idx_gene_assessments_gene", "gene", "CAST(UPPER(g.gene) AS BINARY)"),
+            ("idx_gene_assessments_hgnc_id", "hgnc_id", "CAST(g.hgnc_id AS BINARY)"),
+        ):
+            # Joined on the primary key that both secondary indexes carry, so the
+            # large rows themselves are never read.
+            if await self._query(
+                f"SELECT 1 FROM {self._table} p FORCE INDEX (idx_gene_assessments_producer) "
+                f"JOIN {self._table} g FORCE INDEX ({index}) USING (assessment_id) "
+                f"WHERE p.producer = %s AND g.{column} IS NOT NULL "
+                f"GROUP BY {key} HAVING COUNT(*) > 1 LIMIT 1",
+                (self._producer,),
+            ):
+                return True
+        return False
+
+    async def score_counts(
+        self,
+        final_classes: Sequence[str],
+        *,
+        allow_synthetic: bool,
+        blinding_modes: Optional[Sequence[str]],
+    ) -> Tuple[int, int]:
+        """(rows, rows without a central_score) in ``final_classes``, counting only
+        records assessments.build_index would keep (``blinding_modes`` None: any)."""
+        if not final_classes:
+            return 0, 0
+        where = f"producer = %s AND final_class IN ({_marks(final_classes)})"
+        args = [self._producer, *final_classes]
+        if not allow_synthetic:
+            where += " AND COALESCE(record_json->>'$.synthetic', 'false') <> 'true'"
+        if blinding_modes is not None:
+            where += f" AND record_json->>'$.provenance.blinding_mode' IN ({_marks(blinding_modes)})"
+            args += blinding_modes
+        ((total, scored),) = await self._query(
+            f"SELECT COUNT(*), COUNT(central_score) FROM {self._table} WHERE {where}", args
+        )
+        return total, total - scored
+
+    async def fetch_rows(self, symbols: Iterable[str], hgnc_ids: Iterable[str]) -> list:
+        """Unparsed rows (see :func:`parse_rows`) of the genes with one of these symbols
+        (ignoring case) or HGNC IDs. May include near matches of a symbol (the
+        column's collation also ignores accents); the caller matches exactly.
+        """
+        symbols, hgnc_ids = sorted(set(symbols)), sorted(set(hgnc_ids))
+        # A case-sensitive collation (a database default we do not control) cannot
+        # use the index: slower, same rows.
+        by_symbol = (
+            "FORCE INDEX (idx_gene_assessments_gene) WHERE gene"
+            if self._case_insensitive
+            else "WHERE UPPER(gene)"
+        )
+        by_hgnc = "FORCE INDEX (idx_gene_assessments_hgnc_id) WHERE hgnc_id"
+        ids: set = set()
+        for where, keys in ((by_symbol, symbols), (by_hgnc, hgnc_ids)):
+            for chunk in _chunks(keys):
+                ids.update(
+                    row[0]
+                    for row in await self._query(
+                        f"SELECT assessment_id FROM {self._table} {where} IN ({_marks(chunk)})", chunk
+                    )
+                )
+        rows: list = []
+        for chunk in _chunks(sorted(ids)):
+            rows += await self._query(
+                f"SELECT record_json, final_class, export_id, central_score FROM {self._table} "
+                f"FORCE INDEX (PRIMARY) WHERE assessment_id IN ({_marks(chunk)}) AND producer = %s",
+                (*chunk, self._producer),
+            )
+        return rows
+
+
+def _chunks(keys: Sequence[str]) -> Iterator[Sequence[str]]:
+    for start in range(0, len(keys), _READ_CHUNK):
+        yield keys[start : start + _READ_CHUNK]

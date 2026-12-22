@@ -12,6 +12,7 @@ from src.models.gene_assessment import GeneAssessment
 from src.pipeline import assessments
 from src.pipeline import oncotagger_import as oi
 from src.pipeline.assessments import build_index
+from tests.assessment_fakes import fake_read_snapshot
 from tests.oncotagger_fixture import build_tarball
 
 
@@ -282,6 +283,11 @@ class FakeDBStore:
         FakeDBStore.score_reads += 1
         return [(r, r.decisions.bucket.subtypes[0], "export", FakeDBStore.scores.get(r.assessment_id))
                 for r in FakeDBStore.records if r.provenance.producer == producer]
+
+    def read_snapshot(self, producer):
+        rows = [(r, r.decisions.bucket.subtypes[0], "export", FakeDBStore.scores.get(r.assessment_id))
+                for r in FakeDBStore.records if r.provenance.producer == producer]
+        return fake_read_snapshot((len(rows), "oncotagger_outputs_20261101", "2026-11-01"), rows)
 
     async def close(self):
         pass
