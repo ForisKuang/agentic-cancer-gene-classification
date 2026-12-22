@@ -696,9 +696,11 @@ async def test_evidence_tier_adds_papers_but_acgc_decides(mysql_mode, pipeline, 
     }
     assert "IIIa" not in json.dumps(annotation.model_dump())  # the class is not exposed
     # The normal gene cache is neither read nor written for an EVIDENCE gene.
-    assert store.normal_reads == [] and store.normal_saved == [] and store.assessment_saved == []
-    assert annotation.cache_status == "bypassed"
-    assert annotation.cache_reason == "oncotagger_evidence_context"
+    assert store.normal_reads == [] and store.normal_saved == []
+    # It has its own cache (tests/test_oncotagger_evidence_cache.py).
+    assert store.assessment_saved == ["SYNTHOT2"]
+    assert annotation.cache_status == "refreshed"
+    assert annotation.cache_reason == "computed_new_annotation"
 
 
 def assessment_mode_candidates(record):

@@ -194,6 +194,26 @@ async def _maybe_reuse_cached_annotation(
     if cached is None:
         return None
 
+    async def mark_checked(reused: GeneAnnotation) -> None:
+        await run_store.mark_gene_pubmed_checked(gene, now, reused, tumor_type=tumor_type)
+
+    return await _reuse_if_fresh(
+        cached, gene=gene, fusions=fusions, tumor_type=tumor_type, now=now, mark_checked=mark_checked
+    )
+
+
+async def _reuse_if_fresh(
+    cached: Dict[str, Any],
+    *,
+    gene: str,
+    fusions: List[str],
+    tumor_type: Optional[str],
+    now: datetime,
+    mark_checked: Callable[[GeneAnnotation], Awaitable[None]],
+) -> Optional[GeneAnnotation]:
+    """The cached annotation, or None if a cited or retrieved paper is retracted, or
+    it is past its age windows and PubMed has new papers. ``mark_checked`` records a
+    PubMed check that found none."""
     annotation = GeneAnnotation(**cached["annotation"])
     annotation.quality_flags = [
         flag for flag in annotation.quality_flags if flag.code != "retraction_check_unavailable"
@@ -285,7 +305,7 @@ async def _maybe_reuse_cached_annotation(
         updated_at,
         now,
     )
-    await run_store.mark_gene_pubmed_checked(gene, now, reused, tumor_type=tumor_type)
+    await mark_checked(reused)
     return reused
 
 
@@ -700,7 +720,7 @@ def _oncotagger_evidence_flag(
         label="OncoTagger evidence context",
         severity="info",
         detail=policy.evidence_detail(
-            f"OncoTagger ({assessment.provenance.run_id.split(':')[0]})",
+            policy.evidence_source(assessment.provenance.run_id),
             listed=len(assessment.supporting_pmids()),
             fetched=len(fetched),
             added=None if added is None else len(added),
@@ -893,11 +913,23 @@ async def run_pipeline(
         evidence_assessment = None
         if assessment is not None and _is_evidence_tier(assessment_index, assessment):
             # OncoTagger EVIDENCE tier: the normal pipeline decides; the record
-            # only contributes papers. Never read from or written to the normal
-            # gene cache (that cache must not depend on assessment mode).
+            # only contributes papers. Cached apart from the normal gene cache
+            # (that cache must not depend on assessment mode).
             evidence_assessment, assessment = assessment, None
         if evidence_assessment is not None:
-            pass
+            if not (force_refresh or local_mode or run_store is None or not settings.gene_cache_enabled):
+                from src.pipeline import oncotagger_evidence_cache
+
+                annotation = await oncotagger_evidence_cache.reuse_annotation(
+                    gene=canonical,
+                    fusions=associated_fusions,
+                    assessment=evidence_assessment,
+                    tumor_type=tumor_type,
+                    now=started_at,
+                    run_store=run_store,
+                    mode=mode,
+                    reuse_if_fresh=_reuse_if_fresh,
+                )
         elif assessment is not None:
             if not (force_refresh or local_mode or run_store is None or not settings.gene_cache_enabled):
                 from src.pipeline import assessment_mode
@@ -964,6 +996,8 @@ async def run_pipeline(
                         **({"extra_records": extra_records} if extra_records else {}),
                     )
                     if evidence_assessment is not None:
+                        from src.pipeline import oncotagger_evidence_cache
+
                         evidence.papers_in_pool = annotation.extra_pmids_added is not None
                         annotation.external_evidence = evidence.model_dump()
                         annotation.quality_flags = [
@@ -973,8 +1007,10 @@ async def run_pipeline(
                                 annotation.citations, annotation.extra_pmids_added,
                             ),
                         ]
-                        annotation.cache_status = "bypassed"
-                        annotation.cache_reason = "oncotagger_evidence_context"
+                        if annotation.cache_status != "bypassed":
+                            blocker = oncotagger_evidence_cache.incomplete_reason(annotation)
+                            if blocker is not None:
+                                annotation.cache_status, annotation.cache_reason = "bypassed", blocker
             if force_refresh and annotation.cache_status == "refreshed":
                 annotation.cache_reason = "force_refresh"
             elif annotation.cache_status == "refreshed":
@@ -994,6 +1030,13 @@ async def run_pipeline(
                     # Separate table/key: never collides with normal-mode rows.
                     await assessment_mode.save_assessment_annotation(
                         run_store, annotation, assessment, tumor_type, started_at, mode=mode
+                    )
+                elif evidence_assessment is not None:
+                    from src.pipeline import oncotagger_evidence_cache
+
+                    annotation.last_pubmed_checked_at = timestamp
+                    await oncotagger_evidence_cache.save_annotation(
+                        run_store, annotation, evidence_assessment, tumor_type, started_at, mode
                     )
                 else:
                     annotation.last_pubmed_checked_at = timestamp

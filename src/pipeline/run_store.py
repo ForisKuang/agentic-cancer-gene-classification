@@ -109,6 +109,8 @@ CREATE TABLE IF NOT EXISTS gene_annotations (
 # Assessment-mode annotations (src/pipeline/assessment_mode.py), kept apart
 # from gene_annotations so the two modes never serve each other's rows. The
 # key is every input that changes the result (assessment_mode.assessment_cache_key).
+# OncoTagger evidence genes use the same table under IDs no assessment can have
+# (oncotagger_evidence_cache.cache_key).
 # IDs, model and prompt version are ASCII compared exactly (ascii_bin): two
 # assessment IDs differing only in case are different assessments.
 _CREATE_ASSESSMENT_GENE_TABLE_SQL = """
@@ -833,6 +835,40 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
                         max_papers,
                         _to_utc_datetime(updated_at),
                         json.dumps(annotation.model_dump()),
+                    ),
+                )
+
+    async def mark_assessment_pubmed_checked(
+        self,
+        annotation: GeneAnnotation,
+        updated_at: str | datetime,
+        *,
+        assessment_id: str,
+        rationale_model: str,
+        prompt_version: str,
+        tumor_type: str,
+        max_papers: int,
+    ) -> None:
+        """Store ``annotation`` (with its new last_pubmed_checked_at) without renewing the
+        row's age. No effect if the row is no longer the one written at ``updated_at``."""
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    """
+                    UPDATE assessment_gene_annotations SET annotation_json = %s
+                    WHERE gene = %s AND assessment_id = %s AND rationale_model = %s
+                      AND prompt_version = %s AND tumor_type = %s AND max_papers = %s
+                      AND updated_at = %s
+                    """,
+                    (
+                        json.dumps(annotation.model_dump()),
+                        annotation.gene,
+                        assessment_id,
+                        rationale_model,
+                        prompt_version,
+                        _normalize_cache_tumor_type(tumor_type),
+                        max_papers,
+                        _to_utc_datetime(updated_at),
                     ),
                 )
 

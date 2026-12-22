@@ -14,7 +14,8 @@ Each record's tier comes from its exact final class, the triage.tsv headline:
   (default IIIb) and, when ONCOTAGGER_EVIDENCE_MIN_SCORE is set, with
   central_score >= it. The record's PMIDs join ACGC's normal retrieval pool;
   ACGC ranks, selects and decides the class itself (orchestrator._annotate_gene
-  with ``extra_records``).
+  with ``extra_records``). Cached apart from normal results
+  (src/pipeline/oncotagger_evidence_cache.py).
 - IGNORE: everything else (IIIc, IV, a missing/NULL score under a score
   filter, an unrecognised class). The record is dropped from the index, so the
   gene goes through the normal pipeline exactly as if no assessment existed. A
@@ -70,6 +71,11 @@ _POOLED_RE = re.compile(
     r": ([0-9]+) supporting papers added, ([0-9]+) already found by ACGC's own search; "
     r"([0-9]+) of the added papers cited "
 )
+
+
+def evidence_source(run_id: str) -> str:
+    """How the evidence flag names a record's export (provenance.run_id starts with it)."""
+    return f"OncoTagger ({run_id.split(':')[0]})"
 
 
 def evidence_detail(

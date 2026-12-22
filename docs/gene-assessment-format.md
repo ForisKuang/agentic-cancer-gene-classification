@@ -313,6 +313,26 @@ For a gene that has a usable record, in either annotation mode:
 
    Rows never collide with normal-mode cache rows.
 
+### Cache of evidence-tier genes
+
+A gene that only got papers from OncoTagger is cached too, in the same table and never in the
+normal cache. Its `assessment_id` column holds `evidence/<hash>`, which no assessment ID can be. The
+key is:
+
+- gene, normalized tumor type, annotation mode and `ASSESSMENT_MODE_MAX_PAPERS`;
+- the record's **content**: producer, HGNC ID, exact class and supporting PMIDs in order. The export
+  ID and date, `assessment_id` and `central_score` are left out: they change with every export, so a
+  new export recomputes only the genes whose record changed;
+- a hash of ACGC's own pipeline: the effective synthesis, selection and retrieval models, their system
+  prompts and tools, and the paper limits, escalation and ranking settings. A code change that alters
+  results without changing any of these must bump `EVIDENCE_CACHE_VERSION`
+  (`src/pipeline/oncotagger_evidence_cache.py`).
+
+Age windows, the check for new PubMed papers and the retraction check are the normal cache's; the
+retraction check includes OncoTagger's papers. A result is not stored (`cache_status` `bypassed`) when
+the normal cache would refuse it, when the synthesis is empty (`synthesis_empty`), or when a paper of
+OncoTagger's could not be obtained for any reason but a retraction (`oncotagger_papers_incomplete`).
+
 `external_assessment` also carries `headline_class` (the exact OncoTagger class, or `null`; never
 derived from the bucket) and `papers` (the fetched PMIDs with their titles). Its presence means the
 verdict was reused. A gene that only got papers (the evidence tier) has `external_evidence` instead:
