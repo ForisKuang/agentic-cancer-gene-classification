@@ -7,23 +7,31 @@ filesystem.
 A file is validated as a whole: one malformed record, mixed schema versions or
 two records for the same gene make the whole file unusable (a partially
 applied release would silently mix verdicts from different runs).
+
+A run reading MySQL fetches and validates only its own genes' rows
+(:func:`read_db_assessment_index`), never the whole table.
 """
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import logging
 import os
+import weakref
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple
 
 from pydantic import ValidationError
 
 from src.config import settings
 from src.models.gene_assessment import GeneAssessment
 from src.models.schema import ResolvedGene
+
+if TYPE_CHECKING:
+    from src.pipeline.assessment_store import AssessmentSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -271,7 +279,10 @@ def _policy_settings() -> tuple:
 
 
 def apply_oncotagger_policy(
-    index: AssessmentIndex, metadata: Dict[str, tuple[str, str, Optional[float]]]
+    index: AssessmentIndex,
+    metadata: Dict[str, tuple[str, str, Optional[float]]],
+    *,
+    whole_export: bool = True,
 ) -> AssessmentIndex:
     """Tier every OncoTagger record of ``index`` (src/pipeline/oncotagger_policy.py).
 
@@ -285,6 +296,8 @@ def apply_oncotagger_policy(
     Under a score filter a record without a score is ignored on its own; every
     other record keeps its route. If that is every evidence-class record, the
     filter has silently switched the evidence tier off, so ``scores_warning`` says so.
+    That is a statement about the export: pass ``whole_export=False`` when ``index``
+    holds only some of its records, and no ``scores_warning`` is derived.
     """
     from src.pipeline import oncotagger_policy as policy
 
@@ -328,18 +341,26 @@ def apply_oncotagger_policy(
         elif tier == policy.EVIDENCE:
             tiers[record.assessment_id] = tier
     scores_warning = None
-    if min_score is not None and unscored_evidence:
-        logger.warning("%s: ONCOTAGGER_EVIDENCE_MIN_SCORE is set but %d of %d evidence-class OncoTagger "
-                       "record(s) have no central score; those are ignored",
-                       index.path, unscored_evidence, evidence_class)
-        if unscored_evidence == evidence_class:
-            scores_warning = (
-                "ONCOTAGGER_EVIDENCE_MIN_SCORE is set but no evidence-class OncoTagger record has a central "
-                "score, so none was used as evidence; those genes got the normal pipeline."
-            )
+    if min_score is not None and whole_export:
+        scores_warning = _missing_scores_warning(index.path, evidence_class, unscored_evidence)
     return AssessmentIndex(
         path=index.path, by_hgnc=by_hgnc, by_symbol=by_symbol, ignored=ignored, tiers=tiers,
         scores_warning=scores_warning,
+    )
+
+
+def _missing_scores_warning(path: str, evidence_class: int, unscored: int) -> Optional[str]:
+    """The run warning, if any, for an export with ``unscored`` of its ``evidence_class``
+    evidence-class records lacking a score while the score filter is on."""
+    if not unscored:
+        return None
+    logger.warning("%s: ONCOTAGGER_EVIDENCE_MIN_SCORE is set but %d of %d evidence-class OncoTagger "
+                   "record(s) have no central score; those are ignored", path, unscored, evidence_class)
+    if unscored < evidence_class:
+        return None
+    return (
+        "ONCOTAGGER_EVIDENCE_MIN_SCORE is set but no evidence-class OncoTagger record has a central "
+        "score, so none was used as evidence; those genes got the normal pipeline."
     )
 
 
@@ -458,8 +479,140 @@ async def get_db_assessment_index(producer: str) -> AssessmentIndex:
     return index
 
 
-async def load_assessment_index_for_run_async() -> Tuple[Optional[AssessmentIndex], Optional[str]]:
+# A run waits at most this long for the table before using the normal pipeline.
+_DB_READ_TIMEOUT_SECONDS = 60.0
+
+
+@dataclass(frozen=True)
+class _ExportFacts:
+    """What a run must know about the whole export, beyond its own genes' rows."""
+
+    has_duplicate_genes: bool
+    scores_warning: Optional[str]
+
+
+# source -> (signature, facts): computed in SQL once per published export and settings.
+_DB_FACTS_CACHE: Dict[str, Tuple[tuple, _ExportFacts]] = {}
+# An asyncio.Lock binds to one event loop, so one of each kind per loop.
+_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _lock(name: str) -> asyncio.Lock:
+    locks = _LOCKS.setdefault(asyncio.get_running_loop(), {})
+    return locks.setdefault(name, asyncio.Lock())
+
+
+async def _export_facts(snapshot: "AssessmentSnapshot", source: str, producer: str) -> _ExportFacts:
+    """Facts of the export ``snapshot`` reads, from the cache when it is unchanged."""
+    signature = (
+        *snapshot.signature,
+        *_index_settings().values(),
+        *(_policy_settings() if producer == "oncotagger" else ()),
+    )
+    cached = _DB_FACTS_CACHE.get(source)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    warning = None
+    if producer == "oncotagger" and settings.oncotagger_evidence_min_score is not None:
+        warning = _missing_scores_warning(source, *await _evidence_score_counts(snapshot, producer))
+    facts = _ExportFacts(await snapshot.has_duplicate_genes(), warning)
+    _DB_FACTS_CACHE[source] = (signature, facts)
+    return facts
+
+
+async def _evidence_score_counts(snapshot: "AssessmentSnapshot", producer: str) -> Tuple[int, int]:
+    """(evidence-class records, those without a score), as apply_oncotagger_policy counts them."""
+    from src.config import ONCOTAGGER_CLASS_ORDER
+    from src.pipeline import oncotagger_policy as policy
+
+    reuse_min, evidence_min, _min_score = _policy_settings()
+    blinding_modes = None
+    if settings.assessment_mode_require_full_blinding:
+        trusted = producer in settings.assessment_mode_allow_unknown_blinding_producers_list
+        blinding_modes = ["all_curated_blinded", *(["unknown"] if trusted else [])]
+    return await snapshot.score_counts(
+        [c for c in ONCOTAGGER_CLASS_ORDER
+         if policy.tier(c, None, reuse_min_class=reuse_min, evidence_min_class=evidence_min,
+                        evidence_min_score=None) == policy.EVIDENCE],
+        allow_synthetic=settings.assessment_mode_allow_synthetic,
+        blinding_modes=blinding_modes,
+    )
+
+
+async def _read_genes(producer: str, genes: Iterable[ResolvedGene]) -> Tuple[str, _ExportFacts, list]:
+    """(source, export facts, parsed rows of ``genes``), all from one published export."""
+    from src.pipeline.assessment_store import AssessmentStore, parse_rows
+
+    # The keys AssessmentIndex.lookup uses. Aliases and previous symbols were already
+    # resolved to the canonical symbol and HGNC ID by normalization.
+    usable = [g for g in genes if g.resolved and not g.unresolvable]
+    symbols = {g.canonical_symbol.upper() for g in usable if g.canonical_symbol}
+    hgnc_ids = {g.hgnc_id for g in usable if g.hgnc_id}
+    try:
+        store = await AssessmentStore.create()
+    except Exception as exc:
+        raise AssessmentFileError(f"gene_assessments unreachable: {type(exc).__name__}") from exc
+    source = f"mysql:{store.table}?producer={producer}"
+    try:
+        async with store.read_snapshot(producer) as snapshot:
+            if snapshot.signature is None:
+                raise AssessmentFileError(f"{source}: no records")
+            facts = await _export_facts(snapshot, source, producer)
+            raw = [] if facts.has_duplicate_genes else await snapshot.fetch_rows(symbols, hgnc_ids)
+        # The transaction is over: parsing never delays an import.
+        return source, facts, await asyncio.to_thread(parse_rows, raw)
+    except ValidationError as exc:
+        raise AssessmentFileError(f"{source}: a stored record is not a valid gene assessment") from exc
+    except AssessmentFileError:
+        raise
+    except Exception as exc:
+        raise AssessmentFileError(f"{source}: unreadable ({type(exc).__name__})") from exc
+    finally:
+        await store.close()
+
+
+async def read_db_assessment_index(producer: str, genes: Iterable[ResolvedGene]) -> AssessmentIndex:
+    """The part of ``producer``'s table one run needs: an index whose lookup of each of
+    ``genes`` equals the whole table's.
+
+    Reads those rows by indexed key in one snapshot, so a run never mixes two
+    exports, and validates them in a worker thread. Rules about the whole export (no
+    two records for one gene, the missing-scores warning) are checked in SQL.
+    A record that does not validate rejects the table for the runs that need it;
+    the importer validates every record before publishing.
+    Raises AssessmentFileError like get_db_assessment_index.
+    """
+    async def read() -> Tuple[str, _ExportFacts, list]:
+        # One run at a time (tens of ms each): simultaneous runs would pile their work onto
+        # the same event-loop turn, and each compute the export facts.
+        async with _lock("table"):
+            return await _read_genes(producer, genes)
+
+    try:
+        source, facts, rows = await asyncio.wait_for(read(), timeout=_DB_READ_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError as exc:
+        raise AssessmentFileError(f"gene_assessments: no answer in {_DB_READ_TIMEOUT_SECONDS:g} s") from exc
+    if facts.has_duplicate_genes:
+        raise AssessmentFileError(f"{source}: more than one assessment for a gene")
+    index = build_index([row[0] for row in rows], path=source, **_index_settings())
+    if producer == "oncotagger":
+        metadata = {record.assessment_id: tuple(rest) for record, *rest in rows}
+        index = apply_oncotagger_policy(index, metadata, whole_export=False)
+    logger.info("Read %d usable gene assessment(s) for this run from %s (ignored: %s)",
+                len(index), source, index.ignored or "none")
+    return replace(index, scores_warning=facts.scores_warning)
+
+
+async def load_assessment_index_for_run_async(
+    genes: Optional[Iterable[ResolvedGene]] = None,
+) -> Tuple[Optional[AssessmentIndex], Optional[str]]:
     """Like load_assessment_index_for_run, honouring ASSESSMENT_MODE_SOURCE.
+
+    ``genes`` are the run's resolved genes: from MySQL only their records are read.
+    Without them the whole table is loaded and kept in memory (hundreds of MiB for a
+    full OncoTagger export), which a server must not do.
 
     "file" (default) is exactly load_assessment_index_for_run. "mysql" reads the
     gene_assessments table; if that is unreachable, empty or invalid it falls
@@ -470,13 +623,18 @@ async def load_assessment_index_for_run_async() -> Tuple[Optional[AssessmentInde
     if settings.assessment_mode_source != "mysql":
         return load_assessment_index_for_run()
     try:
-        index = await get_db_assessment_index(settings.assessment_mode_db_producer)
+        producer = settings.assessment_mode_db_producer
+        if genes is None:
+            index = await get_db_assessment_index(producer)
+        else:
+            index = await read_db_assessment_index(producer, genes)
         return index, index.scores_warning
     except AssessmentFileError as exc:
         logger.error("Assessment table unusable: %s", exc)
     if not settings.assessment_mode_file.strip():
         return None, "Assessment table could not be loaded; normal pipeline used for every gene."
-    index, warning = load_assessment_index_for_run()
+    async with _lock("file"):  # concurrent runs parse the file once, off the event loop
+        index, warning = await asyncio.to_thread(load_assessment_index_for_run)
     if index is None:
         return None, warning
     fallback = "Assessment table could not be loaded; the assessment file was used instead."

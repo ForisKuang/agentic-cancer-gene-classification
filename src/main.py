@@ -5,6 +5,7 @@ FastAPI application — manually invokable, Docker/K8s-ready.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -233,6 +234,12 @@ async def lifespan(app: FastAPI):
         len(settings.google_client_secret.strip()),
         bool(settings.auth_secret_key.strip()),
     )
+    if settings.assessment_mode_enabled and settings.assessment_mode_source == "mysql":
+        # Validating a large run's assessments allocates enough objects to trigger a
+        # full garbage collection; walking the whole application heap for it would
+        # stall every request for about 100 ms. Startup objects live forever anyway.
+        gc.collect()
+        gc.freeze()
     yield
     await _cancel_openevidence_sidecar_lookups()
     # Before the store closes: a grants read in flight must not hold it open.

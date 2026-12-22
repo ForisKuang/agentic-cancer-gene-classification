@@ -14,6 +14,7 @@ import pytest
 from src.models.gene_assessment import GeneAssessment
 from src.pipeline import assessment_store, assessments, oncotagger_import as oi
 from src.pipeline import orchestrator
+from tests.assessment_fakes import fake_read_snapshot
 from tests.oncotagger_fixture import build_tarball
 from tests.test_assessment_store import store  # noqa: F401  (real-MySQL fixture)
 
@@ -43,6 +44,12 @@ class FakeStore:
     async def fetch_records(self, producer):
         FakeStore.fetches += 1
         return [r for r in FakeStore.records if r.provenance.producer == producer]
+
+    def read_snapshot(self, producer):
+        return fake_read_snapshot(FakeStore.signature, [
+            (r, r.decisions.bucket.value, "synthetic-export", None)
+            for r in FakeStore.records if r.provenance.producer == producer
+        ])
 
     async def close(self):
         pass
